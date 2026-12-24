@@ -1,0 +1,24 @@
+# Local agent files: kept on the developer's machine, not in the repo
+.shared-context/
+.claude/
+CLAUDE.md
+AGENTS.md
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# Node (apps)
+node_modules/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
