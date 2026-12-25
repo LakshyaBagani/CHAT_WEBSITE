@@ -59,14 +59,27 @@ func connect(hosts []string, keyspace string, timeout time.Duration) (*gocql.Ses
 	c.DefaultIdempotence = false
 	c.Logger = gocql.NewLogger(gocql.LogLevelNone) // each call reports its own error
 	if len(hosts) == 1 {
-		// One node behind a mapped port: do not look for others at the addresses
-		// that it has inside its network.
+		// One node, perhaps behind a mapped port: reach it at the configured
+		// address, not at the one that it has inside its network. Do not use
+		// DisableInitialHostLookup for this: with it, the driver can lose its
+		// connections for good when the node comes back.
 		if host, port, err := net.SplitHostPort(hosts[0]); err == nil {
 			c.Hosts = []string{host}
 			if c.Port, err = strconv.Atoi(port); err != nil {
 				return nil, fmt.Errorf("cassandra: port of %s: %w", hosts[0], err)
 			}
-			c.DisableInitialHostLookup = true
+			c.AddressTranslator = gocql.AddressTranslatorFunc(func(addr net.IP, port int) (net.IP, int) {
+				found, err := net.LookupIP(host) // it can have a new address after a restart
+				if err != nil || len(found) == 0 {
+					return addr, port
+				}
+				for _, ip := range found {
+					if ip.To4() != nil {
+						return ip, c.Port
+					}
+				}
+				return found[0], c.Port
+			})
 		}
 	} else {
 		c.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
