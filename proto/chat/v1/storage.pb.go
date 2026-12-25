@@ -296,7 +296,10 @@ type TaskRow struct {
 	//	*TaskRow_Receipts
 	//	*TaskRow_MediaLink
 	//	*TaskRow_Push
-	Work          isTaskRow_Work `protobuf_oneof:"work"`
+	Work isTaskRow_Work `protobuf_oneof:"work"`
+	// Trace of the request that made the task: the headers traceparent and
+	// tracestate. The record in Kafka continues it.
+	Trace         map[string]string `protobuf:"bytes,5,rep,name=trace,proto3" json:"trace,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -370,6 +373,13 @@ func (x *TaskRow) GetPush() *PushTask {
 		if x, ok := x.Work.(*TaskRow_Push); ok {
 			return x.Push
 		}
+	}
+	return nil
+}
+
+func (x *TaskRow) GetTrace() map[string]string {
+	if x != nil {
+		return x.Trace
 	}
 	return nil
 }
@@ -483,13 +493,18 @@ const file_chat_v1_storage_proto_rawDesc = "" +
 	"\tDeviceRow\x12)\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x15.common.v1.DeviceKindR\x04kind\x12-\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x17.chat.v1.DeviceRowStateR\x05state\x12\x1b\n" +
-	"\tacked_seq\x18\x03 \x01(\x03R\backedSeq\"\xd4\x01\n" +
+	"\tacked_seq\x18\x03 \x01(\x03R\backedSeq\"\xc1\x02\n" +
 	"\aTaskRow\x12'\n" +
 	"\x04copy\x18\x01 \x01(\v2\x11.chat.v1.CopyTaskH\x00R\x04copy\x123\n" +
 	"\breceipts\x18\x02 \x01(\v2\x15.chat.v1.ReceiptBatchH\x00R\breceipts\x12:\n" +
 	"\n" +
 	"media_link\x18\x03 \x01(\v2\x19.chat.v1.MediaLinkChangedH\x00R\tmediaLink\x12'\n" +
-	"\x04push\x18\x04 \x01(\v2\x11.chat.v1.PushTaskH\x00R\x04pushB\x06\n" +
+	"\x04push\x18\x04 \x01(\v2\x11.chat.v1.PushTaskH\x00R\x04push\x121\n" +
+	"\x05trace\x18\x05 \x03(\v2\x1b.chat.v1.TaskRow.TraceEntryR\x05trace\x1a8\n" +
+	"\n" +
+	"TraceEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x06\n" +
 	"\x04work\"x\n" +
 	"\bPushTask\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\"\n" +
@@ -514,7 +529,7 @@ func file_chat_v1_storage_proto_rawDescGZIP() []byte {
 }
 
 var file_chat_v1_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chat_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_chat_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_chat_v1_storage_proto_goTypes = []any{
 	(DeviceRowState)(0),      // 0: chat.v1.DeviceRowState
 	(*IdRow)(nil),            // 1: chat.v1.IdRow
@@ -522,27 +537,29 @@ var file_chat_v1_storage_proto_goTypes = []any{
 	(*DeviceRow)(nil),        // 3: chat.v1.DeviceRow
 	(*TaskRow)(nil),          // 4: chat.v1.TaskRow
 	(*PushTask)(nil),         // 5: chat.v1.PushTask
-	(*v1.ChatRef)(nil),       // 6: common.v1.ChatRef
-	(v1.DeviceKind)(0),       // 7: common.v1.DeviceKind
-	(*CopyTask)(nil),         // 8: chat.v1.CopyTask
-	(*ReceiptBatch)(nil),     // 9: chat.v1.ReceiptBatch
-	(*MediaLinkChanged)(nil), // 10: chat.v1.MediaLinkChanged
-	(*v11.PushCommand)(nil),  // 11: notification.v1.PushCommand
+	nil,                      // 6: chat.v1.TaskRow.TraceEntry
+	(*v1.ChatRef)(nil),       // 7: common.v1.ChatRef
+	(v1.DeviceKind)(0),       // 8: common.v1.DeviceKind
+	(*CopyTask)(nil),         // 9: chat.v1.CopyTask
+	(*ReceiptBatch)(nil),     // 10: chat.v1.ReceiptBatch
+	(*MediaLinkChanged)(nil), // 11: chat.v1.MediaLinkChanged
+	(*v11.PushCommand)(nil),  // 12: notification.v1.PushCommand
 }
 var file_chat_v1_storage_proto_depIdxs = []int32{
-	6,  // 0: chat.v1.IdRow.chat:type_name -> common.v1.ChatRef
-	7,  // 1: chat.v1.DeviceRow.kind:type_name -> common.v1.DeviceKind
+	7,  // 0: chat.v1.IdRow.chat:type_name -> common.v1.ChatRef
+	8,  // 1: chat.v1.DeviceRow.kind:type_name -> common.v1.DeviceKind
 	0,  // 2: chat.v1.DeviceRow.state:type_name -> chat.v1.DeviceRowState
-	8,  // 3: chat.v1.TaskRow.copy:type_name -> chat.v1.CopyTask
-	9,  // 4: chat.v1.TaskRow.receipts:type_name -> chat.v1.ReceiptBatch
-	10, // 5: chat.v1.TaskRow.media_link:type_name -> chat.v1.MediaLinkChanged
+	9,  // 3: chat.v1.TaskRow.copy:type_name -> chat.v1.CopyTask
+	10, // 4: chat.v1.TaskRow.receipts:type_name -> chat.v1.ReceiptBatch
+	11, // 5: chat.v1.TaskRow.media_link:type_name -> chat.v1.MediaLinkChanged
 	5,  // 6: chat.v1.TaskRow.push:type_name -> chat.v1.PushTask
-	11, // 7: chat.v1.PushTask.command:type_name -> notification.v1.PushCommand
-	8,  // [8:8] is the sub-list for method output_type
-	8,  // [8:8] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	6,  // 7: chat.v1.TaskRow.trace:type_name -> chat.v1.TaskRow.TraceEntry
+	12, // 8: chat.v1.PushTask.command:type_name -> notification.v1.PushCommand
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_storage_proto_init() }
@@ -563,7 +580,7 @@ func file_chat_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_storage_proto_rawDesc), len(file_chat_v1_storage_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

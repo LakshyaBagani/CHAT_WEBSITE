@@ -1,0 +1,236 @@
+// Package actor runs one goroutine for each active user. It owns the user's log
+// in memory, collects the requests that wait, and saves them in one batch.
+package actor
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+)
+
+var (
+	// ErrBusy means that the user's inbox or task list is full. Try again.
+	ErrBusy = userlog.ErrBusy
+	// ErrUnavailable means that the request may or may not have been carried
+	// out. Try again, perhaps at another master.
+	ErrUnavailable = errors.New("not available now")
+)
+
+// Config has the limits of the actors.
+type Config struct {
+	Inbox      int           // requests that can wait for one user
+	Idle       time.Duration // an actor stops after this time without work
+	FlushDelay time.Duration // how long acks and finished tasks wait for a batch
+	Limits     userlog.Limits
+}
+
+// Deps are what the actors work with.
+type Deps struct {
+	Log     LogStore
+	Hints   HintStore
+	Devices Deliverer
+	Routes  RouteSource
+	Tasks   TaskSender
+	Users   DeviceLister
+	Slaves  Publisher
+	Metrics *metrics.Metrics
+	Logger  *slog.Logger
+}
+
+// Budget limits the memory of all cached logs of one server, in all shards.
+type Budget struct {
+	limit int64
+	used  atomic.Int64
+	m     *metrics.Metrics
+}
+
+// NewBudget makes a budget of some bytes.
+func NewBudget(limit int64, m *metrics.Metrics) *Budget { return &Budget{limit: limit, m: m} }
+
+// Add changes the memory in use and reports whether it is over the limit.
+func (b *Budget) Add(bytes int) (over bool) {
+	used := b.used.Add(int64(bytes))
+	b.m.CacheBytes.Set(float64(used))
+	return used > b.limit
+}
+
+// Mastership is what one term as master gives to the registry.
+type Mastership struct {
+	// Current returns this master's number. It is false when the server must
+	// not accept work.
+	Current func() (epoch int64, ok bool)
+	// Warm takes the copy that this server had of a user as a slave, or nil.
+	Warm func(userlog.UserID) *userlog.State
+}
+
+// Registry has the actors of one shard for one term as master. A user never has
+// two actors in one registry.
+type Registry struct {
+	config Config
+	deps   Deps
+	term   Mastership
+	budget *Budget
+
+	ctx  context.Context // ends all actors; the registry is their owner
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
+	mu     sync.Mutex
+	closed bool
+	actors map[userlog.UserID]*Actor
+	order  *list.List // of *Actor, the most recently used first
+}
+
+// NewRegistry makes an empty registry. Close must be called.
+func NewRegistry(c Config, d Deps, term Mastership, budget *Budget) *Registry {
+	ctx, stop := context.WithCancel(context.Background())
+	return &Registry{config: c, deps: d, term: term, budget: budget, ctx: ctx, stop: stop,
+		actors: map[userlog.UserID]*Actor{}, order: list.New()}
+}
+
+// Do gives an operation to the user's actor and waits for the answer. Its errors
+// are ErrBusy, ErrUnavailable, those of the operation, and ctx's.
+func (r *Registry) Do(ctx context.Context, u userlog.UserID, op Op) (any, error) {
+	wait, err := r.Start(ctx, u, op)
+	if err != nil {
+		return nil, err
+	}
+	return wait()
+}
+
+// Start gives an operation to the user's actor. Operations of one user are
+// carried out in the order of the calls. wait must be called for the answer.
+func (r *Registry) Start(ctx context.Context, u userlog.UserID, op Op) (wait func() (any, error), err error) {
+	j := &job{op: op, gone: ctx.Done(), reply: make(chan reply, 1)}
+	if err := r.submit(u, j); err != nil {
+		return nil, err
+	}
+	return func() (any, error) {
+		select {
+		case answer := <-j.reply:
+			return answer.answer, answer.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}, nil
+}
+
+// Tell gives an operation to the user's actor without waiting. It is lost if the
+// inbox is full.
+func (r *Registry) Tell(u userlog.UserID, op Op) { _ = r.submit(u, &job{op: op}) }
+
+func (r *Registry) submit(u userlog.UserID, j *job) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return ErrUnavailable
+	}
+	a := r.actors[u]
+	if a == nil {
+		a = newActor(r, u)
+		r.actors[u] = a
+		a.place = r.order.PushFront(a)
+		r.deps.Metrics.Actors.Inc()
+		r.wg.Go(a.run)
+	} else {
+		r.order.MoveToFront(a.place)
+	}
+	select {
+	case a.inbox <- j:
+		return nil
+	default:
+		return ErrBusy
+	}
+}
+
+// Has reports whether a user has an actor now.
+func (r *Registry) Has(u userlog.UserID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.actors[u] != nil
+}
+
+// leave removes an actor that wants to stop. It fails if a request came in the
+// meantime, unless force is set: then the actor must answer what is left.
+func (r *Registry) leave(a *Actor, force bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(a.inbox) > 0 && !force {
+		return false
+	}
+	if r.actors[a.user] == a {
+		delete(r.actors, a.user)
+		r.order.Remove(a.place)
+		r.deps.Metrics.Actors.Dec()
+	}
+	return true
+}
+
+// resize accounts for the memory of one actor. Over the limit it asks the least
+// recently used ones to stop. They do so only while they have nothing to do.
+func (r *Registry) resize(change int) {
+	const atOnce = 8
+	if !r.budget.Add(change) || change <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.order.Back()
+	for range atOnce {
+		if e == nil {
+			return
+		}
+		select {
+		case e.Value.(*Actor).evict <- struct{}{}:
+		default: // it was asked before
+		}
+		e = e.Prev()
+	}
+}
+
+// Drop stops the actors of users for which lost is true, and waits for them.
+func (r *Registry) Drop(lost func(userlog.UserID) bool) {
+	r.mu.Lock()
+	var leaving []*Actor
+	for u, a := range r.actors {
+		if lost(u) {
+			leaving = append(leaving, a)
+		}
+	}
+	r.mu.Unlock()
+	for _, a := range leaving {
+		a.stop()
+	}
+	for _, a := range leaving {
+		<-a.stopped
+	}
+}
+
+// Close stops all actors and waits for them. They save waiting acks first.
+func (r *Registry) Close() {
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	r.stop()
+	r.wg.Wait()
+}
+
+// Tasks returns the number of unfinished tasks and the time of the oldest.
+func (r *Registry) Tasks() (waiting int, oldest time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.actors {
+		waiting += int(a.waiting.Load())
+		if ms := a.oldestMs.Load(); ms > 0 {
+			oldest = earliest(oldest, time.UnixMilli(ms))
+		}
+	}
+	return waiting, oldest
+}

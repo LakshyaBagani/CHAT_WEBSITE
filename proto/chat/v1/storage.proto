@@ -55,6 +55,9 @@ message TaskRow {
     MediaLinkChanged media_link = 3;
     PushTask push = 4;
   }
+  // Trace of the request that made the task: the headers traceparent and
+  // tracestate. The record in Kafka continues it.
+  map<string, string> trace = 5;
 }
 
 // PushTask is sent only if the phone has not confirmed seq by the deadline.

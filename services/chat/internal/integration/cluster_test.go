@@ -1,0 +1,365 @@
+//go:build integration
+
+// Package integration runs the real program, several servers of it, against real
+// Cassandra, Kafka, Redis and ZooKeeper. Connection, User and Group are
+// stand-ins in the test.
+package integration
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	gocql "github.com/apache/cassandra-gocql-driver/v2"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	"log/slog"
+
+	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
+)
+
+const (
+	servers  = 3
+	keyspace = "chat"
+)
+
+// cluster is the whole installation.
+type cluster struct {
+	t       *testing.T
+	binary  string
+	env     []string
+	brokers string
+	kafka   *kgo.Client
+	redis   *redis.Client
+	db      *gocql.Session
+	watcher *shardroute.Watcher
+	servers []*server
+	people  *directory
+	devices *devices
+
+	mu    sync.Mutex
+	conns map[string]*grpc.ClientConn
+}
+
+// server is one Chat process.
+type server struct {
+	name, addr, admin string
+	log               *os.File
+
+	mu  sync.Mutex // guards cmd
+	cmd *exec.Cmd
+}
+
+func freeAddr(t *testing.T) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().String()
+}
+
+func must[T any](t testing.TB) func(T, error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func check(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startCluster(t *testing.T) *cluster {
+	c := &cluster{t: t, conns: map[string]*grpc.ClientConn{}}
+	dir := t.TempDir()
+	var cassandraAddr, redisAddr, zooAddr string
+	var wg sync.WaitGroup // testkit's Fatal ends only its goroutine; the check below notices
+	wg.Go(func() { cassandraAddr = testkit.Cassandra(t) })
+	wg.Go(func() { redisAddr = testkit.Redis(t) })
+	wg.Go(func() { c.brokers = testkit.Kafka(t) })
+	wg.Go(func() { zooAddr = testkit.ZooKeeper(t) })
+	wg.Go(func() {
+		c.binary = filepath.Join(dir, "chat")
+		if out, err := exec.Command("go", "build", "-race", "-o", c.binary, "../../cmd/chat").CombinedOutput(); err != nil {
+			t.Errorf("build: %v\n%s", err, out)
+		}
+	})
+	wg.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+
+	c.redis = redis.NewClient(&redis.Options{Addr: redisAddr})
+	t.Cleanup(func() { _ = c.redis.Close() })
+	c.kafka = must[*kgo.Client](t)(kgo.NewClient(kgo.SeedBrokers(c.brokers)))
+	t.Cleanup(c.kafka.Close)
+	c.createTopics()
+	c.connectCassandra(cassandraAddr)
+	c.people = newDirectory(t, c.redis)
+	c.devices = newDevices(t, c)
+
+	c.env = []string{
+		"APP_ENV=dev", "SERVICE_NAME=chat", "LOG_LEVEL=info", "PATH=" + os.Getenv("PATH"),
+		"CASSANDRA_HOSTS=" + cassandraAddr, "CASSANDRA_KEYSPACE=" + keyspace, "ZOOKEEPER_SERVERS=" + zooAddr,
+		"REDIS_ADDR=" + redisAddr, "KAFKA_BROKERS=" + c.brokers,
+		"USER_ADDR=" + c.people.addr, "GROUP_ADDR=" + c.people.addr,
+		"ZK_SESSION_TIMEOUT=3s", "CHAT_SWEEP_EVERY=5s", "CHAT_PUSH_WAIT=2s",
+	}
+	c.run("migrate")
+	c.run("migrate") // it can be repeated
+	c.run("ring", "init", "s0", "s1")
+	c.run("ring", "init", "s0", "s1")
+
+	session := must[*shardroute.Session](t)(shardroute.Dial([]string{zooAddr}, 5*time.Second, slog.New(slog.DiscardHandler)))
+	c.watcher = shardroute.NewWatcher(session, slog.New(slog.DiscardHandler))
+	ctx, stop := context.WithCancel(context.Background())
+	watched := make(chan struct{})
+	go func() { defer close(watched); _ = c.watcher.Run(ctx) }()
+	t.Cleanup(func() { stop(); <-watched; session.Close() })
+
+	for i := range servers {
+		s := &server{name: fmt.Sprintf("chat-%d", i+1), addr: freeAddr(t), admin: freeAddr(t)}
+		s.log = must[*os.File](t)(os.Create(filepath.Join(dir, s.name+".log")))
+		c.servers = append(c.servers, s)
+		c.start(s)
+	}
+	t.Cleanup(func() {
+		for _, s := range c.servers {
+			s.signal(syscall.SIGKILL)
+			s.wait()
+		}
+	})
+	c.waitForMasters()
+	return c
+}
+
+func (c *cluster) createTopics() {
+	list := must[*os.File](c.t)(os.Open("../../../../deploy/kafka/topics.txt"))
+	defer func() { _ = list.Close() }()
+	admin := kadm.NewClient(c.kafka)
+	for lines := bufio.NewScanner(list); lines.Scan(); {
+		fields := strings.Fields(lines.Text())
+		if len(fields) != 3 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		partitions := must[int](c.t)(strconv.Atoi(fields[1]))
+		_, err := admin.CreateTopic(c.t.Context(), int32(partitions), 1, nil, fields[0])
+		check(c.t, err)
+	}
+}
+
+func (c *cluster) connectCassandra(addr string) {
+	host, port, err := net.SplitHostPort(addr)
+	check(c.t, err)
+	config := gocql.NewCluster(host)
+	config.Port = must[int](c.t)(strconv.Atoi(port))
+	config.DisableInitialHostLookup = true
+	config.Timeout, config.ConnectTimeout = 30*time.Second, 30*time.Second
+	config.Logger = gocql.NewLogger(gocql.LogLevelNone)
+	config.Consistency = gocql.LocalQuorum
+	c.db = must[*gocql.Session](c.t)(config.CreateSession())
+	c.t.Cleanup(c.db.Close)
+	check(c.t, c.db.Query(`CREATE KEYSPACE `+keyspace+` WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}`).ExecContext(c.t.Context()))
+}
+
+// rows counts the rows of a user.
+func (c *cluster) rows(user, kind string) (n int) {
+	id := gocql.UUID(uuid.MustParse(user))
+	err := c.db.Query(`SELECT COUNT(sort_key) FROM `+keyspace+`.user_log WHERE user_id = ? AND kind = ?`, id, kind).ScanContext(c.t.Context(), &n)
+	if err != nil {
+		c.t.Error(err)
+	}
+	return n
+}
+
+// run runs a subcommand of the program.
+func (c *cluster) run(args ...string) {
+	c.t.Helper()
+	cmd := exec.Command(c.binary, args...)
+	cmd.Env = c.env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		c.t.Fatalf("%v: %v\n%s", args, err, out)
+	}
+}
+
+func (c *cluster) start(s *server) {
+	cmd := exec.Command(c.binary)
+	cmd.Env = append([]string{"INSTANCE_ID=" + s.name, "ADVERTISE_ADDR=" + s.addr, "GRPC_ADDR=" + s.addr, "ADMIN_ADDR=" + s.admin}, c.env...)
+	cmd.Stdout, cmd.Stderr = s.log, s.log
+	if err := cmd.Start(); err != nil {
+		c.t.Error(err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cmd = cmd
+}
+
+func (s *server) signal(sig syscall.Signal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil {
+		_ = s.cmd.Process.Signal(sig) // it may have ended
+	}
+}
+
+// wait returns how the process ended.
+func (s *server) wait() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd == nil {
+		return nil
+	}
+	err := s.cmd.Wait()
+	s.cmd = nil
+	return err
+}
+
+func (c *cluster) waitForMasters() {
+	c.t.Helper()
+	testkit.Eventually(c.t, 40*time.Second, "a master for each shard", func() bool {
+		for _, shard := range []shardroute.ShardID{"s0", "s1"} {
+			master, ok := c.watcher.Table().Master(shard)
+			if !ok || c.metric(c.at(master.Addr), "chat_master", `shard="`+string(shard)+`"`) != 1 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func (c *cluster) at(addr string) *server {
+	for _, s := range c.servers {
+		if s.addr == addr {
+			return s
+		}
+	}
+	return nil
+}
+
+func (c *cluster) masterOf(user string) (*server, int64) {
+	master, ok := c.watcher.Table().MasterOf(uuid.MustParse(user))
+	if !ok {
+		return nil, 0
+	}
+	return c.at(master.Addr), master.Epoch
+}
+
+// metric adds up a metric of one server. It is -1 if the server does not answer.
+func (c *cluster) metric(s *server, name, label string) (sum float64) {
+	if s == nil {
+		return -1
+	}
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + s.admin + "/metrics")
+	if err != nil {
+		return -1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for lines := bufio.NewScanner(resp.Body); lines.Scan(); {
+		line := lines.Text()
+		rest, ok := strings.CutPrefix(line, name)
+		if ok && (rest[0] == '{' || rest[0] == ' ') && strings.Contains(rest, label) {
+			value, _ := strconv.ParseFloat(line[strings.LastIndex(line, " ")+1:], 64)
+			sum += value
+		}
+	}
+	return sum
+}
+
+func (c *cluster) conn(addr string) *grpc.ClientConn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conns[addr] == nil {
+		conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(),
+			grpc.WithConnectParams(grpc.ConnectParams{MinConnectTimeout: time.Second,
+				Backoff: backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.5, MaxDelay: 500 * time.Millisecond}}))
+		if err != nil {
+			panic(err)
+		}
+		c.conns[addr] = conn
+	}
+	return c.conns[addr]
+}
+
+var errGaveUp = errors.New("no answer for two minutes")
+
+// call repeats a call until it has a final answer. It mostly goes to the user's
+// master, and sometimes to any server.
+func call[Resp any](c *cluster, user string, f func(chatv1.ChatServiceClient, context.Context) (Resp, error)) (Resp, error) {
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		target := c.servers[rand.N(len(c.servers))]
+		if master, _ := c.masterOf(user); master != nil && rand.N(10) > 0 {
+			target = master
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := f(chatv1.NewChatServiceClient(c.conn(target.addr)), ctx)
+		cancel()
+		switch status.Code(err) {
+		case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Canceled:
+		default:
+			return resp, err
+		}
+		if time.Now().After(deadline) {
+			return resp, fmt.Errorf("%w: %w", errGaveUp, err)
+		}
+		time.Sleep(20*time.Millisecond + rand.N(80*time.Millisecond))
+	}
+}
+
+// logs returns everything that the servers have logged.
+func (c *cluster) logs() string {
+	var all strings.Builder
+	for _, s := range c.servers {
+		f := must[*os.File](c.t)(os.Open(s.log.Name()))
+		_, err := io.Copy(&all, f)
+		check(c.t, errors.Join(err, f.Close()))
+	}
+	return all.String()
+}
+
+// container runs a docker command on the test's container behind an address.
+func container(t *testing.T, action, addr string) {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	check(t, err)
+	id := strings.TrimSpace(string(must[[]byte](t)(exec.Command("docker", "ps", "--quiet", "--filter", "publish="+port).Output())))
+	if id == "" || strings.Contains(id, "\n") {
+		t.Fatalf("containers at port %s: %q", port, id)
+	}
+	if out, err := exec.Command("docker", action, id).CombinedOutput(); err != nil {
+		t.Fatalf("docker %s: %v\n%s", action, err, out)
+	}
+}
