@@ -1,0 +1,20 @@
+# Online, last seen and typing. It has no HTTP API and no database of its own.
+services:
+  presence:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/presence
+    build: { args: { SERVICE: presence } }
+    environment:
+      SERVICE_NAME: presence
+      INSTANCE_ID: presence-1
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      USER_ADDR: dns:///user:9090
+      GROUP_ADDR: dns:///group:9090
+      CONNECTION_ADDR: dns:///connection:9090
+      GOMEMLIMIT: 80MiB
+    ports: [127.0.0.1:19108:9100]
+    mem_limit: 96m
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
