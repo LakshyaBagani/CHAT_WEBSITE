@@ -1,0 +1,1 @@
+{ "message": { "token": "phone-token", "data": { "type": "ring" }, "android": { "priority": "HIGH", "ttl": "45.000s" } } }

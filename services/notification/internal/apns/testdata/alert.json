@@ -1,0 +1,4 @@
+{
+  "aps": { "alert": { "title": "Asha", "body": "hi <3" }, "sound": "default", "thread-id": "direct:1", "mutable-content": 1 },
+  "type": "message"
+}

@@ -1,0 +1,8 @@
+{
+  "message": {
+    "token": "phone-token",
+    "notification": { "title": "Asha", "body": "hi <3" },
+    "data": { "type": "message" },
+    "android": { "priority": "HIGH", "ttl": "90.000s", "notification": { "tag": "m1" } }
+  }
+}
