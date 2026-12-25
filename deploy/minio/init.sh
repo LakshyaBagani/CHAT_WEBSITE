@@ -7,6 +7,9 @@ mc alias set local http://minio:9000 admin "$MINIO_ADMIN_PASSWORD" >/dev/null
 mc mb --ignore-existing local/media local/transfer
 # A safety net: Media deletes the parts itself.
 mc ilm import local/transfer < /init/transfer-lifecycle.json
+# Uploads can be continued for 7 days, but the server's default is to drop them
+# after 1. Media gives up older ones itself; this is the safety net.
+mc admin config set local api stale_uploads_expiry=192h >/dev/null
 mc admin policy create local media /init/media-policy.json
 mc admin user add local "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
 # "attach" fails when it is attached already, so look at the result instead.

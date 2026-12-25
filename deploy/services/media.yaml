@@ -1,0 +1,38 @@
+# Passes for uploads and downloads, how long files live, and the history transfer
+# to a new device. The files go directly between the apps and the storage.
+services:
+  media:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/media
+    build: { args: { SERVICE: media } }
+    environment: &env
+      SERVICE_NAME: media
+      INSTANCE_ID: media-1
+      POSTGRES_DSN: postgres://media_service:${MEDIA_DB_PASSWORD}@postgres:5432/media_db
+      USER_ADDR: dns:///user:9090
+      CONNECTION_ADDR: dns:///connection:9090
+      S3_ENDPOINT: minio:9000
+      # The signature covers the host name, so this is the one that the apps use.
+      S3_PUBLIC_ENDPOINT: http://localhost:19000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      GOMEMLIMIT: 80MiB
+    ports: [127.0.0.1:19109:9100]
+    mem_limit: 96m
+    depends_on:
+      media-migrate: { condition: service_completed_successfully }
+      kafka-init: { condition: service_completed_successfully }
+      minio-init: { condition: service_completed_successfully }
+
+  media-migrate:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/media
+    build: { args: { SERVICE: media } }
+    command: [migrate]
+    environment: *env
+    restart: "no"
+    healthcheck: { disable: true }
+    mem_limit: 64m
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }

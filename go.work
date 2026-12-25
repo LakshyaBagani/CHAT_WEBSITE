@@ -4,6 +4,7 @@ use (
 	./proto
 	./services/connection
 	./services/group
+	./services/media
 	./services/presence
 	./services/user
 	./shared
