@@ -1,0 +1,63 @@
+# Chat: three servers. Each is a candidate for both shards, so each shard has one
+# master and two slaves. chat-ring-init makes the list of shards, once.
+services:
+  chat-1: &server
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/chat
+    build: { args: { SERVICE: chat } }
+    environment: &env
+      SERVICE_NAME: chat
+      INSTANCE_ID: chat-1
+      ADVERTISE_ADDR: chat-1:9090
+      CASSANDRA_HOSTS: cassandra:9042
+      CASSANDRA_KEYSPACE: chat
+      ZOOKEEPER_SERVERS: zookeeper:2181
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      USER_ADDR: dns:///user:9090
+      GROUP_ADDR: dns:///group:9090
+      CHAT_SHARDS: s0,s1
+      CHAT_CACHE_BYTES: "67108864" # what fits into the memory limit
+      GOMEMLIMIT: 220MiB
+    ports: [127.0.0.1:19101:9100]
+    networks: { default: { aliases: [chat] } }
+    mem_limit: 256m
+    depends_on:
+      chat-migrate: { condition: service_completed_successfully }
+      chat-ring-init: { condition: service_completed_successfully }
+      kafka-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  chat-2:
+    <<: *server
+    environment:
+      <<: *env
+      INSTANCE_ID: chat-2
+      ADVERTISE_ADDR: chat-2:9090
+    ports: [127.0.0.1:19102:9100]
+
+  chat-3:
+    <<: *server
+    environment:
+      <<: *env
+      INSTANCE_ID: chat-3
+      ADVERTISE_ADDR: chat-3:9090
+    ports: [127.0.0.1:19103:9100]
+
+  chat-migrate: &once
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/chat
+    build: { args: { SERVICE: chat } }
+    command: [migrate]
+    environment: *env
+    restart: "no"
+    healthcheck: { disable: true }
+    mem_limit: 64m
+    depends_on:
+      cassandra-init: { condition: service_completed_successfully }
+
+  chat-ring-init:
+    <<: *once
+    command: [ring, init, s0, s1]
+    depends_on:
+      zookeeper: { condition: service_healthy }
