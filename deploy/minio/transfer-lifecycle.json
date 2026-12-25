@@ -1,0 +1,5 @@
+{
+  "Rules": [
+    { "ID": "delete-old-parts", "Status": "Enabled", "Filter": { "Prefix": "" }, "Expiration": { "Days": 8 } }
+  ]
+}

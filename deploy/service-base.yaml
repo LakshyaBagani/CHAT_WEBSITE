@@ -1,0 +1,26 @@
+# What all of our own services have in common. A file in deploy/services/ takes
+# it over with "extends". See deploy/README.md.
+services:
+  base:
+    build:
+      context: ..
+      dockerfile: deploy/image/Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: dev
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Without the observability profile nothing listens there. The services
+      # then drop traces and say so in one log line a minute.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      KAFKA_BROKERS: kafka:9092
+    # Longer than the 25 seconds that a clean shutdown may take.
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, /ready]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
