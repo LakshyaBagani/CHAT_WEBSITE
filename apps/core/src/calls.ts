@@ -72,6 +72,7 @@ export class Calls {
       if (data.result === 'already_running') { this.set({ id: data.call_id }); return await this.joinRunning(data.call_id); }
       if (data.result !== 'ok') return this.finish(resultText[data.result] ?? 'The call could not be started');
       this.access = data.access;
+      if (chatRef(chat).kind === 'group') this.running(chatRef(chat).id, { call_id: id, video });
       if (data.access?.livekit) await this.enterRoom(data.access);
     } catch (e) { this.failed(e); }
   }
@@ -153,12 +154,14 @@ export class Calls {
         return;
       case 'call.stopped': return this.stopped(d.call_id, d.reason);
       case 'call.signal': if (this.is(d.call_id)) this.signal(d.payload); return;
-      case 'call.available': {
-        const all = { ...this.client.store.get().groupCalls };
-        if (d.active) all[d.group_id] = { call_id: d.call_id, video: d.video }; else delete all[d.group_id];
-        this.client.store.set({ groupCalls: all });
-      }
+      case 'call.available': this.running(d.group_id, d.active ? { call_id: d.call_id, video: d.video } : null);
     }
+  }
+  /** Shows or hides "Join" in a group. The server announces the end of every call, but the start only to groups that are too large to ring. */
+  private running(group: string, call: { call_id: string; video: boolean } | null): void {
+    const all = { ...this.client.store.get().groupCalls };
+    if (call) all[group] = call; else delete all[group];
+    this.client.store.set({ groupCalls: all });
   }
   private access: CallAccess | null = null;
 
@@ -166,6 +169,7 @@ export class Calls {
     const left = d.expires_at_ms - this.client.api.now();
     const c = this.call;
     if (left <= 0 || c?.id === d.call_id) return;
+    if (d.chat.kind === 'group') this.running(d.chat.id, { call_id: d.call_id, video: d.video });
     if (this.busy() && c) {
       // Two people who call each other at once: the call of the smaller user id wins.
       const both = !c.incoming && c.phase === 'ringing' && c.chat === chatKey(d.chat) && d.chat.kind === 'direct';
