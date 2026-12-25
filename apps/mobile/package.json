@@ -1,0 +1,74 @@
+{
+  "name": "@chat/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start --dev-client --port 8082",
+    "ios": "expo run:ios --port 8082",
+    "android": "expo run:android --port 8082",
+    "ports": "for p in 8082 18080 19000 17880 17881; do adb reverse tcp:$p tcp:$p; done",
+    "prebuild": "expo prebuild --no-install",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@config-plugins/react-native-webrtc": "15.0.2",
+    "@livekit/react-native": "3.2.0",
+    "@livekit/react-native-expo-plugin": "1.2.0",
+    "@livekit/react-native-webrtc": "150.2.0",
+    "@react-navigation/native": "^7",
+    "@react-navigation/native-stack": "^7",
+    "expo": "~58.1.5",
+    "expo-asset": "~58.0.21",
+    "expo-audio": "~58.0.12",
+    "expo-build-properties": "~58.0.12",
+    "expo-camera": "~58.0.15",
+    "expo-clipboard": "~58.0.4",
+    "expo-contacts": "~58.0.12",
+    "expo-dev-client": "~58.0.23",
+    "expo-device": "~58.0.5",
+    "expo-document-picker": "~58.0.5",
+    "expo-file-system": "~58.0.18",
+    "expo-haptics": "~58.0.8",
+    "expo-image": "~58.0.19",
+    "expo-image-manipulator": "~58.0.16",
+    "expo-image-picker": "~58.0.10",
+    "expo-keep-awake": "~58.0.4",
+    "expo-localization": "~58.0.5",
+    "expo-secure-store": "~58.0.4",
+    "expo-sharing": "~58.0.25",
+    "expo-sqlite": "~58.0.20",
+    "expo-status-bar": "~58.0.6",
+    "expo-system-ui": "~58.0.7",
+    "expo-video": "~58.0.14",
+    "expo-video-thumbnails": "~58.0.3",
+    "libphonenumber-js": "^1",
+    "livekit-client": "^2.26.3",
+    "qrcode": "^1.5.4",
+    "react": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-nitro-modules": "0.37.2",
+    "react-native-quick-base64": "3.0.3",
+    "react-native-quick-crypto": "1.1.12",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-screens": "~4.31.0",
+    "react-native-svg": "15.16.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7",
+    "@types/node": "^22",
+    "@types/qrcode": "^1",
+    "@types/react": "~19.3.0",
+    "better-sqlite3": "^12",
+    "typescript": "~5.9.3",
+    "vitest": "^4"
+  },
+  "expo": {
+    "install": {
+      "exclude": [
+        "typescript"
+      ]
+    }
+  }
+}

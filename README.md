@@ -1,6 +1,6 @@
 # Chat App
 
-The backend of a real-time chat and calling app: one-to-one and group messages, files, presence, push notifications, and audio and video calls. It is written in Go as eight microservices.
+A real-time chat and calling app: one-to-one and group messages, files, presence, and audio and video calls. The backend is eight microservices in Go. The clients are a website in React and an iOS and Android app in React Native.
 
 ![Architecture](docs/architecture.png)
 
@@ -18,6 +18,8 @@ The backend of a real-time chat and calling app: one-to-one and group messages, 
 | [Notification](services/notification) | Push notifications and muted chats | PostgreSQL |
 
 Services call each other with gRPC and share events through Kafka. Envoy is the gateway, ZooKeeper chooses the masters of Chat, and LiveKit and coturn carry the media of calls.
+
+The clients are in [apps](apps): the [website](apps/web), the [phone app](apps/mobile), and the [core](apps/core) that both share.
 
 ## How a message is kept safe
 
@@ -39,6 +41,8 @@ make help        # everything else
 
 The API is then at `http://localhost:18080`. No SMS or push is really sent: login codes and pushes can be read on local pages, see [deploy/README.md](deploy/README.md).
 
+Then start the clients: see [apps/README.md](apps/README.md).
+
 ## Test it
 
 ```
@@ -50,6 +54,7 @@ make e2e-chaos          # the same while servers are killed, paused and restarte
 
 ## Documents
 
+- [Clients](apps/README.md): the website and the phone app
 - [High-level design](docs/HLD.md): requirements, scale and decisions
 - [Low-level design](docs/LLD.md), and one page for [each service](docs/lld)
 - Contracts: [HTTP](docs/contracts/http-api.md), [WebSocket](docs/contracts/websocket.md), [events](docs/contracts/events.md), [Redis](docs/contracts/redis.md), [storage](docs/contracts/storage.md)
@@ -58,6 +63,6 @@ make e2e-chaos          # the same while servers are killed, paused and restarte
 
 1. **Design**: done.
 2. **Backend**: done and tested on one machine.
-3. **Load test on one server**: next.
-4. **Deployment on AWS**: planned.
-5. **Website and mobile app**: planned.
+3. **Website and phone app**: done and tested on one machine. Push notifications on the phone are not connected yet.
+4. **Load test on one server**: next.
+5. **Deployment on AWS**: planned.
