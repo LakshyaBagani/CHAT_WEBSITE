@@ -61,7 +61,9 @@ func ZooKeeper(t testing.TB) (addr string) {
 	t.Helper()
 	return start(t, zookeeperImage, "2181/tcp",
 		testcontainers.WithEnv(map[string]string{"ZOO_TICK_TIME": "500", "JVMFLAGS": "-Xmx128m"}),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("binding to port")),
+		// Its last line at the start. Between "binding to port" and this one it
+		// still refuses clients.
+		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("ZooKeeper audit is")),
 	)
 }
 
