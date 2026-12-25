@@ -1,0 +1,176 @@
+# Chat service
+
+Checks, saves, copies and delivers messages, ticks, edits and deletes. Read [LLD sections 3 to 7](../LLD.md#3-shard-routing) first; this file adds what is needed to build it.
+
+**APIs:** `ChatService`, `ReplicaService` (`proto/chat/v1/chat.proto`). No HTTP.
+**Data:** Cassandra [`user_log`, `task_hints`](../contracts/storage.md#1-cassandra-keyspace-chat). Reads Redis `acl:*`, `conn:user:*`.
+**Kafka:** sends `chat.copies`, `chat.copies.retry`, `chat.receipts`, `chat.media-links`, `notify.push`, `failed.chat`. Reads `chat.copies`, `chat.copies.retry`, `chat.receipts`, `user.events`, `group.events`.
+
+## Packages
+
+| Package | Content |
+|---|---|
+| `internal/userlog` | `State` (one user's cached log) and pure planning: request + state + time → `Batch` + answers. No IO |
+| `internal/actor` | One goroutine per user, registry, eviction |
+| `internal/shard` | Candidate, master, takeover, sweep, slave |
+| `internal/access` | Block and membership checks: Redis, then User or Group |
+| `internal/deliver` | Routes and `Push` calls |
+| `internal/cassandra` | `LogStore`, `HintStore` |
+| `internal/events` | Task sender, consumers |
+| `internal/grpcapi` | Handlers, forwarding to the master |
+
+Planning is separate from IO because it holds nearly all the rules and can be tested with tables.
+
+```go
+// userlog
+type State struct { /* static columns, devices, waiting messages, tasks, id and last caches */ }
+
+// Batch is one atomic change. The same value goes to Cassandra, to State.Apply and to the slaves.
+type Batch struct {
+	FromRev, ToRev   int64
+	Static           Static
+	Puts             []Row          // Row.OnlyIfNew marks id rows
+	Deletes          []RowKey
+	DeleteMsgsUpTo   int64
+}
+func (s *State) PlanSend(b *Batch, req Send, now time.Time) (SendOutcome, error) // ErrNeedID, ErrNeedLast: load, then plan again
+func (s *State) PlanAppend(b *Batch, e Entry, now time.Time) AppendOutcome
+func (s *State) PlanAck(b *Batch, d DeviceID, seq int64)
+func (s *State) PlanRead(b *Batch, r Read)
+func (s *State) Apply(b Batch)
+
+// actor declares what it needs
+type LogStore interface {
+	Claim(ctx context.Context, u UserID, epoch int64) (Static, error)       // ErrNewerMaster
+	Load(ctx context.Context, u UserID, after int64) (Loaded, error)        // devices, messages, tasks
+	IDRow(ctx context.Context, u UserID, id MessageID) (IDRow, bool, error)
+	LastRow(ctx context.Context, u UserID, k ChainKey) (LastRow, bool, error)
+	Messages(ctx context.Context, u UserID, after int64, limit int) ([]Entry, error)
+	Write(ctx context.Context, u UserID, epoch int64, b Batch) error        // ErrConflict, ErrUnknown
+}
+```
+
+## The actor
+
+State: `inbox chan request` (256), `State`, `claimedEpoch`, routes with `sent_seq`, one timer for the next flush, push deadline or retry.
+
+Loop:
+
+1. Wait for a request, the timer, or stop.
+2. Collect what waits: up to 32 requests or 64 KB.
+3. If there is no state: claim, then load. If the claim finds a newer master, answer `UNAVAILABLE` and stop.
+4. Plan each request in order into one `Batch`. If a plan needs an `id` or `last` row that is not cached, read it, then plan again. Acks and finished tasks are added to any batch; alone, they wait at most 200 ms.
+5. If the batch adds the first task, write the hint first.
+6. `Write`. Then by result:
+
+| Result | Do |
+|---|---|
+| Applied | `Apply`, send to slaves, answer, deliver, send tasks |
+| `ErrConflict`: a new id already exists | Read the `id` rows of **all** new ids in this batch, because Cassandra names only one of them. Then plan again, once |
+| `ErrConflict`: other epoch or `rev` | Drop the state, load again, plan again, once. A higher epoch: stop |
+| `ErrUnknown` (timeout) | Answer `UNAVAILABLE`, drop the state |
+
+7. Start sending what changed. `Push` calls and Kafka sends run in one helper goroutine for each actor while there is work. Results come back through the inbox's internal lane, which has its own space (32) and is read first, so a full inbox cannot block them.
+
+An actor stops after 5 idle minutes if it has no unfinished tasks: it deletes its hint and leaves the registry. When memory is needed, idle actors with tasks can be stopped too; then the hint stays, and the sweep starts them again.
+
+**Registry:** `map[UserID]*actor` under one mutex. An actor that wants to stop asks the registry, which removes it only if its inbox is empty. So a user never has two actors in one server.
+
+## Flows
+
+Sending is described in [LLD 4.3 and 4.4](../LLD.md#43-saving-a-direct-message-a-to-b).
+
+**What each request writes**
+
+| Request | id | last | msg | tasks | other |
+|---|---|---|---|---|---|
+| Send, direct | yes | yes | yes | copy, push, media link | |
+| Send, direct, hidden | yes, `hidden` | yes, `hidden` | | copy | |
+| Send, group | yes | yes | yes, own log | copy, media link | |
+| Append `message` from someone else | yes | | yes | push | |
+| Append `message`, own copy | yes | | yes | | Nothing is saved if the user has no device other than the one that sent it |
+| Append `receipts` | | | yes | | |
+| Append other entries | yes | | yes | push for `missed_call` | |
+| Ack | | | | ticks | cursor, deletes |
+| Read | | | `read_sync`, if there is another device | ticks, push `dismiss` if there is a phone other than the reader | |
+| Delete chat | yes (`op_id`) | | `chat_deleted`, if there is another device | | |
+| Register device | | | | | `dev` row; old phone's cursor |
+
+- **Push task:** only for `text`, `media`, `gif` and `delete`. Edits and reactions make none.
+- **Media link:** `ADD` for a new media message, from the log where it is saved first. `REMOVE` for a delete for everyone, with the target's id. Copies make none.
+- **Push for a delete:** `retract`, instead of a message push. A message push task still waiting for the target is dropped.
+- **`prev_id` for the receiver:** direct: emptied when the `last` row is `hidden`. Copies: kept only if the previous message has an `id` row in this log that is not hidden.
+- **`own`:** when an entry goes to the device that sent it, the content is left out.
+
+**Device removed** (`user.events`): set the row to REMOVED with a TTL of 60 days, close its connection, compute the lowest cursor again and delete what nobody waits for. `Attach` for it answers `PERMISSION_DENIED`. A phone in LOGGED_OUT still counts for deletion. `RegisterDevice` never brings a REMOVED device back: `FAILED_PRECONDITION`.
+
+**Group events** (`group.events`): read the member list; if Redis has a lower version than the event, call `LoadGroupAcl` first. Append the event to the log of each member, and of each person in `members_removed`. `deleted` is not sent to anyone.
+
+**Account deleted:** claim, then one batch sets `deleted` and removes the rows of every kind. The static row stays, so later copies are answered `DONE` and thrown away.
+
+**Daily check:** when an actor loads and `devices_checked_at_ms` is older than 24 hours, it compares its devices with `UserService.ListDevices` in the background. It notes its own devices first and asks User second. A noted device that User does not list is removed; an active device that has no row is registered. The order matters: User saves a device before it registers it here, so a device that is being added is never removed by mistake.
+
+**Ring change:** a master drops the actors of slots it lost, gets a new number, and reads the hints of slots it gained.
+
+**Forwarding:** the handler looks up the master. If it is another server, it calls it with `x-chat-hops` + 1. `Append` with users of several shards is split first.
+
+## Goroutines
+
+| Goroutine | Started by | Ends when |
+|---|---|---|
+| ZooKeeper session and one candidate per shard | `main` (errgroup) | shutdown |
+| Shard as master: sweep, hint reader | candidate | mastership is lost |
+| Shard as slave: `Follow` stream | candidate | it becomes master, or shutdown |
+| Actor, and its helper | registry | idle, evicted, mastership lost |
+| Consumers: one poller each, 64 lanes | `main` | shutdown, after the lanes are empty |
+
+A mastership has its own `context`. Losing it cancels the context, and the shard waits for all its actors before it can become a candidate again.
+
+## Failures
+
+| What | Effect |
+|---|---|
+| Cassandra slow or down | `UNAVAILABLE`; the phones keep the messages |
+| Redis down | Checks fail closed: `UNAVAILABLE`. Delivery goes on with known routes |
+| User or Group down | Only matters when Redis has no entry |
+| Kafka down | Tasks wait. After 1,000 for one user: `busy` |
+| Connection server down | Routes are forgotten; the push task covers the phone |
+| ZooKeeper lost | The gate closes; everything answers `UNAVAILABLE` |
+
+## Configuration
+
+| Variable | Default |
+|---|---|
+| `CHAT_SHARDS` | `s0,s1`: shards this server is a candidate for |
+| `CHAT_ACTOR_INBOX`, `CHAT_ACTOR_IDLE` | `256`, `5m` |
+| `CHAT_CACHE_BYTES` | `134217728` |
+| `CHAT_FLUSH_DELAY` | `200ms` |
+| `CHAT_PUSH_WAIT` | `5s` |
+| `CHAT_MAX_TASKS_PER_USER` | `1000` |
+| `CHAT_SWEEP_EVERY` | `60s` |
+| `ZK_SESSION_TIMEOUT` | `10s` |
+
+## Metrics
+
+`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`.
+
+## Tests
+
+- **Planning, with tables:** first message, next, repeated, wrong previous, hidden, unblocked after hidden, edit at 15:00 and 15:00.001, delete at 3 hours, admin delete, retry of an old accepted edit, cursor at, below and above `log_seq`, inherited cursor, three devices with different cursors.
+- **Property:** after random requests, `Apply(batch)` gives the same state as loading from the store.
+- **Actor with a fake store that fails before or after a write:** every answer `SAVED` is in the store, once.
+- **Two masters on one store:** the lower epoch gets `ErrConflict` after a claim; before a claim its write is found by the new one.
+- **Real Cassandra:** claim, batch, conflict, range delete, TTL. **Real ZooKeeper:** takeover, ring change, session loss.
+
+## Build steps
+
+1. `shardroute`: slots, ring, watcher, with ring tests (100 to 101 shards moves about 1%).
+2. `userlog` planning for direct messages, with tables.
+3. Cassandra store and the shared store tests.
+4. Actor and registry with the fake store.
+5. `Send`, `Attach`, `AckLog` on one server without ZooKeeper: two clients can talk.
+6. Candidate, claim, takeover, sweep, forwarding.
+7. Tasks to Kafka, copy and ticks consumers, push tasks.
+8. Slaves and `Follow`.
+9. Group messages, edits, deletes, reactions, reads.
+10. Consumers for `user.events` and `group.events`, account deletion, daily check.
