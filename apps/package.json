@@ -1,10 +1,12 @@
 {
   "name": "chat-app-clients",
   "private": true,
-  "workspaces": ["core"],
+  "workspaces": ["core", "web"],
+  "overrides": { "react": "$react" },
+  "dependencies": { "react": "19.3.0" },
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm test --workspaces --if-present",
-    "test:live": "npm run test:live -w @chat/core"
+    "test:live": "npm run test:live --workspaces --if-present"
   }
 }
