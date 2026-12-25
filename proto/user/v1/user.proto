@@ -19,7 +19,7 @@ service UserService {
   // Callers: Notification, Call.
   rpc GetProfiles(GetProfilesRequest) returns (GetProfilesResponse);
   // ListDevices returns every device that is not removed, also pending ones.
-  // Callers: Chat (daily check), Media (history transfer).
+  // Callers: Chat (daily check), Media (history transfer), Call (ring pushes).
   rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
 }
 

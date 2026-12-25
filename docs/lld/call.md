@@ -52,6 +52,8 @@ If the server stops in between, another one sees the timer again and repeats ste
 
 A group call that rang goes to `active` at the first join. At the end of the ringing time, those who did not join get a missed call.
 
+In a direct call, `no_answer`, `cancelled` and `busy` give a missed call; `declined` does not.
+
 ## Access
 
 - **TURN:** user name `<expiry>:<user id>`, password HMAC-SHA1 with the secret shared with coturn (its REST rule). Valid 1 hour, renewed over HTTP.

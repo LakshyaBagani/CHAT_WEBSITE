@@ -42,7 +42,7 @@ type UserServiceClient interface {
 	// Callers: Notification, Call.
 	GetProfiles(ctx context.Context, in *GetProfilesRequest, opts ...grpc.CallOption) (*GetProfilesResponse, error)
 	// ListDevices returns every device that is not removed, also pending ones.
-	// Callers: Chat (daily check), Media (history transfer).
+	// Callers: Chat (daily check), Media (history transfer), Call (ring pushes).
 	ListDevices(ctx context.Context, in *ListDevicesRequest, opts ...grpc.CallOption) (*ListDevicesResponse, error)
 }
 
@@ -111,7 +111,7 @@ type UserServiceServer interface {
 	// Callers: Notification, Call.
 	GetProfiles(context.Context, *GetProfilesRequest) (*GetProfilesResponse, error)
 	// ListDevices returns every device that is not removed, also pending ones.
-	// Callers: Chat (daily check), Media (history transfer).
+	// Callers: Chat (daily check), Media (history transfer), Call (ring pushes).
 	ListDevices(context.Context, *ListDevicesRequest) (*ListDevicesResponse, error)
 	mustEmbedUnimplementedUserServiceServer()
 }

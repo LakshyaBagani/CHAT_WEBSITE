@@ -1,0 +1,119 @@
+// Package clients calls the other services and the media server, with time
+// limits, retries, a breaker and a limit of calls at the same time for each.
+package clients
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"time"
+
+	"github.com/sony/gobreaker/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	maxCalls = 256 // at the same time, for each client
+
+	breakAfter = 5
+	breakFor   = 5 * time.Second
+
+	firstWait = 50 * time.Millisecond
+	maxWait   = time.Second
+)
+
+// limits say how long and how often a call is tried.
+type limits struct {
+	try   time.Duration
+	total time.Duration
+	tries int
+}
+
+var (
+	usual = limits{try: 500 * time.Millisecond, total: 2 * time.Second, tries: 3}
+	// once is for requests that the app or its Connection server repeats.
+	once = limits{try: 500 * time.Millisecond, total: 500 * time.Millisecond, tries: 1}
+)
+
+// guard protects one dependency, and protects this server from it.
+type guard struct {
+	slots   chan struct{}
+	breaker *gobreaker.CircuitBreaker[struct{}]
+}
+
+// newGuard makes a guard. onChange is told when the breaker opens or closes.
+func newGuard(name string, onChange func(open bool)) *guard {
+	return &guard{
+		slots: make(chan struct{}, maxCalls),
+		breaker: gobreaker.NewCircuitBreaker[struct{}](gobreaker.Settings{
+			Name:        name,
+			Timeout:     breakFor,
+			MaxRequests: 1,
+			ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures >= breakAfter },
+			// Other errors are answers: the dependency works.
+			IsSuccessful: func(err error) bool {
+				code := status.Code(err)
+				return code != codes.Unavailable && code != codes.DeadlineExceeded
+			},
+			// The caller left while the call was running.
+			IsExcluded: func(err error) bool { return status.Code(err) == codes.Canceled },
+			OnStateChange: func(_ string, _, to gobreaker.State) {
+				onChange(to == gobreaker.StateOpen)
+			},
+		}),
+	}
+}
+
+// try makes one call. Its errors always have a gRPC status code.
+func (g *guard) try(ctx context.Context, within time.Duration, call func(context.Context) error) error {
+	select {
+	case g.slots <- struct{}{}:
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	defer func() { <-g.slots }()
+
+	_, err := g.breaker.Execute(func() (struct{}, error) {
+		ctx, cancel := context.WithTimeout(ctx, within)
+		defer cancel()
+		return struct{}{}, call(ctx)
+	})
+	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
+		return status.Error(codes.Unavailable, "calls are stopped for a moment")
+	}
+	return err
+}
+
+// retry repeats a call that can succeed later. wait returns false when ctx ends.
+func retry(ctx context.Context, l limits, wait func(ctx context.Context, failed int) bool, call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, l.total)
+	defer cancel()
+	for failed := 1; ; failed++ {
+		err := call(ctx)
+		if err == nil || !canRetry(err) || failed >= l.tries || !wait(ctx, failed) {
+			return err
+		}
+	}
+}
+
+func canRetry(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	}
+	return false
+}
+
+// pause waits 50 ms, doubling up to 1 s, half of it random.
+func pause(ctx context.Context, failed int) bool {
+	d := min(firstWait<<(failed-1), maxWait)
+	timer := time.NewTimer(d/2 + rand.N(d/2+1))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
