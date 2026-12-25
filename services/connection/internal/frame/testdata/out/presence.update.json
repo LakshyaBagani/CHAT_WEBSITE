@@ -1,0 +1,8 @@
+{
+  "type": "presence.update",
+  "data": {
+    "user_id": "01970000-0000-7000-8000-000000000002",
+    "online": true,
+    "last_seen_ms": 0
+  }
+}

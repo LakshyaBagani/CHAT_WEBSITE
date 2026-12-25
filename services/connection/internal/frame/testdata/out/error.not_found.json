@@ -1,0 +1,10 @@
+{
+  "type": "error",
+  "id": "m1",
+  "data": {
+    "code": "not_found",
+    "message": "Not found.",
+    "retry": false,
+    "retry_after_ms": 0
+  }
+}

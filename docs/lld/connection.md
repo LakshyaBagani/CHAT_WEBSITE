@@ -81,7 +81,7 @@ A blocked lane never stops the reader, so pongs are always read.
 
 ## Configuration
 
-`CONN_MAX` `20000`, `CONN_SEND_QUEUE` `256`, `CONN_PING_EVERY` `25s`, `CONN_PONG_WAIT` `10s`, `CONN_WRITE_TIMEOUT` `5s`, `MESSAGES_PER_MINUTE` `60`, `ALLOWED_ORIGINS` (list), `ZOOKEEPER_SERVERS`.
+`CONN_MAX` `20000`, `CONN_SEND_QUEUE` `256`, `CONN_PING_EVERY` `25s`, `CONN_PONG_WAIT` `10s`, `CONN_WRITE_TIMEOUT` `5s`, `MESSAGES_PER_MINUTE` `60`, `ALLOWED_ORIGINS` (list), `ZOOKEEPER_SERVERS`, `JWKS_URL` (public keys of User, to check the token in `auth.refresh`).
 
 ## Metrics
 

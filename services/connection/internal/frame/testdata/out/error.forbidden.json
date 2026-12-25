@@ -1,0 +1,10 @@
+{
+  "type": "error",
+  "id": "m1",
+  "data": {
+    "code": "forbidden",
+    "message": "Not allowed.",
+    "retry": false,
+    "retry_after_ms": 0
+  }
+}

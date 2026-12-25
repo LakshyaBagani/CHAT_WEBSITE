@@ -1,0 +1,25 @@
+{
+  "type": "call.joined",
+  "id": "c2",
+  "data": {
+    "result": "ok",
+    "access": {
+      "ice": {
+        "servers": [
+          {
+            "urls": [
+              "turn:localhost:13478"
+            ],
+            "username": "u",
+            "credential": "c"
+          }
+        ],
+        "expires_at_ms": 1766650000000
+      }
+    },
+    "peer": {
+      "user_id": "01970000-0000-7000-8000-000000000002",
+      "device_id": "01970000-0000-7000-8000-00000000000d"
+    }
+  }
+}

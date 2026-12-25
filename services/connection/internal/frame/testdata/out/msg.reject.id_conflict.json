@@ -1,0 +1,8 @@
+{
+  "type": "msg.reject",
+  "id": "01970000-0000-7000-8000-0000000000a2",
+  "data": {
+    "reason": "id_conflict",
+    "last_id": null
+  }
+}

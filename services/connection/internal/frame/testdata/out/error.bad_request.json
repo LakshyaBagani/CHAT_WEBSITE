@@ -1,0 +1,10 @@
+{
+  "type": "error",
+  "id": "m1",
+  "data": {
+    "code": "bad_request",
+    "message": "The frame cannot be read.",
+    "retry": false,
+    "retry_after_ms": 0
+  }
+}

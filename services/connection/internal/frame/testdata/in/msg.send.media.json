@@ -1,0 +1,27 @@
+{
+  "type": "msg.send",
+  "id": "01970000-0000-7000-8000-0000000000a2",
+  "data": {
+    "chat": {
+      "kind": "direct",
+      "id": "01970000-0000-7000-8000-000000000002"
+    },
+    "prev_id": "01970000-0000-7000-8000-0000000000a1",
+    "content": {
+      "media": {
+        "file_id": "5b3c1f0e-8f6e-4a57-9d3b-0d9b5f1f2a11",
+        "kind": "photo",
+        "key": "a2V5",
+        "sha256": "c2hh",
+        "size_bytes": 1234,
+        "mime_type": "image/jpeg",
+        "file_name": "a.jpg",
+        "preview": "cHJl",
+        "width": 640,
+        "height": 480,
+        "duration_ms": 0,
+        "caption": "Look"
+      }
+    }
+  }
+}
