@@ -101,6 +101,31 @@ func testBlocks(t *testing.T, e *env) {
 	same(t, "number of fields in Redis", e.raw.HLen(t.Context(), "acl:user:"+a.user).Val(), int64(2+len(want.Blocked)))
 }
 
+// testLateReload has a reload that read the list before a block. The block is
+// confirmed, Redis loses its data, and only then the old list is written.
+func testLateReload(t *testing.T, e *env) {
+	for _, answerLost := range []bool{false, true} {
+		a, b := e.newUser(t), e.newUser(t)
+		ctx, leave := context.WithCancel(t.Context())
+		defer leave()
+		before := func() {
+			a.send("PUT", "/v1/blocks/"+b.user, nil).want(t, 204, "")
+			e.raw.Del(t.Context(), "acl:user:"+a.user)
+			leave() // the caller of the reload is gone
+		}
+		e.redis.lost.Store(answerLost)
+		e.redis.before.Store(&before)
+		_, err := e.acl.Load(ctx, mustID[user.ID](t, a.user))
+		same(t, "failed", err != nil, answerLost)
+		if answerLost {
+			if err := e.acl.Repair(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		same(t, "confirmed block in Redis", e.aclField(t, a.user, b.user), "1")
+	}
+}
+
 func testStandby(t *testing.T, e *env) {
 	// This Redis has no standby, so nothing can be confirmed, also not a repeat
 	// that finds the list in place.

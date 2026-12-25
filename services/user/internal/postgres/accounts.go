@@ -214,6 +214,15 @@ func (db *DB) AclSynced(ctx context.Context, id user.ID, version int64) error {
 	})
 }
 
+// AclUnsynced makes the repair job write the list again.
+func (db *DB) AclUnsynced(ctx context.Context, id user.ID) error {
+	return db.call(ctx, "acl_unsynced", func(ctx context.Context) error {
+		_, err := db.pool.Exec(ctx, `
+			UPDATE users SET acl_synced_version = 0 WHERE id = $1 AND acl_synced_version >= acl_version`, id)
+		return err
+	})
+}
+
 // RaiseAclVersion gives the list a version above the one that Redis has, so
 // that a wrong copy there can be replaced.
 func (db *DB) RaiseAclVersion(ctx context.Context, id user.ID, above int64) error {
