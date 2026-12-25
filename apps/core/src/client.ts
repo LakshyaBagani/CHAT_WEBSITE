@@ -617,8 +617,8 @@ export class Client {
     }
   }
 
-  /** The address of the opened file. It is downloaded if it is not on this device. */
-  async file(m: Message): Promise<string> {
+  /** The address of the opened file. It is downloaded if it is not on this device. A website can ask the phone for a file that is too old for the server. */
+  async file(m: Message, askPhone = true): Promise<string> {
     const media = m.content!.media!;
     const here = await this.platform.files.url(media.file_id);
     if (here) return here;
@@ -626,7 +626,7 @@ export class Client {
       const get = (from: string) => download(this.platform, this.api, from, media.file_id, media.key, media.mime_type, (p) => this.progress(m.id, p));
       try {
         try { await get(media.file_id); } catch (e) {
-          if (!(e instanceof FileGone) || this.platform.kind !== 'web') throw e;
+          if (!(e instanceof FileGone) || this.platform.kind !== 'web' || !askPhone) throw e;
           await get(await this.askPhone(media.file_id, m.id));
         }
         return (await this.platform.files.url(media.file_id))!;
@@ -781,7 +781,7 @@ export class Client {
   }
   search(words: string, chat: ChatKey | null = null, limit = 50): Promise<Message[]> { return words.trim() ? this.platform.storage.search(words, chat, limit) : Promise.resolve([]); }
   async saveCall(row: CallRow): Promise<void> {
-    await this.run(async (tx) => { const old = await tx.get('calls', row.id); if (!old || old.outcome === 'missed') tx.put('calls', row.id, row); });
+    await this.run(async (tx) => { const old = await tx.get('calls', row.id); if (!old || old.outcome === 'missed' || row.outcome === 'answered') tx.put('calls', row.id, row); });
   }
 
   // ---- People and groups ----

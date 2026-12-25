@@ -113,9 +113,9 @@ describe('groups', () => {
     await until('the removal', () => c.store.get().groups[id]?.left);
     await b.leaveGroup(id);
     await until('him to be gone', () => a.store.get().groups[id]?.members.length === 1);
-    const events = (await a.platform.storage.messages(key, null, 50)).filter((m) => m.event).map((m) => line(a.store.get(), m));
-    expect(events).toContain('You added Chitra');
-    expect(events).toContain('Bilal left');
+    const events = async () => (await a.platform.storage.messages(key, null, 50)).filter((m) => m.event).map((m) => line(a.store.get(), m));
+    await until('the line about him', async () => (await events()).includes('Bilal left'));
+    expect(await events()).toContain('You added Chitra');
   });
 });
 
