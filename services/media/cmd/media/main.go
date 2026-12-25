@@ -103,6 +103,7 @@ func serve(ctx context.Context) (err error) {
 		}
 	}()
 	log := logging.New(os.Stdout, logOptions, t.LogHandler())
+	t.LogProblems(log, s.LogSlow.Duration())
 	m := metrics.New(t.Registry)
 
 	// Clients. None of them connects before it is used.

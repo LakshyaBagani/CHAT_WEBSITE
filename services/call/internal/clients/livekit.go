@@ -29,7 +29,7 @@ type LiveKit struct {
 	key       string
 	secret    logging.Secret
 	guard     *guard
-	measure   func(dependency, operation string) (done func(error))
+	measure   func(ctx context.Context, dependency, operation string) (done func(error))
 }
 
 // LiveKitOptions say where the media server is.
@@ -41,7 +41,7 @@ type LiveKitOptions struct {
 }
 
 // NewLiveKit makes the client.
-func NewLiveKit(o LiveKitOptions, setBreaker func(string, bool), measure func(dependency, operation string) (done func(error))) *LiveKit {
+func NewLiveKit(o LiveKitOptions, setBreaker func(string, bool), measure func(ctx context.Context, dependency, operation string) (done func(error))) *LiveKit {
 	return &LiveKit{
 		api:       livekit.NewRoomServiceProtobufClient(o.URL, &http.Client{Timeout: usual.total}),
 		publicURL: o.PublicURL, key: o.Key, secret: o.Secret,
@@ -61,7 +61,7 @@ func (l *LiveKit) do(ctx context.Context, operation string, grant auth.VideoGran
 	}
 	err = retry(ctx, usual, pause, func(ctx context.Context) error {
 		return l.guard.try(ctx, usual.try, func(ctx context.Context) error {
-			done := l.measure("livekit", operation)
+			done := l.measure(ctx, "livekit", operation)
 			err := statusOfTwirp(f(ctx))
 			if status.Code(err) == codes.NotFound {
 				done(nil) // an answer

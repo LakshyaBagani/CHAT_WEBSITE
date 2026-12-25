@@ -152,7 +152,7 @@ func (db *DB) tryTx(ctx context.Context, operation string, fn func(context.Conte
 
 // call limits and measures one use of PostgreSQL.
 func (db *DB) call(ctx context.Context, operation string, fn func(context.Context) error) error {
-	done := db.telemetry.Dependency("postgres", operation)
+	done := db.telemetry.Dependency(ctx, "postgres", operation)
 	err := db.guard.Do(ctx, once, fn)
 	if isAnswer(err) {
 		done(nil)

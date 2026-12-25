@@ -219,6 +219,9 @@ func (a *api) startLink(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// WaitLink is the route on which a website waits for its phone, up to linkWait.
+const WaitLink = "GET /v1/link/sessions/{link_id}"
+
 func (a *api) waitLink(w http.ResponseWriter, r *http.Request) error {
 	id, err := user.ParseID[user.LinkID](r.PathValue("link_id"))
 	if err != nil {

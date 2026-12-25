@@ -3,6 +3,7 @@
 package redis_test
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
-func unmeasured(string, string) func(error) { return func(error) {} }
+func unmeasured(context.Context, string, string) func(error) { return func(error) {} }
 
 func itoa(at time.Time) string { return strconv.FormatInt(at.UnixMilli(), 10) }
 

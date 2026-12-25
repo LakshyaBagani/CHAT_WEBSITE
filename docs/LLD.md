@@ -295,6 +295,16 @@ User calls `RegisterDevice` **before** it hands out tokens, so no message can be
 
 **Logs.** `log/slog`, JSON, to stdout and to the collector. Fields: `service`, `instance`, `trace_id`, `span_id`, and where known `user_id`, `device_id`, `message_id`, `chat_id`. Types that hold secrets (`OTP`, `Token`, `Phone`, message content) implement `slog.LogValuer` and print `[hidden]`; phones print the last 2 digits. A test in `shared/logging` checks this.
 
+**Failed and slow requests.** `shared/telemetry` writes a `WARN` line for each of these:
+
+| `kind` | Failed | Fields |
+|---|---|---|
+| `http` | Status 500 or more | `route`, `status` |
+| `rpc` | `UNKNOWN`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS` | `method`, `code` |
+| `dependency` (a call to another system) | An error or a timeout, for other services the codes above | `dependency`, `operation`, `result`, and `err` or `code` |
+
+The other codes are answers, or the caller has left. A line also has `msg` (`failed` or `slow`) and `duration_ms`. Slow is everything that takes `LOG_SLOW_MS` or longer, except streams, WebSockets and the link poll, which last long on purpose. For the same problem there are at most 5 lines a second; the next line then says in `skipped` how many were left out. The gateway and the databases do the same for their part, see [deploy/README.md](../deploy/README.md#finding-out-what-went-wrong).
+
 **Traces.** OpenTelemetry through gRPC (`otelgrpc`), HTTP (`otelhttp`) and Kafka headers. Connection starts a new trace for each frame. The trace headers of a request are stored in the tasks it makes (`TaskRow.trace`), so the copy continues the same trace. The collector keeps all traces with an error or longer than 500 ms, and 1% of the rest.
 
 **Metrics.** Prometheus format on the admin port. Every service has:
@@ -348,6 +358,7 @@ Environment variables only, read once in `main` by `shared/config` into a struct
 | `APP_ENV` | all | `dev`. `prod` refuses dev senders and the dev OTP outbox |
 | `SERVICE_NAME`, `INSTANCE_ID` | all | set by Compose |
 | `LOG_LEVEL` | all | `info` |
+| `LOG_SLOW_MS` | all | `1000`: what takes longer gets a log line. `0`: only failures do |
 | `HTTP_ADDR`, `GRPC_ADDR`, `ADMIN_ADDR` | all | `:8080`, `:9090`, `:9100` |
 | `ADVERTISE_ADDR` | Connection, Chat | `<container>:9090`: how others reach this very server |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | all | `http://otel-collector:4317`; empty turns export off |

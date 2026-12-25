@@ -119,7 +119,7 @@ func (db *DB) inTx(ctx context.Context, operation string, o pgx.TxOptions, fn fu
 func (db *DB) call(ctx context.Context, operation string, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeLimit)
 	defer cancel()
-	done := db.telemetry.Dependency("postgres", operation)
+	done := db.telemetry.Dependency(ctx, "postgres", operation)
 	err := db.breaker.Do(func() error { return fn(ctx) })
 	if err == nil || errors.Is(err, notification.ErrLoggedOut) { // an answer, not a problem
 		done(nil)

@@ -41,7 +41,7 @@ func TestLoad(t *testing.T) {
 	}
 	want := settings{
 		Common: config.Common{
-			Env: config.Dev, Service: "user", Instance: "user-1", LogLevel: slog.LevelDebug,
+			Env: config.Dev, Service: "user", Instance: "user-1", LogLevel: slog.LevelDebug, LogSlow: 1000,
 			HTTPAddr: ":8080", GRPCAddr: ":9090", AdminAddr: ":9100",
 		},
 		Brokers: []string{"a:1", "b:2"}, TTL: 10 * time.Minute, Max: 7, Small: 1, Ratio: 0.5,
@@ -53,20 +53,23 @@ func TestLoad(t *testing.T) {
 	if got.Password.Reveal() != "pw" {
 		t.Error("the password was not read")
 	}
+	if d := got.LogSlow.Duration(); d != time.Second {
+		t.Errorf("LOG_SLOW_MS is %v by default, want 1s", d)
+	}
 }
 
 func TestLoadListsAllProblemsWithoutValues(t *testing.T) {
 	const bad = "s3cr3t-value"
 	var got settings
 	err := config.LoadFrom(env(map[string]string{
-		"APP_ENV": bad, "SERVICE_NAME": "", "LOG_LEVEL": bad, "KAFKA_BROKERS": " , ",
+		"APP_ENV": bad, "SERVICE_NAME": "", "LOG_LEVEL": bad, "LOG_SLOW_MS": "-1", "KAFKA_BROKERS": " , ",
 		"ACCESS_TOKEN_TTL": bad, "CONN_MAX": bad, "SMALL": "128", "RATIO": bad, "COOKIE_SECURE": bad,
 	}), &got)
 	if err == nil {
 		t.Fatal("no error")
 	}
 	for _, name := range []string{
-		"APP_ENV", "SERVICE_NAME", "LOG_LEVEL", "KAFKA_BROKERS", "ACCESS_TOKEN_TTL", "CONN_MAX", "SMALL", "RATIO", "COOKIE_SECURE",
+		"APP_ENV", "SERVICE_NAME", "LOG_LEVEL", "LOG_SLOW_MS", "KAFKA_BROKERS", "ACCESS_TOKEN_TTL", "CONN_MAX", "SMALL", "RATIO", "COOKIE_SECURE",
 	} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("%s is not in the error:\n%v", name, err)

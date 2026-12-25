@@ -31,7 +31,7 @@ const (
 )
 
 // Dependency measures one call; see telemetry.Telemetry.
-type Dependency func(dependency, operation string) (done func(error))
+type Dependency func(ctx context.Context, dependency, operation string) (done func(error))
 
 // Store is a pool of connections.
 type Store struct {
@@ -83,7 +83,7 @@ func (s *Store) read(ctx context.Context, operation string, within time.Duration
 		_, err = s.breaker.Execute(func() (struct{}, error) {
 			ctx, cancel := context.WithTimeout(ctx, within)
 			defer cancel()
-			done := s.measure("redis", operation)
+			done := s.measure(ctx, "redis", operation)
 			err := f(ctx)
 			done(err)
 			return struct{}{}, err

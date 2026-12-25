@@ -25,7 +25,7 @@ const (
 )
 
 // Dependency measures one call; see telemetry.Telemetry.
-type Dependency func(dependency, operation string) (done func(error))
+type Dependency func(ctx context.Context, dependency, operation string) (done func(error))
 
 // Store is the connection to one keyspace.
 type Store struct {
@@ -173,7 +173,7 @@ func (s *Store) once(ctx context.Context, operation string, within time.Duration
 		return err
 	}
 	defer func() { <-s.slots }()
-	done := s.measure("cassandra", operation)
+	done := s.measure(ctx, "cassandra", operation)
 	err := query(ctx)
 	done(err)
 	return err

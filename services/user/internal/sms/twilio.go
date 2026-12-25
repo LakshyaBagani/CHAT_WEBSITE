@@ -83,7 +83,7 @@ func isOutage(err error) bool {
 
 // Send sends one message, once: a second SMS would cost money and confuse.
 func (t *Twilio) Send(ctx context.Context, to user.Number, text string) error {
-	done := t.telemetry.Dependency("sms", "send")
+	done := t.telemetry.Dependency(ctx, "sms", "send")
 	err := t.breaker.Do(func() error { return t.send(ctx, to, text) })
 	done(err)
 	return err

@@ -65,6 +65,7 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 		_ = tel.Shutdown(ctx) // without a collector this always fails, and it was logged
 	}()
 	log := logging.New(os.Stdout, options, tel.LogHandler())
+	tel.LogProblems(log, s.LogSlow.Duration())
 
 	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), tel.Dependency, tel.SetBreaker)
 	defer func() { _ = store.Close() }() // nothing uses it any more

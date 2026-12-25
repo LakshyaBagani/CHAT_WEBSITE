@@ -63,7 +63,7 @@ func (s *Store) Close() error { return s.client.Close() }
 func (s *Store) call(ctx context.Context, operation string, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
-	done := s.telemetry.Dependency("redis", operation)
+	done := s.telemetry.Dependency(ctx, "redis", operation)
 	err := s.breaker.Do(func() (err error) {
 		for try := range maxTries {
 			if try > 0 {

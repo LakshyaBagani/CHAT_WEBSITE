@@ -48,27 +48,35 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 
 // Dependency measures one call to another system, for example
 //
-//	done := t.Dependency("redis", "hmget")
+//	done := t.Dependency(ctx, "redis", "hmget")
 //	err := client.HMGet(ctx, ...).Err()
 //	done(err)
 //
 // Turn "not found" answers into nil first: they are not failures. Both names
 // become labels, so they must come from a fixed list and never contain an id.
-func (t *Telemetry) Dependency(dependency, operation string) (done func(error)) {
+// The text of err goes into the logs (see LogProblems), so it must not contain
+// anything private.
+func (t *Telemetry) Dependency(ctx context.Context, dependency, operation string) (done func(error)) {
 	start := time.Now()
-	return func(err error) {
-		t.metrics.dependency.WithLabelValues(dependency, operation, result(err)).Observe(time.Since(start).Seconds())
-	}
+	return func(err error) { t.called(ctx, dependency, operation, start, err) }
 }
 
-func result(err error) string {
-	switch {
+func (t *Telemetry) called(ctx context.Context, dependency, operation string, start time.Time, err error) {
+	result, took := resultOf(err), time.Since(start)
+	t.metrics.dependency.WithLabelValues(dependency, operation, result).Observe(took.Seconds())
+	t.problems.dependency(ctx, dependency, operation, result, err, took)
+}
+
+const resultCanceled = "canceled" // the caller has left
+
+func resultOf(err error) string {
+	switch code := status.Code(err); {
 	case err == nil:
 		return "ok"
-	case errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.DeadlineExceeded:
+	case errors.Is(err, context.DeadlineExceeded), code == codes.DeadlineExceeded:
 		return "timeout"
-	case errors.Is(err, context.Canceled), status.Code(err) == codes.Canceled:
-		return "canceled"
+	case errors.Is(err, context.Canceled), code == codes.Canceled:
+		return resultCanceled
 	default:
 		return "error"
 	}

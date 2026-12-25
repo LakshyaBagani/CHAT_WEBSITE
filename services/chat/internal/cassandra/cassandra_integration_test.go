@@ -3,6 +3,7 @@
 package cassandra
 
 import (
+	"context"
 	"io"
 	"net"
 	"sync"
@@ -17,6 +18,8 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
+
+func unmeasured(context.Context, string, string) func(error) { return func(error) {} }
 
 func open(t *testing.T) (*Store, *proxy) {
 	t.Helper()
@@ -36,7 +39,7 @@ func open(t *testing.T) (*Store, *proxy) {
 		}
 	}
 	p := newProxy(t, addr)
-	store, err := Open([]string{p.addr}, "chat", func(string, string) func(error) { return func(error) {} })
+	store, err := Open([]string{p.addr}, "chat", unmeasured)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +65,7 @@ func TestCassandra(t *testing.T) {
 func testNodeAway(t *testing.T, p *proxy) {
 	stores := make([]*Store, 20)
 	for i := range stores {
-		store, err := Open([]string{p.addr}, "chat", func(string, string) func(error) { return func(error) {} })
+		store, err := Open([]string{p.addr}, "chat", unmeasured)
 		if err != nil {
 			t.Fatal(err)
 		}

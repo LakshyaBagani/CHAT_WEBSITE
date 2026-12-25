@@ -101,6 +101,7 @@ func serve(ctx context.Context) (err error) {
 		_ = tel.Shutdown(flush) // without a collector this always fails, and it was logged
 	}()
 	log := logging.New(os.Stdout, logOptions, tel.LogHandler())
+	tel.LogProblems(log, s.LogSlow.Duration())
 	m := metrics.New(tel.Registry)
 
 	// Clients. Only Cassandra must be there at the start.

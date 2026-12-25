@@ -70,6 +70,7 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 		_ = tel.Shutdown(ctx) // without a collector this always fails, and it was logged
 	}()
 	log := logging.New(os.Stdout, options, tel.LogHandler())
+	tel.LogProblems(log, s.LogSlow.Duration())
 
 	// Clients. None of them connects before it is used.
 	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), tel.Dependency, tel.SetBreaker)

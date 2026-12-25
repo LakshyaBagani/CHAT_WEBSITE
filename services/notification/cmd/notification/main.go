@@ -100,6 +100,7 @@ func serve(ctx context.Context) (err error) {
 		}
 	}()
 	log := logging.New(os.Stdout, logOptions, t.LogHandler())
+	t.LogProblems(log, s.LogSlow.Duration())
 
 	// Clients. None of them connects before it is used.
 	db, err := postgres.Open(s.PostgresDSN.Reveal(), t)

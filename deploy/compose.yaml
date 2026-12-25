@@ -38,6 +38,16 @@ services:
   postgres:
     <<: *defaults
     image: postgres:18.7
+    # The log shows statements over 500 ms and waits for locks, but never the
+    # values in them, because they can be phone numbers. "terse" is there for the
+    # same reason: the details of a broken constraint would show the value.
+    command:
+      - postgres
+      - --log_min_duration_statement=500
+      - --log_lock_waits=on
+      - --log_parameter_max_length=0
+      - --log_parameter_max_length_on_error=0
+      - --log_error_verbosity=terse
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?run make dev-secrets}
     ports:
@@ -113,6 +123,9 @@ services:
       - |
         sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' /etc/cassandra/cassandra.yaml
         grep -qx 'commitlog_sync: batch' /etc/cassandra/cassandra.yaml
+        # Also show slow reads on stdout. Only once: a restart keeps the file.
+        grep -q SLOW_READS /etc/cassandra/logback.xml || sed -i '/<\/root>/r /slow-reads.xml' /etc/cassandra/logback.xml
+        grep -q SLOW_READS /etc/cassandra/logback.xml
         exec docker-entrypoint.sh cassandra -f
     environment:
       CASSANDRA_CLUSTER_NAME: chatapp
@@ -122,6 +135,7 @@ services:
       - 127.0.0.1:19042:9042
     volumes:
       - cassandra:/var/lib/cassandra
+      - ./cassandra/slow-reads.xml:/slow-reads.xml:ro
     mem_limit: 2g
     stop_grace_period: 60s
     healthcheck:
