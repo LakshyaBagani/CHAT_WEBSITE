@@ -69,6 +69,8 @@ The 401 `session_ended` has `reason`: `logged_out`, `removed`, `account_deleted`
 
 **Contacts:** count the numbers of the request for today in one `INSERT ... ON CONFLICT DO UPDATE ... WHERE` statement, refuse above 5,000, then look the numbers up. Nothing else is stored.
 
+**Change the profile:** a new photo is first checked with `Media.CheckFile`: finished, a profile photo, and this user's. If not, 400 and nothing is saved.
+
 **Delete the account:** check the OTP; in one transaction set `deleted`, clear the profile, delete number, devices, sessions, blocks and contact counts, raise `acl_version`, event `user_deleted`. Then write Redis (`_s` = `deleted`) and answer. Each service deletes its own part.
 
 **Background jobs** (each under an advisory lock, so one server runs it)
@@ -89,6 +91,7 @@ The 401 `session_ended` has `reason`: `logged_out`, `removed`, `account_deleted`
 | PostgreSQL down | 503 for login and changes. `LoadUserAcl` fails, so Chat works as long as Redis has the entry |
 | Redis down | Blocks answer 503 "not confirmed"; login works; linking does not |
 | Chat down | A login stays `pending`; the app tries again |
+| Media down | A new profile photo answers 503; the rest of the profile can change |
 | Kafka down | Events wait in the outbox |
 
 ## Configuration

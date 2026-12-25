@@ -181,6 +181,17 @@ func testProfiles(t *testing.T, e *env) {
 	same(t, "avatar", read()["avatar_file_id"], nil)
 	same(t, "about", read()["about"], any("hi"))
 
+	// Not a photo that this user may use: nothing of the change is saved.
+	bad := uuid.New()
+	e.files.unusable.Store(user.FileID{UUID: bad}, true)
+	change := dict{"about": "lost", "avatar_file_id": bad.String()}
+	a.send("PATCH", "/v1/me", change).want(t, 400, "invalid")
+	e.files.down.Store(true)
+	a.send("PATCH", "/v1/me", change).want(t, 503, "unavailable")
+	a.send("PATCH", "/v1/me", dict{"avatar_file_id": nil}).want(t, 200, "") // needs no check
+	e.files.down.Store(false)
+	same(t, "about", read()["about"], any("hi"))
+
 	var avatars []string
 	for _, event := range e.events(t) {
 		p := event.GetProfileChanged()

@@ -12,6 +12,7 @@ services:
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       REDIS_WAIT_REPLICAS: "0"
+      MEDIA_ADDR: dns:///media:9090
       # Set it to dns:///chat:9090 when the Chat service is there. Until then a
       # stand-in accepts every device.
       CHAT_ADDR: ""

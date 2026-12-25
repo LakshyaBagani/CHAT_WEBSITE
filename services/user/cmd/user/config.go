@@ -17,6 +17,7 @@ type settings struct {
 	RedisPassword logging.Secret `env:"REDIS_PASSWORD"`
 	WaitReplicas  int            `env:"REDIS_WAIT_REPLICAS"` // no default: 0 is unsafe in production
 	KafkaBrokers  []string       `env:"KAFKA_BROKERS"`
+	MediaAddr     string         `env:"MEDIA_ADDR"`
 	ChatAddr      string         `env:"CHAT_ADDR" default:""` // empty: a stand-in, only in dev
 
 	JWTKeysDir     string         `env:"JWT_KEYS_DIR"`
