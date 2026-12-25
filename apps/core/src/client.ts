@@ -145,17 +145,27 @@ export class Client {
     await this.begin(s);
   }
   async logOut(): Promise<void> {
-    await this.api.post('/v1/auth/logout').catch((e) => { if (e instanceof OfflineError) throw e; });
-    await this.end('logged_out', true);
+    this.leaving = 'logged_out';
+    try {
+      await this.api.post('/v1/auth/logout').catch((e) => { if (e instanceof OfflineError) throw e; });
+      await this.end('logged_out');
+    } finally { this.leaving = null; }
   }
   requestDeleteCode(): Promise<{ challenge_id: string }> { return this.api.post('/v1/account/delete-code'); }
   async deleteAccount(challenge: string, code: string): Promise<void> {
-    await this.api.request('DELETE', '/v1/account', { challenge_id: challenge, code });
-    await this.end('account_deleted', true);
+    this.leaving = 'account_deleted';
+    try {
+      await this.api.request('DELETE', '/v1/account', { challenge_id: challenge, code });
+      await this.end('account_deleted');
+    } finally { this.leaving = null; }
   }
+  /** Set while the user leaves. The server may close the connection before it answers the request. */
+  private leaving: string | null = null;
   private ending: Promise<void> | null = null;
-  private end(reason: string, byUser = false): Promise<void> {
+  private end(reason: string): Promise<void> {
     if (this.store.get().phase !== 'ready') return Promise.resolve();
+    const byUser = !!this.leaving;
+    reason = this.leaving ?? reason;
     return (this.ending ??= (async () => {
       this.calls.close();
       clearInterval(this.ticker);

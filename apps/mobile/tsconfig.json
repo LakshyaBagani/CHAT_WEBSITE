@@ -1,0 +1,15 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true, "noUncheckedIndexedAccess": true, "noUnusedLocals": true, "allowImportingTsExtensions": true, "noEmit": true, "skipLibCheck": true,
+    "types": ["node", "react"],
+    "paths": {
+      "@chat/core": ["../core/src/index.ts"],
+      "@chat/core/react": ["../core/src/react.ts"],
+      "@chat/core/livekit": ["../core/src/livekit.ts"],
+      "react": ["./node_modules/@types/react"],
+      "livekit-client": ["./node_modules/livekit-client"]
+    }
+  },
+  "include": ["index.ts", "app.config.ts", "src", "test"]
+}
