@@ -3,6 +3,9 @@
 package cassandra
 
 import (
+	"io"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,7 +18,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
-func open(t *testing.T) *Store {
+func open(t *testing.T) (*Store, *proxy) {
 	t.Helper()
 	addr := testkit.Cassandra(t)
 	admin, err := connect([]string{addr}, "", time.Minute)
@@ -32,7 +35,8 @@ func open(t *testing.T) *Store {
 			t.Fatal(err)
 		}
 	}
-	store, err := Open([]string{addr}, "chat", func(string, string) func(error) { return func(error) {} })
+	p := newProxy(t, addr)
+	store, err := Open([]string{p.addr}, "chat", func(string, string) func(error) { return func(error) {} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,14 +44,128 @@ func open(t *testing.T) *Store {
 	if err := store.Ping(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return store
+	return store, p
 }
 
 func TestCassandra(t *testing.T) {
 	t.Parallel()
-	store := open(t)
+	store, p := open(t)
 	t.Run("contract", func(t *testing.T) { storetest.Run(t, store) })
 	t.Run("times to live", func(t *testing.T) { testTTL(t, store) })
+	t.Run("the node is away for a while", func(t *testing.T) { testNodeAway(t, p) })
+}
+
+// testNodeAway needs more than the first answer: when the node is back, the
+// driver first fills its old pool, and a moment later reads the list of nodes
+// again. That could throw the pool away for good. It depended on the timing, so
+// there are many connections to try it with.
+func testNodeAway(t *testing.T, p *proxy) {
+	stores := make([]*Store, 20)
+	for i := range stores {
+		store, err := Open([]string{p.addr}, "chat", func(string, string) func(error) { return func(error) {} })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Close)
+		stores[i] = store
+	}
+	// Calls go on all the time.
+	pingFor := func(d time.Duration, answered func()) {
+		var wg sync.WaitGroup
+		for _, store := range stores {
+			wg.Go(func() {
+				for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+					if store.Ping(t.Context()) == nil {
+						answered()
+					}
+				}
+			})
+		}
+		wg.Wait()
+	}
+	p.stop()
+	pingFor(15*time.Second, func() { t.Error("an answer without a node") })
+	p.start(t)
+	pingFor(10*time.Second, func() {})
+	dead := 0
+	for _, store := range stores {
+		if store.Ping(t.Context()) != nil {
+			dead++
+		}
+	}
+	if dead > 0 {
+		t.Errorf("%d of %d stores do not work 10 s after the node came back", dead, len(stores))
+	}
+}
+
+// proxy stands before the node, so that the node can be away without a restart.
+type proxy struct {
+	addr, target string
+
+	mu       sync.Mutex
+	listener net.Listener
+	conns    []net.Conn
+	wg       sync.WaitGroup
+}
+
+func newProxy(t *testing.T, target string) *proxy {
+	t.Helper()
+	p := &proxy{addr: "127.0.0.1:0", target: target}
+	p.start(t)
+	t.Cleanup(p.stop)
+	return p
+}
+
+func (p *proxy) start(t *testing.T) {
+	t.Helper()
+	listener, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addr, p.listener = listener.Addr().String(), listener
+	p.wg.Go(func() {
+		for {
+			in, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", p.target)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			p.mu.Lock()
+			stopped := p.listener != listener
+			p.conns = append(p.conns, in, out)
+			p.mu.Unlock()
+			if stopped {
+				_, _ = in.Close(), out.Close()
+				return
+			}
+			for _, pair := range [][2]net.Conn{{in, out}, {out, in}} {
+				p.wg.Go(func() {
+					_, _ = io.Copy(pair[0], pair[1])
+					_, _ = in.Close(), out.Close()
+				})
+			}
+		}
+	})
+}
+
+func (p *proxy) stop() {
+	p.mu.Lock()
+	if p.listener != nil {
+		_ = p.listener.Close()
+		p.listener = nil
+	}
+	for _, conn := range p.conns {
+		_ = conn.Close()
+	}
+	p.conns = nil
+	p.mu.Unlock()
+	p.wg.Wait()
 }
 
 func testTTL(t *testing.T, store *Store) {

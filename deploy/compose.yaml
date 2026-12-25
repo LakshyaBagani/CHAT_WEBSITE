@@ -104,6 +104,16 @@ services:
   cassandra:
     <<: *defaults
     image: cassandra:5.0.9
+    # By default Cassandra confirms a write up to 10 seconds before it is on the
+    # disk. With one copy, a crash would then lose confirmed messages. "batch"
+    # confirms after the disk has it; writes that wait together share one flush.
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' /etc/cassandra/cassandra.yaml
+        grep -qx 'commitlog_sync: batch' /etc/cassandra/cassandra.yaml
+        exec docker-entrypoint.sh cassandra -f
     environment:
       CASSANDRA_CLUSTER_NAME: chatapp
       MAX_HEAP_SIZE: 768M
