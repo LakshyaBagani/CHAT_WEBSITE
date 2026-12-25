@@ -43,6 +43,7 @@ export function put(url: string, body: Uint8Array, progress?: (sent: number) => 
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
     x.open('PUT', url);
+    if (navigator.product === 'ReactNative') x.setRequestHeader('Content-Type', 'application/octet-stream'); // Android sends no body without it
     x.timeout = 300_000;
     x.upload.onprogress = (e) => progress?.(e.loaded);
     x.onload = () => (x.status < 300 ? resolve() : reject(new Error(`The upload failed (${x.status}).`)));
