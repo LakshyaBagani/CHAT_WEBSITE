@@ -149,6 +149,7 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 | Variable | Default |
 |---|---|
 | `CHAT_SHARDS` | `s0,s1`: shards this server is a candidate for |
+| `CHAT_CASSANDRA_CALLS` | `128` calls to Cassandra at the same time. Others wait; the wait counts against their time limit |
 | `CHAT_ACTOR_INBOX`, `CHAT_ACTOR_IDLE` | `256`, `5m` |
 | `CHAT_CACHE_BYTES` | `134217728` |
 | `CHAT_FLUSH_DELAY` | `200ms` |
@@ -160,7 +161,17 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 
 ## Metrics
 
-`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`.
+`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`, `chat_cassandra_calls`, `chat_cassandra_calls_limit`, `chat_cassandra_wait_seconds{result}`.
+
+**Is Cassandra slow, or is our own limit too low?** `dependency_duration_seconds{dependency="cassandra"}` has the time of the calls without their wait, and `chat_cassandra_wait_seconds` has only the wait.
+
+| Wait | Time of the calls | Reason |
+|---|---|---|
+| grows | as usual | `CHAT_CASSANDRA_CALLS` is too low |
+| grows | grows | Cassandra is slow, so calls queue up here too. More calls at once would make it slower |
+| about 0 | grows | Cassandra is slow, although this server has few calls running |
+
+`result="gave_up"` counts calls that never started. They are not in `dependency_duration_seconds`.
 
 ## Tests
 

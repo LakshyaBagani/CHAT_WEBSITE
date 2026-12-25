@@ -105,7 +105,7 @@ func serve(ctx context.Context) (err error) {
 	m := metrics.New(tel.Registry)
 
 	// Clients. Only Cassandra must be there at the start.
-	db, err := cassandra.Open(s.Cassandra.Hosts, s.Cassandra.Keyspace, tel.Dependency)
+	db, err := cassandra.Open(s.Cassandra.Hosts, s.Cassandra.Keyspace, s.CassandraCalls, tel.Dependency, m)
 	if err != nil {
 		return err
 	}
