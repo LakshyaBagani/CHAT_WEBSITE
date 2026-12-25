@@ -1,0 +1,29 @@
+# Ringing, answering, call passes and missed calls. Also reads what LiveKit
+# tells about rooms.
+services:
+  call:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/call
+    build: { args: { SERVICE: call } }
+    environment:
+      SERVICE_NAME: call
+      INSTANCE_ID: call-1
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      USER_ADDR: dns:///user:9090
+      GROUP_ADDR: dns:///group:9090
+      CONNECTION_ADDR: dns:///connection:9090
+      CHAT_ADDR: dns:///chat:9090
+      TURN_URLS: turn:localhost:13478?transport=udp,turn:localhost:13478?transport=tcp
+      TURN_SECRET: ${TURN_SECRET}
+      LIVEKIT_URL: http://livekit:7880
+      LIVEKIT_PUBLIC_URL: ws://localhost:17880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      GOMEMLIMIT: 80MiB
+    ports: [127.0.0.1:19111:9100]
+    mem_limit: 96m
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      livekit: { condition: service_healthy }

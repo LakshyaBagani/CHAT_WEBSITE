@@ -73,7 +73,7 @@ services:
 |---|---|
 | 19101 to 19103 | chat-1 to chat-3 |
 | 19104, 19105 | connection-1, connection-2 |
-| 19106 to 19111 | user, group, presence, media, call, notification |
+| 19106 to 19111 | user, group, presence, media, notification, call |
 
 **3. Secrets.** Add the name to `.env.example` without a value. The next `make up` fills it.
 
