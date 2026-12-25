@@ -2,5 +2,6 @@ go 1.27.3
 
 use (
 	./proto
+	./services/user
 	./shared
 )
