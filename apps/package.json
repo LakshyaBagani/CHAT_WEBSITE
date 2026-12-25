@@ -1,0 +1,10 @@
+{
+  "name": "chat-app-clients",
+  "private": true,
+  "workspaces": ["core"],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm test --workspaces --if-present",
+    "test:live": "npm run test:live -w @chat/core"
+  }
+}
