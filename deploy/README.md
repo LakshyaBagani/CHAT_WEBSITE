@@ -13,6 +13,13 @@
 
 If `.env` is lost while the data is still there, the passwords no longer fit: run `make reset`, which deletes all local data. Do not delete the volumes of ZooKeeper or Cassandra alone, because the numbers of the masters in both belong together.
 
+## Login codes and pushes
+
+Nothing is really sent locally:
+
+- The last login code of a number: `http://localhost:19106/dev/otp?phone=%2B14155550123`
+- The last 100 pushes: `http://localhost:19110/dev/pushes`
+
 ## Adding a service
 
 **1. The module.** `services/<name>/` with `cmd/<name>/main.go`, added to `go.work`. Images are built without the workspace, so `go.mod` names the two local modules:
@@ -77,6 +84,6 @@ services:
 
 **3. Secrets.** Add the name to `.env.example` without a value. The next `make up` fills it.
 
-**4. Tests.** Unit tests run with `make test`. Tests with containers start with `//go:build integration`, use `shared/testkit` and run with `make test-integration`.
+**4. Tests.** Unit tests run with `make test`. Tests with containers start with `//go:build integration`, use `shared/testkit` and run with `make test-integration`. With all services running, `make e2e` tries them together through the gateway, and `make e2e-chaos` does so while containers are killed, stopped and paused.
 
 **5. Metrics.** Prometheus and the dashboard "Services" find the service by its name. Add its own alerts to `observability/alerts.yaml`.
