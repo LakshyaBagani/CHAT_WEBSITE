@@ -2,6 +2,7 @@ go 1.27.3
 
 use (
 	./proto
+	./services/chat
 	./services/connection
 	./services/group
 	./services/media
