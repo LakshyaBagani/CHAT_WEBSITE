@@ -1,0 +1,36 @@
+# Pushes to phones, push tokens and mutes. In development nothing is sent to
+# Google or Apple: http://localhost:19110/dev/pushes shows the last 100 pushes.
+services:
+  notification:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/notification
+    build: { args: { SERVICE: notification } }
+    environment: &env
+      SERVICE_NAME: notification
+      INSTANCE_ID: notification-1
+      POSTGRES_DSN: postgres://notification_service:${NOTIFICATION_DB_PASSWORD}@postgres:5432/notification_db
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      USER_ADDR: dns:///user:9090
+      GROUP_ADDR: dns:///group:9090
+      CHAT_ADDR: dns:///chat:9090 # until it answers, mutes wait in the database
+      PUSH_SENDER: dev
+      GOMEMLIMIT: 80MiB
+    ports: [127.0.0.1:19110:9100]
+    mem_limit: 96m
+    depends_on:
+      notification-migrate: { condition: service_completed_successfully }
+      kafka-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  notification-migrate:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/notification
+    build: { args: { SERVICE: notification } }
+    command: [migrate]
+    environment: *env
+    restart: "no"
+    healthcheck: { disable: true }
+    mem_limit: 64m
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
