@@ -35,8 +35,15 @@ func (t *Telemetry) ServerOptions() []grpc.ServerOption {
 
 // DialOptions add traces and dependency_duration_seconds to the client of
 // another service. Each try of a call is measured.
+//
+// They also keep the client ready. By default gRPC disconnects after 30 quiet
+// minutes, and before the next call it asks DNS for a service config, which we
+// do not use. That question leaves our network, and a slow answer would stop
+// the call.
 func (t *Telemetry) DialOptions(dependency string) []grpc.DialOption {
 	return []grpc.DialOption{
+		grpc.WithDisableServiceConfig(),
+		grpc.WithIdleTimeout(0),
 		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
 			otelgrpc.WithTracerProvider(t.traces), otelgrpc.WithPropagators(t.propagator))),
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
