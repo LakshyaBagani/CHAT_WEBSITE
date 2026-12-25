@@ -60,7 +60,7 @@ obs-down: dev-secrets ## Stop them; their data stays
 	$(COMPOSE) --profile observability rm --stop --force $(OBSERVABILITY)
 
 ##
-.PHONY: fmt lint test test-integration tidy
+.PHONY: fmt lint test test-integration e2e e2e-chaos tidy
 fmt: ## Format the Go code
 	@gofmt -w $(MODULES) deploy/image
 
@@ -69,7 +69,7 @@ lint: ## Check format, go vet and go.mod files
 	if [ -n "$$bad" ]; then echo "Not formatted (make fmt):"; echo "$$bad"; exit 1; fi
 	@for dir in $(MODULES); do \
 	  echo "lint $${dir#$(CURDIR)/}"; \
-	  (cd "$$dir" && go vet ./... && go vet -tags integration ./... && GOWORK=off go mod tidy -diff) || exit 1; \
+	  (cd "$$dir" && go vet ./... && go vet -tags integration,e2e ./... && go vet -tags chaos ./... && GOWORK=off go mod tidy -diff) || exit 1; \
 	done
 
 test: ## Run the unit tests with the race detector
@@ -77,6 +77,17 @@ test: ## Run the unit tests with the race detector
 
 test-integration: ## Run all tests, also those that start containers
 	@for dir in $(MODULES); do (cd "$$dir" && go test -race -tags integration -timeout 15m ./...) || exit 1; done
+
+e2e: ## Test everything together; needs make up
+	@cd test/e2e && go test -race -tags e2e -count=1 -parallel 32 -timeout 5m .
+
+# The tests put the containers back themselves. The rest is for a test program
+# that was killed.
+e2e-chaos: ## The same while containers are killed, stopped and paused
+	@(cd test/e2e && go test -race -tags chaos -count=1 -timeout 20m -v .); code=$$?; \
+	docker ps --quiet --filter label=com.docker.compose.project=chatapp --filter status=paused | xargs docker unpause; \
+	$(WAIT) 60 || { $(COMPOSE) up --detach --no-recreate && $(WAIT); }; \
+	exit $$code
 
 tidy: ## Tidy the go.mod files
 	@for dir in $(MODULES); do (cd "$$dir" && GOWORK=off go mod tidy) || exit 1; done
