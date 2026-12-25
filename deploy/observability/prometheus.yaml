@@ -1,0 +1,28 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yaml
+
+scrape_configs:
+  # Every container behind a service name is found by DNS. A service that is
+  # not running has no targets and causes no error.
+  - job_name: services
+    dns_sd_configs:
+      - names: [connection, chat, user, group, presence, media, call, notification]
+        type: A
+        port: 9100
+        refresh_interval: 15s
+    relabel_configs:
+      - source_labels: [__meta_dns_name]
+        target_label: service
+
+  - job_name: gateway
+    metrics_path: /stats/prometheus
+    static_configs:
+      - targets: [gateway:9901]
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: envoy_(cluster_upstream|http_downstream|http_local_rate_limiter|http_jwt_authn|server_).*
+        action: keep

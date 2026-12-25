@@ -1,0 +1,409 @@
+# The ready-made parts of the backend, for local work. Use the Makefile: it
+# passes the .env file and adds the services from deploy/services/.
+#
+# Every host port listens on 127.0.0.1 only. The ...-init containers run once at
+# each start, change nothing that is already there, and then exit.
+name: chatapp
+
+x-defaults: &defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-init: &init
+  restart: "no"
+  logging:
+    driver: json-file
+    options: { max-size: 1m, max-file: "1" }
+
+services:
+  gateway:
+    <<: *defaults
+    image: envoyproxy/envoy:v1.39.6
+    # Without "jwt:error" there are two lines every 2 seconds while User is down.
+    command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, warn, --component-log-level, "jwt:error", --concurrency, "2"]
+    ports:
+      - 127.0.0.1:18080:8080
+      - 127.0.0.1:19901:9901
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    mem_limit: 128m
+    healthcheck:
+      test: [CMD, bash, -c, 'exec 3<>/dev/tcp/127.0.0.1/9901 && printf "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && read -r line <&3 && [[ $$line == *" 200 "* ]]']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    <<: *defaults
+    image: postgres:18.7
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?run make dev-secrets}
+    ports:
+      - 127.0.0.1:15432:5432
+    volumes:
+      - postgres:/var/lib/postgresql
+    shm_size: 128m
+    mem_limit: 384m
+    healthcheck:
+      # TCP on purpose: during the first start a temporary server listens on the socket only.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  postgres-init:
+    <<: *init
+    image: postgres:18.7
+    entrypoint: [bash, /init.sh]
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD:?run make dev-secrets}
+      USER_DB_PASSWORD: ${USER_DB_PASSWORD:?run make dev-secrets}
+      GROUP_DB_PASSWORD: ${GROUP_DB_PASSWORD:?run make dev-secrets}
+      MEDIA_DB_PASSWORD: ${MEDIA_DB_PASSWORD:?run make dev-secrets}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?run make dev-secrets}
+    volumes:
+      - ./postgres/init.sh:/init.sh:ro
+    tmpfs: [/var/lib/postgresql]
+    mem_limit: 64m
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # Nothing is kept on disk on purpose: an old copy could bring back a removed
+  # member. See docs/contracts/redis.md.
+  redis:
+    <<: *defaults
+    image: redis:8.12.2
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - volatile-lru
+      - --requirepass
+      - ${REDIS_PASSWORD:?run make dev-secrets}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run make dev-secrets}
+    ports:
+      - 127.0.0.1:16379:6379
+    tmpfs: [/data]
+    mem_limit: 192m
+    healthcheck:
+      test: [CMD-SHELL, 'test "$$(redis-cli ping)" = PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  cassandra:
+    <<: *defaults
+    image: cassandra:5.0.9
+    environment:
+      CASSANDRA_CLUSTER_NAME: chatapp
+      MAX_HEAP_SIZE: 768M
+      HEAP_NEWSIZE: 192M
+    ports:
+      - 127.0.0.1:19042:9042
+    volumes:
+      - cassandra:/var/lib/cassandra
+    mem_limit: 2g
+    stop_grace_period: 60s
+    healthcheck:
+      # The CQL port opens last. cqlsh would start Python at every check.
+      test: [CMD, bash, -c, 'exec 3<>/dev/tcp/127.0.0.1/9042']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 180s
+
+  cassandra-init:
+    <<: *init
+    image: cassandra:5.0.9
+    entrypoint: [cqlsh, cassandra, --request-timeout=30, -f, /keyspace.cql]
+    volumes:
+      - ./cassandra/keyspace.cql:/keyspace.cql:ro
+    tmpfs: [/var/lib/cassandra]
+    mem_limit: 128m
+    depends_on:
+      cassandra: { condition: service_healthy }
+
+  kafka:
+    <<: *defaults
+    image: apache/kafka:4.4.0
+    environment:
+      CLUSTER_ID: Y2hhdGFwcC1sb2NhbC1kZQ
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,HOST://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "6"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: "1"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    ports:
+      - 127.0.0.1:19092:19092
+    volumes:
+      - kafka:/var/lib/kafka/data
+    tmpfs: [/mnt/shared/config, /etc/kafka/secrets]
+    mem_limit: 1g
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, nc, -z, 127.0.0.1, "9092"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  kafka-init:
+    <<: *init
+    image: apache/kafka:4.4.0
+    entrypoint: [bash, /init.sh]
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    volumes:
+      - ./kafka/init.sh:/init.sh:ro
+      - ./kafka/topics.txt:/topics.txt:ro
+    tmpfs: [/mnt/shared/config, /etc/kafka/secrets, /var/lib/kafka/data]
+    mem_limit: 512m
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  zookeeper:
+    <<: *defaults
+    image: zookeeper:3.9.7
+    environment:
+      ZOO_4LW_COMMANDS_WHITELIST: ruok,srvr
+      ZOO_ADMINSERVER_ENABLED: "false"
+      ZOO_AUTOPURGE_PURGEINTERVAL: "24"
+      JVMFLAGS: -Xmx128m
+    ports:
+      - 127.0.0.1:12181:2181
+    volumes:
+      # Keep these together with Cassandra's volume: the counter for master
+      # numbers must never fall behind the numbers in user_log.
+      - zookeeper-data:/data
+      - zookeeper-log:/datalog
+    tmpfs: [/logs]
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD-SHELL, 'test "$$(echo ruok | nc -w 2 127.0.0.1 2181)" = imok']
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  # A community build of MinIO, which has no official images any more.
+  minio:
+    <<: *defaults
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: [server, /data, --console-address, ":9001"]
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: ${MINIO_ADMIN_PASSWORD:?run make dev-secrets}
+    ports:
+      - 127.0.0.1:19000:9000
+      - 127.0.0.1:19001:9001
+    volumes:
+      - minio:/data
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  minio-init:
+    <<: *init
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    entrypoint: [bash, /init/init.sh]
+    environment:
+      GOMEMLIMIT: 96MiB
+      MINIO_ADMIN_PASSWORD: ${MINIO_ADMIN_PASSWORD:?run make dev-secrets}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?run make dev-secrets}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?run make dev-secrets}
+    volumes:
+      - ./minio:/init:ro
+    tmpfs: [/data]
+    mem_limit: 128m
+    depends_on:
+      minio: { condition: service_healthy }
+
+  livekit:
+    <<: *defaults
+    image: livekit/livekit-server:v1.14.1
+    command: [--config, /etc/livekit.yaml, --node-ip, 127.0.0.1]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?run make dev-secrets}: ${LIVEKIT_API_SECRET:?run make dev-secrets}"
+    ports:
+      - 127.0.0.1:17880:7880
+      - 127.0.0.1:17881:17881
+      - 127.0.0.1:17882:17882/udp
+    volumes:
+      - ./livekit/livekit.yaml:/etc/livekit.yaml:ro
+    mem_limit: 192m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:7880/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # Clients on this machine reach the relay ports at 127.0.0.1. The second half
+  # of external-ip lets two devices that both use the relay reach each other;
+  # the image itself fills in the container's address. In production, also refuse
+  # relaying to private addresses (denied-peer-ip).
+  coturn:
+    <<: *defaults
+    image: coturn/coturn:4.19.2
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --min-port=13500
+      - --max-port=13519
+      - --relay-ip=$$(hostname -i)
+      - --external-ip=127.0.0.1/$$(hostname -i)
+      - --realm=chatapp.local
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?run make dev-secrets}
+      - --no-tls
+    ports:
+      - 127.0.0.1:13478:3478
+      - 127.0.0.1:13478:3478/udp
+      - 127.0.0.1:13500-13519:13500-13519/udp
+    tmpfs: [/var/lib/coturn]
+    mem_limit: 64m
+    healthcheck:
+      test: [CMD, turnutils_stunclient, 127.0.0.1]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  # ---- Profile "observability": make obs-up, make obs-down ----
+
+  otel-collector:
+    <<: *defaults
+    profiles: [observability]
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    environment:
+      GOMEMLIMIT: 200MiB
+    volumes:
+      - ./observability/collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    mem_limit: 256m
+
+  prometheus:
+    <<: *defaults
+    profiles: [observability]
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+    environment:
+      GOMEMLIMIT: 320MiB
+    ports:
+      - 127.0.0.1:19090:9090
+    volumes:
+      - ./observability/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - prometheus:/prometheus
+    mem_limit: 384m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  loki:
+    <<: *defaults
+    profiles: [observability]
+    image: grafana/loki:3.7.11
+    command: [-config.file=/etc/loki/config.yaml]
+    environment:
+      GOMEMLIMIT: 200MiB
+    volumes:
+      - ./observability/loki.yaml:/etc/loki/config.yaml:ro
+      - loki:/loki
+    mem_limit: 256m
+
+  tempo:
+    <<: *defaults
+    profiles: [observability]
+    image: grafana/tempo:3.1.2
+    command: [-config.file=/etc/tempo.yaml]
+    environment:
+      GOMEMLIMIT: 256MiB
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo:/var/tempo
+    mem_limit: 320m
+    healthcheck:
+      test: [CMD, /tempo, -health]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  grafana:
+    <<: *defaults
+    profiles: [observability]
+    image: grafana/grafana:13.4.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?run make dev-secrets}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - 127.0.0.1:13000:3000
+    volumes:
+      - ./observability/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    mem_limit: 384m
+    healthcheck:
+      # Loki and the collector have no tool for a check of their own, so they
+      # are checked from here.
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - --max-time
+        - "4"
+        - -o
+        - /dev/null
+        - http://127.0.0.1:3000/api/health
+        - -o
+        - /dev/null
+        - http://loki:3100/ready
+        - -o
+        - /dev/null
+        - http://otel-collector:13133/
+      interval: 10s
+      timeout: 5s
+      retries: 18
+
+volumes:
+  postgres:
+  cassandra:
+  kafka:
+  zookeeper-data:
+  zookeeper-log:
+  minio:
+  prometheus:
+  loki:
+  tempo:
+  grafana:

@@ -1,0 +1,6 @@
+*
+!proto
+!shared
+!services
+!deploy/image/ready.go
+**/*_test.go

@@ -1,0 +1,35 @@
+# Alerts from docs/LLD.md section 8. They are about what users notice. There is
+# no alert manager locally: see http://localhost:19090/alerts.
+#
+# "Send success under 99.99%" is missing. Chat adds it together with the metric
+# chat_send_total, because only then the values of its label are fixed.
+groups:
+  - name: chat
+    rules:
+      - alert: DeliverySlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(chat_delivery_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        annotations:
+          summary: 5% of messages need more than 500 ms from saved to delivered.
+      - alert: CopiesOrTicksLate
+        expr: max by (topic) (kafka_consumer_oldest_seconds{topic=~"chat\\.copies|chat\\.copies\\.retry|chat\\.receipts"}) > 60
+        annotations:
+          summary: "{{ $labels.topic }} is {{ $value | humanizeDuration }} behind."
+      - alert: ShardWithoutMaster
+        expr: sum by (shard) (chat_master) == 0
+        for: 30s
+        annotations:
+          summary: "Shard {{ $labels.shard }} has no master; its users cannot send or receive."
+  - name: all-services
+    rules:
+      - alert: RecordGivenUp
+        # The second part finds a counter that starts above 0.
+        expr: >-
+          sum by (service, topic) (increase(kafka_consumer_failed_total[10m])) > 0
+          or sum by (service, topic) (kafka_consumer_failed_total unless kafka_consumer_failed_total offset 10m) > 0
+        annotations:
+          summary: "{{ $labels.service }} could not handle a record of {{ $labels.topic }}; it is in failed.{{ $labels.service }}."
+      - alert: MembersOrBlocksNotConfirmed
+        expr: max by (service) (acl_unsynced_oldest_seconds) > 5
+        annotations:
+          summary: "{{ $labels.service }} has a removal or block that Redis does not know for {{ $value | humanizeDuration }}."

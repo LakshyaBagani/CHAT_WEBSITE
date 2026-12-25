@@ -1,0 +1,21 @@
+# Topics from docs/contracts/events.md. One copy of each, because there is one
+# broker. An existing topic is not changed: after an edit, run `make reset`.
+#
+# name                partitions  kept for (hours)
+user.events           6           168
+group.events          6           168
+media.events          6           168
+chat.copies           6           72
+chat.copies.retry     6           168
+chat.receipts         6           72
+chat.media-links      6           168
+notify.push           6           24
+notify.calls          6           1
+failed.chat           1           336
+failed.connection     1           336
+failed.group          1           336
+failed.media          1           336
+failed.user           1           336
+failed.notification   1           336
+failed.presence       1           336
+failed.call           1           336

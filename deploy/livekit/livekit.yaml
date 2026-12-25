@@ -1,0 +1,18 @@
+# The API key and its secret come from the variable LIVEKIT_KEYS.
+port: 7880
+rtc:
+  # The same numbers inside and on the host, because clients are told them.
+  tcp_port: 17881
+  udp_port: 17882
+  use_external_ip: false
+room:
+  # Only the Call service creates rooms.
+  auto_create: false
+  max_participants: 32
+webhook:
+  api_key: chatapp # LIVEKIT_API_KEY in deploy/.env
+  urls:
+    - http://call:8080/internal/livekit/webhook
+logging:
+  level: info
+  json: true
