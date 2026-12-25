@@ -4,6 +4,7 @@ package redis_test
 
 import (
 	"context"
+	"crypto/tls"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,7 @@ func unmeasured(context.Context, string, string) func(error) { return func(error
 func setup(t *testing.T) (*redis.Client, *goredis.Client, *testkit.Clock) {
 	t.Helper()
 	addr := testkit.Redis(t)
-	client := redis.New(addr, "", unmeasured, func(string, bool) {})
+	client := redis.New(addr, "", nil, unmeasured, func(string, bool) {})
 	raw := goredis.NewClient(&goredis.Options{Addr: addr})
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -136,10 +137,20 @@ func TestLimiter(t *testing.T) {
 	}
 }
 
+func TestTLS(t *testing.T) {
+	t.Parallel()
+	testkit.CheckRedisTLS(t, func(ctx context.Context, addr, password string, tlsConfig *tls.Config) error {
+		client := redis.New(addr, password, tlsConfig, unmeasured, func(string, bool) {})
+		defer client.Close()
+		_, err := redis.NewRoutes(client, time.Now).Put(ctx, connectiontest.NewRoute("a:9090"))
+		return err
+	})
+}
+
 func TestRedisAway(t *testing.T) {
 	t.Parallel()
 	var opened atomic.Bool
-	client := redis.New("127.0.0.1:1", "", unmeasured, func(_ string, open bool) { opened.Store(open) })
+	client := redis.New("127.0.0.1:1", "", nil, unmeasured, func(_ string, open bool) { opened.Store(open) })
 	defer client.Close()
 	routes := redis.NewRoutes(client, time.Now)
 	start := time.Now()

@@ -67,7 +67,11 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 	log := logging.New(os.Stdout, options, tel.LogHandler())
 	tel.LogProblems(log, s.LogSlow.Duration())
 
-	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), tel.Dependency, tel.SetBreaker)
+	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
+	if err != nil {
+		return err
+	}
+	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), redisTLS, tel.Dependency, tel.SetBreaker)
 	defer func() { _ = store.Close() }() // nothing uses it any more
 	connections, err := clients.NewConnection(s.ConnectionAddr, tel.SetBreaker, tel.DialOptions("connection")...)
 	if err != nil {

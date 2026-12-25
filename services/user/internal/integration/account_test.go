@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc/codes"
@@ -138,6 +139,35 @@ func testStandby(t *testing.T, e *env) {
 		}
 	}
 	same(t, "written", e.aclField(t, acl.User.String(), "_v"), "1")
+
+	// With one, a list is confirmed when the standby has it too.
+	addr, standbyAddr := testkit.RedisWithStandby(t)
+	store = redisstore.Open(redisstore.Options{Addr: addr, WaitReplicas: 1}, e.telemetry)
+	t.Cleanup(func() { _ = store.Close() })
+	standby := redis.NewClient(&redis.Options{Addr: standbyAddr})
+	t.Cleanup(func() { _ = standby.Close() })
+	confirmed := func() bool { return store.PutAcl(t.Context(), acl) == nil }
+	version := func() string { return standby.HGet(t.Context(), "acl:user:"+acl.User.String(), "_v").Val() }
+	testkit.Eventually(t, 20*time.Second, "the standby to confirm", confirmed)
+	same(t, "version of the standby", version(), "1")
+
+	// The standby gets nothing any more: a newer list is not confirmed, also not
+	// when it is repeated, until the standby is back.
+	if err := standby.Do(t.Context(), "REPLICAOF", "NO", "ONE").Err(); err != nil {
+		t.Fatal(err)
+	}
+	acl.Version = 2
+	for range 2 {
+		if confirmed() {
+			t.Error("confirmed, but the standby does not have it")
+		}
+	}
+	same(t, "version of the standby", version(), "1")
+	if err := standby.Do(t.Context(), "REPLICAOF", "127.0.0.1", "6379").Err(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.Eventually(t, 20*time.Second, "the standby to confirm again", confirmed)
+	same(t, "version of the standby", version(), "2")
 }
 
 func testCompare(t *testing.T, e *env) {

@@ -110,7 +110,11 @@ func serve(ctx context.Context) (err error) {
 		return err
 	}
 	defer db.Close()
-	cache := redis.Open(s.RedisAddr, s.RedisPassword, tel.Dependency, tel.SetBreaker)
+	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
+	if err != nil {
+		return err
+	}
+	cache := redis.Open(s.RedisAddr, s.RedisPassword, redisTLS, tel.Dependency, tel.SetBreaker)
 	defer func() { _ = cache.Close() }()
 	producer, err := events.NewProducer(s.KafkaBrokers, s.Instance)
 	if err != nil {

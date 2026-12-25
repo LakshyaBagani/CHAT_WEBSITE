@@ -91,25 +91,26 @@ func (n *neighbours) want(t *testing.T, device string) *connectionv1.ServerEvent
 	}
 }
 
-// The whole program with real Redis and Kafka, and small neighbours.
+// The whole program with real Redis and Kafka, and small neighbours. Redis has
+// TLS and a password, as on AWS.
 func TestService(t *testing.T) {
 	const password, private = "pw-7f3k-not-for-logs", "tok-9x2-private-words"
-	var redisAddr, kafkaAddr string
+	var redisAddr, redisCA, kafkaAddr string
 	outer := t
 	t.Run("containers", func(t *testing.T) { // they start at the same time and live as long as the outer test
-		t.Run("redis", func(t *testing.T) { t.Parallel(); redisAddr = testkit.Redis(outer) })
+		t.Run("redis", func(t *testing.T) { t.Parallel(); redisAddr, redisCA = testkit.RedisWithTLS(outer, password) })
 		t.Run("kafka", func(t *testing.T) { t.Parallel(); kafkaAddr = testkit.Kafka(outer) })
 	})
 	if t.Failed() {
 		return
 	}
 	ctx := t.Context()
-	open := goredis.NewClient(&goredis.Options{Addr: redisAddr})
-	if err := open.ConfigSet(ctx, "requirepass", password).Err(); err != nil {
+	redisTLS := config.RedisTLS{On: true, CAFile: redisCA}
+	tlsConfig, err := redisTLS.Config(redisAddr)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_ = open.Close()
-	raw := goredis.NewClient(&goredis.Options{Addr: redisAddr, Password: password})
+	raw := goredis.NewClient(&goredis.Options{Addr: redisAddr, Password: password, TLSConfig: tlsConfig})
 	defer raw.Close()
 	kafka, err := kgo.NewClient(kgo.SeedBrokers(kafkaAddr), kgo.DefaultProduceTopic("user.events"), kgo.ConsumeTopics("failed.presence"))
 	if err != nil {
@@ -151,7 +152,7 @@ func TestService(t *testing.T) {
 	s := settings{
 		Common: config.Common{Env: config.Dev, Service: "presence", Instance: "presence-1", LogLevel: slog.LevelDebug,
 			GRPCAddr: freeAddr(t), AdminAddr: freeAddr(t)},
-		KafkaBrokers: []string{kafkaAddr}, RedisAddr: redisAddr, RedisPassword: logging.NewSecret(password),
+		KafkaBrokers: []string{kafkaAddr}, RedisAddr: redisAddr, RedisPassword: logging.NewSecret(password), RedisTLS: redisTLS,
 		UserAddr: target, GroupAddr: target, ConnectionAddr: target, TTL: 90 * time.Second, TypingMaxInFlight: 1000,
 	}
 	runCtx, cancel := context.WithCancel(context.Background())

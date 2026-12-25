@@ -4,6 +4,7 @@ package redis_test
 
 import (
 	"context"
+	"crypto/tls"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,7 @@ func itoa(at time.Time) string { return strconv.FormatInt(at.UnixMilli(), 10) }
 func setup(t *testing.T) (*redis.Client, *goredis.Client) {
 	t.Helper()
 	addr := testkit.Redis(t)
-	client := redis.New(addr, "", unmeasured, func(string, bool) {})
+	client := redis.New(addr, "", nil, unmeasured, func(string, bool) {})
 	raw := goredis.NewClient(&goredis.Options{Addr: addr})
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -200,11 +201,20 @@ func TestACLs(t *testing.T) {
 	}
 }
 
+func TestTLS(t *testing.T) {
+	t.Parallel()
+	testkit.CheckRedisTLS(t, func(ctx context.Context, addr, password string, tlsConfig *tls.Config) error {
+		client := redis.New(addr, password, tlsConfig, unmeasured, func(string, bool) {})
+		defer client.Close()
+		return client.Ping(ctx)
+	})
+}
+
 func TestRedisAway(t *testing.T) {
 	t.Parallel()
 	const password = "pw-7f3k-not-for-logs"
 	var opened atomic.Bool
-	client := redis.New("127.0.0.1:1", password, unmeasured, func(_ string, open bool) { opened.Store(open) })
+	client := redis.New("127.0.0.1:1", password, nil, unmeasured, func(_ string, open bool) { opened.Store(open) })
 	defer client.Close()
 	store := redis.NewStore(client, presencetest.TTL)
 	for range 5 {

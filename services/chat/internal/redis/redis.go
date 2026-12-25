@@ -4,6 +4,7 @@ package redis
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"strconv"
@@ -41,11 +42,12 @@ type Store struct {
 	now     func() time.Time
 }
 
-// Open makes a store. It connects when it is used.
-func Open(addr string, password logging.Secret, measure Dependency, setBreaker func(string, bool)) *Store {
+// Open makes a store. It connects when it is used. tlsConfig is nil for a Redis
+// without TLS.
+func Open(addr string, password logging.Secret, tlsConfig *tls.Config, measure Dependency, setBreaker func(string, bool)) *Store {
 	return &Store{
 		rdb: redis.NewClient(&redis.Options{
-			Addr: addr, Password: password.Reveal(),
+			Addr: addr, Password: password.Reveal(), TLSConfig: tlsConfig,
 			PoolSize:                 poolSize,
 			MaxRetries:               -1, // repeated here
 			DialerRetries:            1,

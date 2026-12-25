@@ -25,6 +25,7 @@ type zooKeeperSettings struct {
 
 type settings struct {
 	config.Common
+	RedisTLS  config.RedisTLS
 	Cassandra cassandraSettings
 	ZooKeeper zooKeeperSettings
 

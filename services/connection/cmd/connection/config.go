@@ -13,6 +13,7 @@ import (
 
 type settings struct {
 	config.Common
+	RedisTLS      config.RedisTLS
 	Advertise     string         `env:"ADVERTISE_ADDR"`
 	KafkaBrokers  []string       `env:"KAFKA_BROKERS"`
 	RedisAddr     string         `env:"REDIS_ADDR"`
