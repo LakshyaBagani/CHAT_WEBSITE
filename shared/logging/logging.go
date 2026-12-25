@@ -31,7 +31,7 @@ type Options struct {
 // Use the ...Context methods (InfoContext, ErrorContext): they add trace_id,
 // span_id and the fields from With.
 func New(w io.Writer, o Options, extra ...slog.Handler) *slog.Logger {
-	handlers := append([]slog.Handler{slog.NewJSONHandler(w, nil)}, extra...)
+	handlers := append([]slog.Handler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: o.Level})}, extra...)
 	h := &contextHandler{level: o.Level, next: slog.NewMultiHandler(handlers...)}
 	return slog.New(h).With("service", o.Service, "instance", o.Instance)
 }

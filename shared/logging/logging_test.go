@@ -128,3 +128,11 @@ func TestLevelAppliesToEveryHandler(t *testing.T) {
 		t.Errorf("warn is missing: stdout %q, collector %q", &out, &collector)
 	}
 }
+
+func TestDebugReachesTheOutput(t *testing.T) {
+	var out bytes.Buffer
+	logging.New(&out, logging.Options{Level: slog.LevelDebug}).Debug("details")
+	if out.Len() == 0 {
+		t.Error("nothing was logged at level debug")
+	}
+}
