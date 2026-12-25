@@ -111,6 +111,7 @@ func (w *Watcher) Changes() <-chan struct{}  // buffer 1, "look again"
 | `/chat/epoch` | permanent | The last master number given out, one counter for all shards |
 | `/chat/shards/<id>/candidates/n_` | ephemeral, sequential | `{"addr","instance"}` for each server of the shard |
 | `/chat/shards/<id>/master` | ephemeral | `{"addr","instance","epoch"}` |
+| `/chat/handover` | ephemeral | `{"shard","to","epoch","released"}`, only while a shard moves to another server |
 
 `chat ring init <shard>...` creates the ring, and `chat ring add|remove <shard>` changes it. They are commands of the Chat program (`/service` in its image). Servers never change the ring.
 
@@ -126,6 +127,17 @@ When the ring changes, a master repeats steps 1 to 3 and updates its `master` no
 **Why one counter for all shards.** A user can move from shard s0 to s1. If each shard counted on its own, s1's number could be lower than s0's, and s1 would be locked out. With one counter, and the ring check in the same transaction, a number given out under a newer ring is always higher.
 
 **Losing ZooKeeper.** The session timeout is 10 s. When the client reports "disconnected" (after about 6.7 s of silence, or at once if the socket closes), the server stops accepting work for all its shards. If the same session comes back and the `master` node is still its own, it goes on with the same number. If the session has expired, it drops everything and becomes a candidate again.
+
+**Evening out.** After crashes one server could stay the master of every shard. So a server asks for a shard if all of this is true: it is a candidate for it; the master has at least 2 shards more than it; no master has changed for `CHAT_BALANCE_AFTER` (30 s); Cassandra answers it.
+
+1. The asking server creates `/chat/handover`. There is only one, so only one shard moves at a time. Then it reads all masters again, and gives up if one has changed.
+2. It writes the number of the master that shall stop.
+3. The master stops accepting work, finishes its writes, and writes `released`. Its `master` node stays, so nobody else steps in.
+4. The asking server becomes master in one transaction: steps 1 to 3 of an election, delete the old `master` node, create its own, delete `/chat/handover`.
+
+Each move makes the numbers more even, so shards cannot move back and forth. If something fails or takes too long (30 s for the master to finish, 2 s for step 4), the usual election goes on, and the asking server waits twice as long before it tries again. The database protects the data as always: the new master has a higher number.
+
+The users of the shard wait while the old master finishes, normally for less than 0.3 s. Connection repeats their requests in that time. Every server ends with its fair part if the servers are in groups and all servers of a group are candidates for the same shards: for example servers 1 to 3 for `s0` to `s2`, and servers 4 to 6 for `s3` to `s5`.
 
 **Calling a shard.** Connection calls the master from its table. On `UNAVAILABLE` it waits for a table change or 200 ms and tries again, within the time limit. Other services call any Chat server by its Kubernetes name; that server passes the call to the master. `x-chat-hops` stops loops after 2 hops.
 
@@ -606,3 +618,4 @@ The high-level design left these open.
 22. **MinIO from a community image**, because the official images are gone.
 23. **Redis keeps nothing on disk.** After a restart it is empty and is filled from PostgreSQL, because an old copy on disk could bring back a removed member.
 24. **The shard-routing package** in `shared` is the one exception to "shared is only for logging, settings, tracing and test helpers".
+25. **The masters even out by themselves,** one shard at a time. The server with fewer shards asks, so the next master is surely alive.

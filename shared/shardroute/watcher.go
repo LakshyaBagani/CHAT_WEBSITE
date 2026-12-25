@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Watcher keeps a Table in step with ZooKeeper. If ZooKeeper is away, the last
@@ -35,7 +36,7 @@ func (w *Watcher) Table() *Table { return w.table.Load() }
 func (w *Watcher) Changes() <-chan struct{} { return w.changes }
 
 func (w *Watcher) publish(ring *Ring, masters map[ShardID]Master) {
-	w.table.Store(&Table{ring: ring, masters: maps.Clone(masters)})
+	w.table.Store(&Table{ring: ring, masters: maps.Clone(masters), since: time.Now()})
 	select {
 	case w.changes <- struct{}{}:
 	default: // the reader has not looked yet and will see this change too

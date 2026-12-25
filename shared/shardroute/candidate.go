@@ -63,6 +63,12 @@ func (t *Term) Current() (Grant, bool) {
 // number, or work is allowed again after an interruption.
 func (t *Term) Changes() <-chan struct{} { return t.changes }
 
+func newTerm(s *Session, st status, id int64, own string, g Grant) *Term {
+	t := &Term{session: s, expiries: st.expiries, id: id, own: own, changes: make(chan struct{}, 1)}
+	t.grant.Store(&heldGrant{g, st.drops})
+	return t
+}
+
 func (t *Term) hold(g Grant, drops int64) {
 	t.grant.Store(&heldGrant{g, drops})
 	select {
@@ -77,6 +83,7 @@ type Candidate struct {
 	shard   ShardID
 	self    Server
 	log     *slog.Logger
+	balance balance
 }
 
 // NewCandidate makes a candidate. Run starts it.
@@ -110,11 +117,9 @@ func (c *Candidate) Run(ctx context.Context, lead func(context.Context, *Term) e
 		}
 		held := term.grant.Load()
 		c.log.Info("became master", "epoch", held.Epoch, "ring_version", held.Ring.Version)
-		ended, err := c.serve(ctx, term, lead)
-		if ended {
+		if ended, err := c.serve(ctx, term, lead); ended {
 			return err
 		}
-		c.log.Warn("no longer master", "epoch", held.Epoch)
 	}
 }
 
@@ -125,7 +130,13 @@ func (c *Candidate) win(ctx context.Context) (*Term, error) {
 		if err != nil {
 			return nil, err
 		}
-		term, wait, err := c.try(ctx, st, id)
+		term, changed, err := c.try(ctx, st, id)
+		if err == nil && term == nil {
+			// changed also fires when the session expires.
+			if table := c.balance.wait(ctx, c.shard, c.self.Addr, changed); table != nil {
+				term, err = c.ask(ctx, table)
+			}
+		}
 		switch {
 		case ctx.Err() != nil:
 			// The term, if there is one, ends with leave.
@@ -139,13 +150,6 @@ func (c *Candidate) win(ctx context.Context) (*Term, error) {
 			}
 		case term != nil:
 			return term, nil
-		default:
-			// The watch also fires when the session expires.
-			select {
-			case <-wait:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
 		}
 	}
 }
@@ -153,6 +157,9 @@ func (c *Candidate) win(ctx context.Context) (*Term, error) {
 // try makes one attempt. Without a term and an error, it returns the event to
 // wait for.
 func (c *Candidate) try(ctx context.Context, st status, id int64) (*Term, <-chan zk.Event, error) {
+	if err := c.unreserve(ctx, id); err != nil {
+		return nil, nil, err
+	}
 	own, before, err := c.position(ctx, id)
 	if err != nil {
 		return nil, nil, err
@@ -195,13 +202,15 @@ func (c *Candidate) try(ctx context.Context, st status, id int64) (*Term, <-chan
 		c.log.Error("the shard ring is not valid", "err", err)
 		return nil, ringNode.changed, nil
 	}
-	epoch, err := c.claim(ctx, ring, own, master)
+	counter, err := readNode(ctx, c.session, epochPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	term := &Term{session: c.session, expiries: st.expiries, id: id, own: own, changes: make(chan struct{}, 1)}
-	term.grant.Store(&heldGrant{Grant{Epoch: epoch, Ring: ring}, st.drops})
-	return term, nil, nil
+	epoch, err := c.claim(ctx, seen{counter: counter, ring: ring, own: own, master: master})
+	if err != nil {
+		return nil, nil, err
+	}
+	return newTerm(c.session, st, id, own, Grant{Epoch: epoch, Ring: ring}), nil, nil
 }
 
 // position finds this server's candidate node, or makes it. before is the
@@ -279,18 +288,22 @@ func (c *Candidate) prepare(ctx context.Context) error {
 	return createNode(ctx, c.session, epochPath, []byte("0"))
 }
 
+// seen is what a claim is based on, as it was read.
+type seen struct {
+	counter  node
+	ring     *Ring
+	own      string // the candidate node
+	master   node   // missing, or this server's, or released to it
+	handover node   // only if the master was released
+}
+
 // claim takes the next number and writes the master node, in one transaction.
-// It fails if the ring, the counter or the candidate node have changed. master
-// is the node as it was read: missing, or already this server's.
-func (c *Candidate) claim(ctx context.Context, ring *Ring, own string, master node) (int64, error) {
-	counter, err := readNode(ctx, c.session, epochPath)
-	if err != nil {
-		return 0, err
-	}
-	if !counter.exists {
+// It fails with errConflict if anything that was seen has changed.
+func (c *Candidate) claim(ctx context.Context, s seen) (int64, error) {
+	if !s.counter.exists {
 		return 0, errConflict // prepare makes it at the next try
 	}
-	last, err := strconv.ParseInt(string(counter.data), 10, 64)
+	last, err := strconv.ParseInt(string(s.counter.data), 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("content of %s: %w", epochPath, err)
 	}
@@ -299,27 +312,33 @@ func (c *Candidate) claim(ctx context.Context, ring *Ring, own string, master no
 	if err != nil {
 		return 0, err
 	}
-	var write any = &zk.CreateRequest{
-		Path: masterPath(c.shard), Data: data, Acl: zk.WorldACL(zk.PermAll), Flags: zk.FlagEphemeral,
-	}
-	if master.exists {
-		write = &zk.SetDataRequest{Path: masterPath(c.shard), Data: data, Version: master.version}
-	}
 	const anyVersion = -1 // the node only has to exist
-	err = transact(ctx, c.session,
-		&zk.CheckVersionRequest{Path: ringPath, Version: ring.Version},
-		&zk.CheckVersionRequest{Path: own, Version: anyVersion},
-		&zk.SetDataRequest{Path: epochPath, Data: []byte(strconv.FormatInt(epoch, 10)), Version: counter.version},
-		write,
-	)
-	if err != nil {
+	ops := []any{
+		&zk.CheckVersionRequest{Path: ringPath, Version: s.ring.Version},
+		&zk.CheckVersionRequest{Path: s.own, Version: anyVersion},
+		&zk.SetDataRequest{Path: epochPath, Data: []byte(strconv.FormatInt(epoch, 10)), Version: s.counter.version},
+	}
+	path := masterPath(c.shard)
+	create := &zk.CreateRequest{Path: path, Data: data, Acl: zk.WorldACL(zk.PermAll), Flags: zk.FlagEphemeral}
+	switch {
+	case s.handover.exists:
+		// The node belongs to the session of the old master. So make a new one.
+		ops = append(ops, &zk.DeleteRequest{Path: path, Version: s.master.version}, create,
+			&zk.DeleteRequest{Path: handoverPath, Version: s.handover.version})
+	case s.master.exists:
+		ops = append(ops, &zk.SetDataRequest{Path: path, Data: data, Version: s.master.version})
+	default:
+		ops = append(ops, create)
+	}
+	if err := transact(ctx, c.session, ops...); err != nil {
 		return 0, fmt.Errorf("claim shard: %w", err)
 	}
 	return epoch, nil
 }
 
-// serve runs lead until the term is lost or ctx ends. ended is true if this
-// candidate must stop: ctx has ended, or lead returned by itself with err.
+// serve runs lead until the term is lost, another server asks for the shard, or
+// ctx ends. ended is true if this candidate must stop: ctx has ended, or lead
+// returned by itself with err.
 func (c *Candidate) serve(ctx context.Context, term *Term, lead func(context.Context, *Term) error) (ended bool, err error) {
 	leadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -329,37 +348,56 @@ func (c *Candidate) serve(ctx context.Context, term *Term, lead func(context.Con
 		err = lead(leadCtx, term)
 	}()
 
-	lost := c.guard(ctx, term, done)
-	if lost {
+	lost, request := c.guard(ctx, term, done)
+	start, held := time.Now(), term.grant.Load()
+	if lost || request.exists {
 		term.grant.Store(nil)
 	}
 	cancel()
 	<-done
-	if ctx.Err() == nil && lost {
+	switch {
+	case ctx.Err() != nil:
+		if errors.Is(err, context.Canceled) {
+			err = nil // a normal stop
+		}
+		return true, err
+	case lost:
+		c.log.Warn("no longer master", "epoch", held.Epoch)
 		return false, nil
-	}
-	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		err = nil // a normal stop
+	case request.exists:
+		log := c.log.With("epoch", held.Epoch, "to", readHandover(request).To)
+		if err := c.release(ctx, request); err == nil {
+			log.Info("handed the shard over", "duration_ms", time.Since(start).Milliseconds())
+		} else if ctx.Err() == nil {
+			log.Warn("the server that asked for the shard did not take it", "err", err)
+		}
+		return false, nil
 	}
 	return true, err
 }
 
 var errLost = errors.New("the master node belongs to another session")
 
-// guard watches over a term. It returns true when the term is lost, and false
-// when ctx ends or lead is done.
-func (c *Candidate) guard(ctx context.Context, term *Term, done <-chan struct{}) (lost bool) {
+// guard watches over a term. It returns when the term is lost, when another
+// server asks for the shard, and, without either, when ctx ends or lead is done.
+func (c *Candidate) guard(ctx context.Context, term *Term, done <-chan struct{}) (lost bool, request node) {
 	var watches watches
 	for {
 		st, changed := c.session.look()
 		if st.expiries != term.expiries {
-			return true
+			return true, node{}
 		}
 		var retry <-chan time.Time
 		if st.live {
 			err := c.confirm(ctx, term, st, &watches)
 			if errors.Is(err, errLost) {
-				return true
+				return true, node{}
+			}
+			if err == nil {
+				request, err = c.asked(ctx, term, &watches)
+			}
+			if request.exists {
+				return false, request
 			}
 			if err != nil && ctx.Err() == nil {
 				c.log.Warn("cannot confirm the term, trying again", "err", err)
@@ -368,14 +406,16 @@ func (c *Candidate) guard(ctx context.Context, term *Term, done <-chan struct{})
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, node{}
 		case <-done:
-			return false
+			return false, node{}
 		case <-changed:
 		case <-watches.ring:
 			watches.ring = nil
 		case <-watches.master:
 			watches.master = nil
+		case <-watches.handover:
+			watches.handover = nil
 		case <-retry:
 		}
 	}
@@ -384,8 +424,8 @@ func (c *Candidate) guard(ctx context.Context, term *Term, done <-chan struct{})
 // watches are the ones that have not fired yet. They live through a reconnect,
 // so they are only set again after they fired.
 type watches struct {
-	ring, master <-chan zk.Event
-	latest       node // the ring node, as read when the watch was set
+	ring, master, handover <-chan zk.Event
+	latest                 node // the ring node, as read when the watch was set
 }
 
 // confirm checks that the nodes are still ours and follows changes of the ring.
@@ -429,7 +469,11 @@ func (c *Candidate) confirm(ctx context.Context, term *Term, st status, w *watch
 	// The node can have another number if the answer to a claim got lost.
 	written, err := decodeMaster(c.shard, master.data)
 	if ring != held.Ring || err != nil || written.Epoch != held.Epoch {
-		epoch, err := c.claim(ctx, ring, term.own, master)
+		counter, err := readNode(ctx, c.session, epochPath)
+		if err != nil {
+			return err
+		}
+		epoch, err := c.claim(ctx, seen{counter: counter, ring: ring, own: term.own, master: master})
 		if errors.Is(err, errConflict) {
 			w.ring = nil // perhaps an even newer ring: read it again
 		}
@@ -463,7 +507,7 @@ func (c *Candidate) leave(ctx context.Context) {
 	for _, path := range paths {
 		err = errors.Join(err, c.remove(ctx, path, id))
 	}
-	if err != nil {
+	if err := errors.Join(err, c.unreserve(ctx, id)); err != nil {
 		c.log.Warn("could not give up the shard; it moves when the session ends", "err", err)
 	}
 }

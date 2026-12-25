@@ -125,12 +125,12 @@ Sending is described in [LLD 4.3 and 4.4](../LLD.md#43-saving-a-direct-message-a
 | Goroutine | Started by | Ends when |
 |---|---|---|
 | ZooKeeper session and one candidate per shard | `main` (errgroup) | shutdown |
-| Shard as master: sweep, hint reader | candidate | mastership is lost |
+| Shard as master: sweep, hint reader | candidate | mastership is lost or given away |
 | Shard as slave: `Follow` stream | candidate | it becomes master, or shutdown |
 | Actor, and its helper | registry | idle, evicted, mastership lost |
 | Consumers: one poller each, 64 lanes | `main` | shutdown, after the lanes are empty |
 
-A mastership has its own `context`. Losing it cancels the context, and the shard waits for all its actors before it can become a candidate again.
+A mastership has its own `context`. Losing it, or giving it to a server with fewer shards, cancels the context, and the shard waits for all its actors before it can become a candidate again.
 
 ## Failures
 
@@ -142,6 +142,7 @@ A mastership has its own `context`. Losing it cancels the context, and the shard
 | Kafka down | Tasks wait. After 1,000 for one user: `busy` |
 | Connection server down | Routes are forgotten; the push task covers the phone |
 | ZooKeeper lost | The gate closes; everything answers `UNAVAILABLE` |
+| One server has the shards of others after a crash | They [even out](../LLD.md#3-shard-routing), one shard every 30 seconds |
 
 ## Configuration
 
@@ -154,6 +155,7 @@ A mastership has its own `context`. Losing it cancels the context, and the shard
 | `CHAT_PUSH_WAIT` | `5s` |
 | `CHAT_MAX_TASKS_PER_USER` | `1000` |
 | `CHAT_SWEEP_EVERY` | `60s` |
+| `CHAT_BALANCE_AFTER` | `30s` without a change of any master, before this server asks for a shard of a server with at least 2 more. `0`: it never asks |
 | `ZK_SESSION_TIMEOUT` | `10s` |
 
 ## Metrics
@@ -166,7 +168,7 @@ A mastership has its own `context`. Losing it cancels the context, and the shard
 - **Property:** after random requests, `Apply(batch)` gives the same state as loading from the store.
 - **Actor with a fake store that fails before or after a write:** every answer `SAVED` is in the store, once.
 - **Two masters on one store:** the lower epoch gets `ErrConflict` after a claim; before a claim its write is found by the new one.
-- **Real Cassandra:** claim, batch, conflict, range delete, TTL. **Real ZooKeeper:** takeover, ring change, session loss.
+- **Real Cassandra:** claim, batch, conflict, range delete, TTL. **Real ZooKeeper:** takeover, ring change, session loss, evening out, a handover that breaks off at each step.
 
 ## Build steps
 

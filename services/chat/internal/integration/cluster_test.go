@@ -135,6 +135,7 @@ func startCluster(t *testing.T) *cluster {
 		"REDIS_ADDR=" + redisAddr, "KAFKA_BROKERS=" + c.brokers,
 		"USER_ADDR=" + c.people.addr, "GROUP_ADDR=" + c.people.addr,
 		"ZK_SESSION_TIMEOUT=3s", "CHAT_SWEEP_EVERY=5s", "CHAT_PUSH_WAIT=2s",
+		"CHAT_BALANCE_AFTER=2s", // so that shards also move while masters are killed and paused
 	}
 	c.run("migrate")
 	c.run("migrate") // it can be repeated
