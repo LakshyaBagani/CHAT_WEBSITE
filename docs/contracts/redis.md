@@ -25,7 +25,7 @@ Redis runs **without persistence** (`save ""`, `appendonly no`). An empty Redis 
 | `call:{call_id}` | hash | `kind`, `chat_id`, `state`, `caller`, `caller_device`, `callee`, `callee_device`, `video`, `blocked`, `started_ms`, and `p:<user id>` for people in a group call | Call | Call | 12 hours |
 | `call:group:{group_id}` | string | running call id | Call | Call | 12 hours |
 | `call:timers` | sorted set | call id, scored by the time to look at it | Call | Call | none |
-| `notif:seen:{event_id}` | string | `claimed` or `sent` | Notification | Notification | 60 seconds claimed, 24 hours sent |
+| `notif:seen:{event_id}` | string | `claimed:<claim id>` or `sent` | Notification | Notification | Claimed: 60 seconds, or 12 seconds if the command expires within 60 seconds, as a ring does. Renewed before each try. Sent: 24 hours |
 
 Braces in this table mark the variable part of a name; they are not in the real key.
 

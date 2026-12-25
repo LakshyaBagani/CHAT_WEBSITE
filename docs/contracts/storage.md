@@ -37,7 +37,7 @@ CREATE TABLE chat.user_log (
 | `msg` | seq, 16 hex digits | `LogEntry` | 30 days |
 | `id` | message id or entry id | `IdRow` | 60 days |
 | `last` | `<d or g>:<chat id>:<device id>` | `LastRow` | none |
-| `task` | `<seq, 16 hex digits>:<n, 2 digits>` | `TaskRow` | none |
+| `task` | `<seq, 16 hex digits>:<n, 2 digits>` | `TaskRow`, with the trace headers of its request | none |
 | `dev` | device id | `DeviceRow` | none; 60 days once REMOVED |
 
 `<d or g>:<chat id>`: `d` and the other person's user id, or `g` and the group id, from the view of the log's owner.
@@ -341,6 +341,16 @@ CREATE TABLE mutes (
   PRIMARY KEY (user_id, chat_kind, chat_id)
 );
 CREATE INDEX mutes_unsynced ON mutes (user_id) WHERE synced_version < version;
+
+-- Devices that logged out or were removed, and deleted users. Their access tokens
+-- can live a little longer, but must not save a push token.
+CREATE TABLE removed_logins (
+  id         uuid PRIMARY KEY,               -- a device or a user
+  removed_at timestamptz NOT NULL            -- when the event was handled
+);
+CREATE INDEX removed_logins_by_time ON removed_logins (removed_at);
 ```
 
 An unmute sets `muted_until` to now, so that the change can still be sent to the other devices.
+
+Rows of `removed_logins` are deleted after 2 hours: the longest life of an access token (1 hour) and 1 hour of margin.

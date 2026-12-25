@@ -26,7 +26,7 @@ type Sender interface { Send(ctx context.Context, p Push) error }   // ErrBadTok
 **A push command**
 
 1. Drop it if it has expired.
-2. `SET notif:seen:{event_id} claimed NX EX 60`. Already `sent`: finished. Already `claimed`: wait and look again, because another server may have died with it.
+2. Claim `notif:seen:{event_id}` with a random claim id, in one script. Already `sent`: finished. Claimed by someone else: wait and look again, because another server may have died with it. A claim lasts 60 seconds, or 12 if the command expires within 60 seconds, as a ring does. Before each try it is renewed; if another server has the event by then, this one stops. One try takes at most 7 seconds, so a slow server never loses its claim in the middle of one.
 3. For `message`: drop it if the chat is muted. Rings and missed calls ignore mutes.
 4. Load the phone tokens of the user. None: finished.
 5. Build the push, see below. Names come from `UserService.GetProfiles` and `GroupService.GetGroupNames`, cached for 10 minutes. If they do not answer, a general title is used.
@@ -48,13 +48,17 @@ The data always has the ids of the chat and sender, so that the app can show the
 
 **Order:** commands for one user are handled in order, so a `retract` never overtakes its message.
 
+**A server dies with a ring:** Kafka gives its calls to another server after 10 seconds (the session timeout of `notification-calls`; the other consumers use 45), and the claim ends after 12. About 30 of the 45 seconds of ringing are left.
+
 **Mute:** save it with a higher `version`, then `Chat.Append` a `chat_settings` entry for the user's devices, with the entry id UUIDv5(user, chat, version). A job sends rows with `synced_version < version` every 5 seconds.
 
 **Token:** a phone sets its token at each start. The same token on another device row is removed there first, because the phone was logged in again.
 
+**Logged out, removed, deleted:** the access token still works for some minutes, so `user.events` also notes the device or user in `removed_logins`. Such a device gets 401 `unauthenticated` when it saves a token, and a deleted user also when they mute a chat. Both sides first take a lock for the user (`pg_advisory_xact_lock`). So the request either finds the note, or has finished and the removal deletes what it saved. A job deletes notes after 2 hours, every 10 minutes: an access token lives for at most 1 hour (`ACCESS_TOKEN_TTL`), and 1 hour is margin. The time starts when the event is handled, so a late event is covered too: a token saved before it is deleted by it.
+
 ## Goroutines
 
-Two consumers, each with 64 lanes by user; the mute job; HTTP server. Calls have their own consumer, so messages cannot delay ringing.
+Two consumers, each with 64 lanes by user; the mute job; the cleanup job; HTTP server. Calls have their own consumer, so messages cannot delay ringing.
 
 ## Failures
 
@@ -78,6 +82,8 @@ Two consumers, each with 64 lanes by user; the mute job; HTTP server. Calls have
 - Muted, mute just ended, always; ring while muted.
 - `retract` right after `message`: this order at the sender.
 - Fake FCM and APNs servers: success, bad token, 429 with `Retry-After`, 500, timeout. The request body is compared with a golden file.
+- A server dies while it sends a ring: another one sends it within the ringing time. A slow server keeps its claim.
+- A removed phone saves its token: before the event, after it, and at the same moment. It never gets a push.
 - No log line contains preview text or a token.
 
 ## Build steps

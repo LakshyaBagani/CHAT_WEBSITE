@@ -1,0 +1,1 @@
+{ "message": { "token": "phone-token", "data": { "type": "retract" }, "android": { "priority": "NORMAL" } } }
