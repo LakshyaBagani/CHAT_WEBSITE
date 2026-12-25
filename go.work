@@ -11,4 +11,5 @@ use (
 	./services/presence
 	./services/user
 	./shared
+	./test/e2e
 )
