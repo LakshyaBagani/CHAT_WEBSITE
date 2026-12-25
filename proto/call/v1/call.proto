@@ -1,0 +1,139 @@
+syntax = "proto3";
+
+package call.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/call/v1;callv1";
+
+import "common/v1/common.proto";
+
+// CallService is called by Connection only. ICE servers for a running call
+// are also available over HTTP.
+service CallService {
+  // Start rings the other person or the group. Safe to repeat with the same call_id.
+  rpc Start(StartRequest) returns (StartResponse);
+  // ReportRinging: this device is ringing.
+  rpc ReportRinging(ReportRingingRequest) returns (ReportRingingResponse);
+  // Accept: the first device to answer wins.
+  rpc Accept(AcceptRequest) returns (AcceptResponse);
+  rpc Decline(DeclineRequest) returns (DeclineResponse);
+  // Hangup ends a direct call, or takes one person out of a group call.
+  rpc Hangup(HangupRequest) returns (HangupResponse);
+  // Signal passes WebRTC setup data to the other device of a direct call.
+  rpc Signal(SignalRequest) returns (SignalResponse);
+  // Join enters a running group call, or enters it again after its media
+  // server was lost.
+  rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+message Device {
+  string user_id = 1;
+  string device_id = 2;
+}
+
+enum CallResult {
+  CALL_RESULT_UNSPECIFIED = 0;
+  CALL_RESULT_OK = 1;
+  // Another of the user's devices answered first.
+  CALL_RESULT_ANSWERED_ELSEWHERE = 2;
+  CALL_RESULT_ENDED = 3;
+  // 32 people are already in the call.
+  CALL_RESULT_FULL = 4;
+  CALL_RESULT_NOT_ALLOWED = 5;
+  // The group already has a call; join call_id instead.
+  CALL_RESULT_ALREADY_RUNNING = 6;
+}
+
+// Access is what a device needs to send audio and video.
+message Access {
+  oneof access {
+    IceAccess ice = 1;
+    LiveKitAccess livekit = 2;
+  }
+}
+
+message IceAccess {
+  repeated IceServer servers = 1;
+  int64 expires_at_ms = 2;
+}
+
+message IceServer {
+  repeated string urls = 1;
+  string username = 2;
+  string credential = 3;
+}
+
+message LiveKitAccess {
+  string url = 1;
+  string token = 2;
+}
+
+message StartRequest {
+  Device caller = 1;
+  // UUIDv7 made by the app.
+  string call_id = 2;
+  common.v1.ChatRef chat = 3;
+  bool video = 4;
+}
+
+message StartResponse {
+  CallResult result = 1;
+  // The running call when result is ALREADY_RUNNING.
+  string call_id = 2;
+  Access access = 3;
+  int64 ring_until_ms = 4;
+}
+
+message ReportRingingRequest {
+  Device device = 1;
+  string call_id = 2;
+}
+
+message ReportRingingResponse {}
+
+message AcceptRequest {
+  Device device = 1;
+  string call_id = 2;
+}
+
+message AcceptResponse {
+  CallResult result = 1;
+  Access access = 2;
+  // Device to exchange signals with in a direct call.
+  Device peer = 3;
+}
+
+message DeclineRequest {
+  Device device = 1;
+  string call_id = 2;
+  bool busy = 3;
+}
+
+message DeclineResponse {}
+
+message HangupRequest {
+  Device device = 1;
+  string call_id = 2;
+}
+
+message HangupResponse {}
+
+message SignalRequest {
+  Device from = 1;
+  string call_id = 2;
+  // At most 32 KB.
+  bytes payload = 3;
+}
+
+message SignalResponse {
+  CallResult result = 1;
+}
+
+message JoinRequest {
+  Device device = 1;
+  string call_id = 2;
+}
+
+message JoinResponse {
+  CallResult result = 1;
+  Access access = 2;
+}

@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package user.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1;userv1";
+
+import "common/v1/common.proto";
+
+// UserService is internal. Apps use the HTTP API instead.
+service UserService {
+  // LoadUserAcl reads the user's state and block list from PostgreSQL, writes
+  // the Redis copy acl:user:{user_id} if it is newer, and returns it.
+  // Callers: Chat, Call, Presence, after a Redis miss. NOT_FOUND if no such user.
+  rpc LoadUserAcl(LoadUserAclRequest) returns (LoadUserAclResponse);
+  // CheckUsers returns the state of each user. Unknown ids are left out.
+  // Callers: Group (adding members, daily check).
+  rpc CheckUsers(CheckUsersRequest) returns (CheckUsersResponse);
+  // GetProfiles returns public profiles. Unknown and deleted ids are left out.
+  // Callers: Notification, Call.
+  rpc GetProfiles(GetProfilesRequest) returns (GetProfilesResponse);
+  // ListDevices returns every device that is not removed, also pending ones.
+  // Callers: Chat (daily check), Media (history transfer).
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+}
+
+enum UserState {
+  USER_STATE_UNSPECIFIED = 0;
+  USER_STATE_ACTIVE = 1;
+  USER_STATE_DELETED = 2;
+}
+
+enum DeviceState {
+  DEVICE_STATE_UNSPECIFIED = 0;
+  // Created, but Chat has not confirmed it yet.
+  DEVICE_STATE_PENDING = 1;
+  DEVICE_STATE_ACTIVE = 2;
+  // Phones only. Counts as offline: its messages are kept for 30 days.
+  DEVICE_STATE_LOGGED_OUT = 3;
+  DEVICE_STATE_REMOVED = 4;
+}
+
+message LoadUserAclRequest {
+  string user_id = 1;
+}
+
+message LoadUserAclResponse {
+  int64 version = 1;
+  UserState state = 2;
+  repeated string blocked_user_ids = 3;
+}
+
+message CheckUsersRequest {
+  // At most 1024.
+  repeated string user_ids = 1;
+}
+
+message CheckUsersResponse {
+  map<string, UserState> states = 1;
+}
+
+message GetProfilesRequest {
+  // At most 1024.
+  repeated string user_ids = 1;
+}
+
+message GetProfilesResponse {
+  repeated Profile profiles = 1;
+}
+
+message Profile {
+  string user_id = 1;
+  string display_name = 2;
+  string about = 3;
+  string avatar_file_id = 4;
+}
+
+message ListDevicesRequest {
+  string user_id = 1;
+}
+
+message ListDevicesResponse {
+  repeated Device devices = 1;
+}
+
+message Device {
+  string device_id = 1;
+  common.v1.DeviceKind kind = 2;
+  DeviceState state = 3;
+  string name = 4;
+  int64 linked_at_ms = 5;
+}

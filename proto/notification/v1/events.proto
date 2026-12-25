@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package notification.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/notification/v1;notificationv1";
+
+import "common/v1/common.proto";
+
+// PushCommand is the value on topics notify.push and notify.calls, keyed by
+// user_id. Notification owns this contract; Chat and Call send it.
+message PushCommand {
+  common.v1.EventMeta meta = 1;
+  string user_id = 2;
+  // Not sent after this time. 0: no limit.
+  int64 expires_at_ms = 3;
+  oneof command {
+    MessagePush message = 4;
+    DismissPush dismiss = 5;
+    RetractPush retract = 6;
+    MissedCallPush missed_call = 7;
+    RingPush ring = 8;
+    StopRingPush stop_ring = 9;
+  }
+}
+
+message MessagePush {
+  common.v1.ChatRef chat = 1;
+  string message_id = 2;
+  string sender_id = 3;
+  // Text to show, at most 200 characters. For media, a word such as "photo".
+  // Never logged.
+  string preview = 4;
+}
+
+// DismissPush: the chat was read on another device.
+message DismissPush {
+  common.v1.ChatRef chat = 1;
+  int64 up_to_ms = 2;
+}
+
+// RetractPush: the message was deleted for everyone.
+message RetractPush {
+  common.v1.ChatRef chat = 1;
+  string message_id = 2;
+}
+
+message MissedCallPush {
+  common.v1.ChatRef chat = 1;
+  string call_id = 2;
+  string caller_id = 3;
+  bool video = 4;
+}
+
+message RingPush {
+  common.v1.ChatRef chat = 1;
+  string call_id = 2;
+  string caller_id = 3;
+  bool video = 4;
+}
+
+message StopRingPush {
+  string call_id = 1;
+}

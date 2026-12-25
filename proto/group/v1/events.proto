@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package group.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1;groupv1";
+
+import "common/v1/common.proto";
+import "group/v1/group.proto";
+
+// GroupEvent is the value on topic group.events, keyed by group_id.
+// meta.version is the group version after the change.
+message GroupEvent {
+  common.v1.EventMeta meta = 1;
+  string group_id = 2;
+  // Who made the change. Empty when the system did, for example after an
+  // account was deleted.
+  string actor_id = 3;
+  oneof change {
+    GroupCreated created = 4;
+    MembersAdded members_added = 5;
+    MembersRemoved members_removed = 6;
+    RoleChanged role_changed = 7;
+    InfoChanged info_changed = 8;
+    PolicyChanged policy_changed = 9;
+    GroupDeleted deleted = 10;
+  }
+}
+
+message GroupCreated {
+  string name = 1;
+  repeated string member_ids = 2;
+}
+
+message MembersAdded {
+  repeated string user_ids = 1;
+}
+
+message MembersRemoved {
+  repeated string user_ids = 1;
+  // True when the member left on their own.
+  bool left = 2;
+}
+
+message RoleChanged {
+  string user_id = 1;
+  Role role = 2;
+}
+
+message InfoChanged {
+  string name = 1;
+  string description = 2;
+}
+
+message PolicyChanged {
+  Policy send_policy = 1;
+  Policy edit_info_policy = 2;
+  Policy add_members_policy = 3;
+}
+
+// GroupDeleted: the last member left.
+message GroupDeleted {}

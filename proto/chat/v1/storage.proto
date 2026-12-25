@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package chat.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1;chatv1";
+
+import "common/v1/common.proto";
+import "chat/v1/events.proto";
+import "notification/v1/events.proto";
+
+// Bodies of the rows in Cassandra table user_log. Private to Chat.
+// kind 'msg' holds a LogEntry (log.proto).
+
+// IdRow is the body of kind 'id': the record that stops duplicates and lets
+// the server check the edit and delete limits.
+message IdRow {
+  string sender_id = 1;
+  string sender_device_id = 2;
+  common.v1.ChatRef chat = 3;
+  int64 saved_at_ms = 4;
+  int64 seq = 5;
+  // The receiver had blocked the sender: only this row was kept.
+  bool hidden = 6;
+}
+
+// LastRow is the body of kind 'last': the last message of one device in one chat.
+message LastRow {
+  string message_id = 1;
+  int64 saved_at_ms = 2;
+  // The receiver had blocked the sender, so the next message is delivered
+  // with an empty prev_id.
+  bool hidden = 3;
+}
+
+enum DeviceRowState {
+  DEVICE_ROW_STATE_UNSPECIFIED = 0;
+  DEVICE_ROW_STATE_ACTIVE = 1;
+  DEVICE_ROW_STATE_LOGGED_OUT = 2;
+  DEVICE_ROW_STATE_REMOVED = 3;
+}
+
+// DeviceRow is the body of kind 'dev': what one device has confirmed.
+message DeviceRow {
+  common.v1.DeviceKind kind = 1;
+  DeviceRowState state = 2;
+  int64 acked_seq = 3;
+}
+
+// TaskRow is the body of kind 'task': work saved in the same step as the
+// change that caused it.
+message TaskRow {
+  oneof work {
+    CopyTask copy = 1;
+    ReceiptBatch receipts = 2;
+    MediaLinkChanged media_link = 3;
+    PushTask push = 4;
+  }
+}
+
+// PushTask is sent only if the phone has not confirmed seq by the deadline.
+message PushTask {
+  int64 seq = 1;
+  int64 not_before_ms = 2;
+  notification.v1.PushCommand command = 3;
+}

@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package user.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1;userv1";
+
+import "common/v1/common.proto";
+
+// UserEvent is the value on topic user.events, keyed by user_id.
+message UserEvent {
+  common.v1.EventMeta meta = 1;
+  string user_id = 2;
+  oneof change {
+    DeviceLinked device_linked = 3;
+    DeviceLoggedOut device_logged_out = 4;
+    DeviceRemoved device_removed = 5;
+    ProfileChanged profile_changed = 6;
+    BlocksChanged blocks_changed = 7;
+    UserDeleted user_deleted = 8;
+  }
+}
+
+message DeviceLinked {
+  string device_id = 1;
+  common.v1.DeviceKind kind = 2;
+}
+
+// DeviceLoggedOut: a phone logged out. Keep its messages.
+message DeviceLoggedOut {
+  string device_id = 1;
+}
+
+enum DeviceRemovedReason {
+  DEVICE_REMOVED_REASON_UNSPECIFIED = 0;
+  DEVICE_REMOVED_REASON_LOGOUT = 1;
+  DEVICE_REMOVED_REASON_REMOVED_BY_PHONE = 2;
+  DEVICE_REMOVED_REASON_REPLACED_BY_NEW_PHONE = 3;
+  DEVICE_REMOVED_REASON_UNUSED = 4;
+  DEVICE_REMOVED_REASON_NEVER_ACTIVATED = 5;
+  DEVICE_REMOVED_REASON_TOKEN_REUSED = 6;
+}
+
+// DeviceRemoved: stop waiting for this device and drop everything kept for it.
+message DeviceRemoved {
+  string device_id = 1;
+  DeviceRemovedReason reason = 2;
+}
+
+message ProfileChanged {
+  string display_name = 1;
+  string about = 2;
+  string avatar_file_id = 3;
+  string previous_avatar_file_id = 4;
+}
+
+// BlocksChanged tells the user's other devices to load the list again.
+message BlocksChanged {}
+
+// UserDeleted: every service deletes what it holds about this user.
+message UserDeleted {}

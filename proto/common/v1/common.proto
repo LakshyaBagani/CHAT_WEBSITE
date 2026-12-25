@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package common.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1;commonv1";
+
+// Types shared by more than one contract. Only add fields; never renumber.
+
+enum DeviceKind {
+  DEVICE_KIND_UNSPECIFIED = 0;
+  DEVICE_KIND_PHONE = 1;
+  DEVICE_KIND_WEB = 2;
+}
+
+enum ChatKind {
+  CHAT_KIND_UNSPECIFIED = 0;
+  CHAT_KIND_DIRECT = 1;
+  CHAT_KIND_GROUP = 2;
+}
+
+// ChatRef names a chat from the point of view of one user.
+// DIRECT: id is the other person's user id. GROUP: id is the group id.
+message ChatRef {
+  ChatKind kind = 1;
+  string id = 2;
+}
+
+// Position identifies "everything up to this message" within the messages of
+// one sender in one chat. Compare saved_at_ms first, then message_id.
+message Position {
+  int64 saved_at_ms = 1;
+  string message_id = 2;
+}
+
+// EventMeta is on every Kafka event.
+message EventMeta {
+  // UUIDv7, or a UUIDv5 made from the source row. The same on every retry.
+  string event_id = 1;
+  int64 occurred_at_ms = 2;
+  // Version of the user or group after this change. 0 when it has no version.
+  int64 version = 3;
+}
+
+// FailedRecord is what a consumer writes to its failed.<service> topic when a
+// record can never succeed. An alert fires when that topic is not empty.
+message FailedRecord {
+  string topic = 1;
+  int32 partition = 2;
+  int64 offset = 3;
+  bytes key = 4;
+  bytes value = 5;
+  string error = 6;
+  int32 attempts = 7;
+  int64 failed_at_ms = 8;
+}

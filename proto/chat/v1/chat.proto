@@ -1,0 +1,212 @@
+syntax = "proto3";
+
+package chat.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1;chatv1";
+
+import "chat/v1/log.proto";
+import "common/v1/common.proto";
+
+// ChatService runs on every Chat server. A server that is not the master for
+// the user forwards the call to the master, at most twice (metadata
+// x-chat-hops), and then answers UNAVAILABLE.
+service ChatService {
+  // Send saves a message, edit, delete or reaction. Caller: Connection.
+  // Goes to the receiver's shard for a direct chat, the sender's for a group.
+  rpc Send(SendRequest) returns (SendResponse);
+  // AckLog: the device saved everything up to seq. Caller: Connection.
+  rpc AckLog(AckLogRequest) returns (AckLogResponse);
+  // MarkRead: the user read messages in a chat. Caller: Connection.
+  rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
+  // DeleteChat tells the user's other devices to drop the chat. Caller: Connection.
+  rpc DeleteChat(DeleteChatRequest) returns (DeleteChatResponse);
+  // Attach: a device is connected; start sending from its cursor. Caller:
+  // Connection. NOT_FOUND: Chat does not know the device yet.
+  // PERMISSION_DENIED: the device was removed or logged out.
+  rpc Attach(AttachRequest) returns (AttachResponse);
+  // Detach: the connection closed. Ignored if a newer connection exists.
+  rpc Detach(DetachRequest) returns (DetachResponse);
+  // RegisterDevice makes Chat keep messages for a device. It must succeed
+  // before the device gets its tokens. Safe to repeat. Caller: User.
+  rpc RegisterDevice(RegisterDeviceRequest) returns (RegisterDeviceResponse);
+  // Append adds entries to users' logs. Safe to repeat with the same entry_id.
+  // Callers: Chat's own workers, Call (missed calls), Notification (mutes).
+  rpc Append(AppendRequest) returns (AppendResponse);
+}
+
+// ReplicaService sends the master's cache updates to its slaves.
+service ReplicaService {
+  // Follow streams updates for one shard until either side stops. A slave
+  // that falls behind is disconnected, clears that shard's cache and follows
+  // again. FAILED_PRECONDITION: this server is not the master.
+  rpc Follow(FollowRequest) returns (stream CacheUpdate);
+}
+
+message Sender {
+  string user_id = 1;
+  string device_id = 2;
+}
+
+message SendRequest {
+  // From the verified login, never from the frame.
+  Sender sender = 1;
+  string message_id = 2;
+  // Previous message this device sent in this chat. Empty for the first one.
+  string prev_id = 3;
+  // From the sender's point of view.
+  common.v1.ChatRef chat = 4;
+  Content content = 5;
+}
+
+enum SendResult {
+  SEND_RESULT_UNSPECIFIED = 0;
+  SEND_RESULT_SAVED = 1;
+  // Already saved earlier. saved_at_ms is the original time.
+  SEND_RESULT_DUPLICATE = 2;
+  // last_id says which message the server has. Send the missing ones first.
+  SEND_RESULT_PREV_MISSING = 3;
+  // Everything below is final for this message id.
+  SEND_RESULT_NOT_MEMBER = 4;
+  SEND_RESULT_ADMINS_ONLY = 5;
+  SEND_RESULT_UNKNOWN_CHAT = 6;
+  SEND_RESULT_YOU_BLOCKED_USER = 7;
+  SEND_RESULT_TARGET_NOT_FOUND = 8;
+  SEND_RESULT_TOO_LATE = 9;
+  SEND_RESULT_NOT_ALLOWED = 10;
+  SEND_RESULT_ID_CONFLICT = 11;
+  SEND_RESULT_INVALID = 12;
+}
+
+message SendResponse {
+  SendResult result = 1;
+  int64 saved_at_ms = 2;
+  // Only with PREV_MISSING. Empty when the server has none.
+  string last_id = 3;
+}
+
+message AckLogRequest {
+  string user_id = 1;
+  string device_id = 2;
+  int64 seq = 3;
+}
+
+message AckLogResponse {}
+
+message MarkReadRequest {
+  string user_id = 1;
+  string device_id = 2;
+  common.v1.ChatRef chat = 3;
+  // One item per sender, at most 100.
+  repeated ReadUpTo read = 4;
+}
+
+message MarkReadResponse {}
+
+message DeleteChatRequest {
+  string user_id = 1;
+  string device_id = 2;
+  // Made by the app; the same on every retry.
+  string op_id = 3;
+  common.v1.ChatRef chat = 4;
+  int64 up_to_ms = 5;
+}
+
+message DeleteChatResponse {}
+
+message Route {
+  // host:port of the Connection server's gRPC endpoint.
+  string server = 1;
+  string conn_id = 2;
+}
+
+message AttachRequest {
+  string user_id = 1;
+  string device_id = 2;
+  Route route = 3;
+  // Highest seq the device has saved. Counts as an ack.
+  int64 saved_seq = 4;
+}
+
+message AttachResponse {}
+
+message DetachRequest {
+  string user_id = 1;
+  string device_id = 2;
+  string conn_id = 3;
+}
+
+message DetachResponse {}
+
+message RegisterDeviceRequest {
+  string user_id = 1;
+  string device_id = 2;
+  common.v1.DeviceKind kind = 3;
+  // For a phone: the user's previous phone. The new one starts at its cursor,
+  // so nothing the old phone had not confirmed is lost.
+  string inherit_from_device_id = 4;
+}
+
+message RegisterDeviceResponse {}
+
+message AppendRequest {
+  // At most 256 items or 1 MB. All users must belong to one shard when the
+  // caller routes by shard; otherwise the server splits the request.
+  repeated AppendItem items = 1;
+}
+
+message AppendItem {
+  string user_id = 1;
+  // entry.seq is ignored. entry.entry_id is checked for duplicates, except
+  // for receipts, where a repeat is harmless.
+  LogEntry entry = 2;
+}
+
+enum AppendResult {
+  APPEND_RESULT_UNSPECIFIED = 0;
+  // Saved now, saved before, or the account is deleted. Do not retry.
+  APPEND_RESULT_DONE = 1;
+  // Not saved. Retry this item.
+  APPEND_RESULT_RETRY = 2;
+}
+
+message AppendResponse {
+  // Same order as the items.
+  repeated AppendResult results = 1;
+}
+
+message FollowRequest {
+  string shard_id = 1;
+}
+
+// CacheUpdate is one saved change to one user's log.
+message CacheUpdate {
+  string user_id = 1;
+  // The slave applies the update only if its copy is at from_rev. Otherwise it
+  // drops its copy.
+  int64 from_rev = 2;
+  int64 to_rev = 3;
+  LogStatic static = 4;
+  repeated LogRow puts = 5;
+  repeated LogRowKey deletes = 6;
+  // Delete all msg rows up to this seq. 0: none.
+  int64 delete_messages_up_to = 7;
+}
+
+message LogStatic {
+  int64 owner_epoch = 1;
+  int64 log_seq = 2;
+  int64 last_saved_at_ms = 3;
+  int64 delivered_seq = 4;
+  bool deleted = 5;
+}
+
+message LogRowKey {
+  string kind = 1;
+  string sort_key = 2;
+}
+
+message LogRow {
+  LogRowKey key = 1;
+  // The row's body column, encoded as storage.proto describes.
+  bytes body = 2;
+}

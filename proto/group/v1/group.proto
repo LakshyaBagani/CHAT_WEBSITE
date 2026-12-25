@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package group.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1;groupv1";
+
+// GroupService is internal. Apps use the HTTP API instead.
+service GroupService {
+  // LoadGroupAcl reads members and the send policy from PostgreSQL, writes the
+  // Redis copy acl:group:{group_id} if it is newer, and returns it.
+  // Callers: Chat, Call, Presence, after a Redis miss. NOT_FOUND if no such group.
+  rpc LoadGroupAcl(LoadGroupAclRequest) returns (LoadGroupAclResponse);
+  // GetGroupNames is used by Notification for push titles.
+  rpc GetGroupNames(GetGroupNamesRequest) returns (GetGroupNamesResponse);
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_MEMBER = 1;
+  ROLE_ADMIN = 2;
+}
+
+// Policy says who may do something in the group.
+enum Policy {
+  POLICY_UNSPECIFIED = 0;
+  POLICY_ALL_MEMBERS = 1;
+  POLICY_ADMINS = 2;
+}
+
+message Member {
+  string user_id = 1;
+  Role role = 2;
+}
+
+message LoadGroupAclRequest {
+  string group_id = 1;
+}
+
+message LoadGroupAclResponse {
+  int64 version = 1;
+  Policy send_policy = 2;
+  // Empty when the group was deleted.
+  repeated Member members = 3;
+}
+
+message GetGroupNamesRequest {
+  // At most 100.
+  repeated string group_ids = 1;
+}
+
+message GetGroupNamesResponse {
+  map<string, string> names = 1;
+}
