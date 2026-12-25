@@ -1,0 +1,189 @@
+syntax = "proto3";
+
+package chat.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1;chatv1";
+
+import "common/v1/common.proto";
+import "group/v1/events.proto";
+
+// LogEntry is one item in a user's log. Devices receive entries in seq order
+// and confirm them with one number: "I have saved everything up to seq N".
+message LogEntry {
+  // Order in this user's log. Different users have different numbers for the
+  // same message. Numbers can be skipped.
+  int64 seq = 1;
+  // Message id, or the id of the event that made this entry.
+  string entry_id = 2;
+  // True on the device that sent the message: the content is left out and the
+  // entry works as a second ack.
+  bool own = 3;
+  oneof body {
+    Message message = 4;
+    Receipts receipts = 5;
+    ReadSync read_sync = 6;
+    ChatDeleted chat_deleted = 7;
+    .group.v1.GroupEvent group_event = 8;
+    AccountChanged account_changed = 9;
+    MissedCall missed_call = 10;
+    ChatSettings chat_settings = 11;
+  }
+}
+
+message Message {
+  string message_id = 1;
+  // From the point of view of the user who owns the log.
+  common.v1.ChatRef chat = 2;
+  string sender_id = 3;
+  string sender_device_id = 4;
+  // Empty when this user cannot get the previous message, or there is none.
+  // The app then shows the message without waiting.
+  string prev_id = 5;
+  int64 saved_at_ms = 6;
+  Content content = 7;
+}
+
+message Content {
+  oneof kind {
+    Text text = 1;
+    Media media = 2;
+    Gif gif = 3;
+    Edit edit = 4;
+    Delete delete = 5;
+    Reaction reaction = 6;
+  }
+  // Only with text, media and gif.
+  bool forwarded = 7;
+  Reply reply_to = 8;
+  repeated string mentions = 9;
+}
+
+message Text {
+  string text = 1;
+}
+
+enum MediaKind {
+  MEDIA_KIND_UNSPECIFIED = 0;
+  MEDIA_KIND_PHOTO = 1;
+  MEDIA_KIND_VIDEO = 2;
+  MEDIA_KIND_VOICE = 3;
+  MEDIA_KIND_DOCUMENT = 4;
+}
+
+message Media {
+  string file_id = 1;
+  MediaKind kind = 2;
+  // Key that unlocks the encrypted file. Never logged.
+  bytes key = 3;
+  // SHA-256 of the encrypted file.
+  bytes sha256 = 4;
+  int64 size_bytes = 5;
+  string mime_type = 6;
+  string file_name = 7;
+  // Small blurred preview, at most 8 KB.
+  bytes preview = 8;
+  int32 width = 9;
+  int32 height = 10;
+  int32 duration_ms = 11;
+  string caption = 12;
+}
+
+message Gif {
+  string giphy_id = 1;
+  string url = 2;
+  int32 width = 3;
+  int32 height = 4;
+}
+
+message Edit {
+  string target_id = 1;
+  // New text, or new caption for media.
+  string text = 2;
+  repeated string mentions = 3;
+}
+
+message Delete {
+  string target_id = 1;
+  // Set by the server.
+  string target_sender_id = 2;
+  int64 target_saved_at_ms = 3;
+  bool by_admin = 4;
+}
+
+message Reaction {
+  string target_id = 1;
+  // Empty removes the reaction.
+  string emoji = 2;
+}
+
+message Reply {
+  string message_id = 1;
+  string sender_id = 2;
+  // Text shown in the quote, made by the sender's app.
+  string snippet = 3;
+}
+
+enum ReceiptKind {
+  RECEIPT_KIND_UNSPECIFIED = 0;
+  RECEIPT_KIND_DELIVERED = 1;
+  // Read also means delivered.
+  RECEIPT_KIND_READ = 2;
+}
+
+// Receipt says that from_user_id has all of the log owner's messages in this
+// chat up to a position. A lower position than one already known is ignored.
+message Receipt {
+  common.v1.ChatRef chat = 1;
+  string from_user_id = 2;
+  ReceiptKind kind = 3;
+  common.v1.Position up_to = 4;
+}
+
+message Receipts {
+  repeated Receipt receipts = 1;
+}
+
+message ReadUpTo {
+  string sender_id = 1;
+  common.v1.Position up_to = 2;
+}
+
+// ReadSync: the user read this chat on another of their devices.
+message ReadSync {
+  common.v1.ChatRef chat = 1;
+  repeated ReadUpTo read = 2;
+}
+
+// ChatDeleted: the user deleted their own copy of the chat on another device.
+// The app removes messages up to the time.
+message ChatDeleted {
+  common.v1.ChatRef chat = 1;
+  int64 up_to_ms = 2;
+}
+
+enum AccountArea {
+  ACCOUNT_AREA_UNSPECIFIED = 0;
+  ACCOUNT_AREA_PROFILE = 1;
+  ACCOUNT_AREA_BLOCKS = 2;
+  ACCOUNT_AREA_DEVICES = 3;
+}
+
+// AccountChanged tells the user's devices to load this part again over HTTP.
+message AccountChanged {
+  AccountArea area = 1;
+}
+
+message MissedCall {
+  string call_id = 1;
+  common.v1.ChatRef chat = 2;
+  string caller_id = 3;
+  bool video = 4;
+  int64 started_at_ms = 5;
+}
+
+// ChatSettings: a mute was changed on another device.
+message ChatSettings {
+  common.v1.ChatRef chat = 1;
+  // 0: not muted. -1: always. Otherwise the end time.
+  int64 muted_until_ms = 2;
+}

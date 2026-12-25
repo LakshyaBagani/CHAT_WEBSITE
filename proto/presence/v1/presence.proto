@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package presence.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/presence/v1;presencev1";
+
+import "common/v1/common.proto";
+import "connection/v1/connection.proto";
+
+// PresenceService is called by Connection only.
+service PresenceService {
+  // SetAppState: the app was opened, or it was closed or its connection ended.
+  rpc SetAppState(SetAppStateRequest) returns (SetAppStateResponse);
+  // Refresh keeps open apps and open chats alive. Sent every 30 seconds per
+  // Connection server. It also restores the data after Redis lost it.
+  rpc Refresh(RefreshRequest) returns (RefreshResponse);
+  // Watch: the device opened a chat. A device watches one chat at a time; a
+  // new Watch replaces the old one.
+  rpc Watch(WatchRequest) returns (WatchResponse);
+  rpc Unwatch(UnwatchRequest) returns (UnwatchResponse);
+  // Typing is passed on and never saved.
+  rpc Typing(TypingRequest) returns (TypingResponse);
+}
+
+message SetAppStateRequest {
+  string user_id = 1;
+  string device_id = 2;
+  // Orders open and close events from different connections of one device.
+  string conn_id = 3;
+  bool open = 4;
+}
+
+message SetAppStateResponse {}
+
+message RefreshRequest {
+  // At most 500.
+  repeated DevicePresence devices = 1;
+}
+
+message DevicePresence {
+  string user_id = 1;
+  string device_id = 2;
+  string conn_id = 3;
+  bool open = 4;
+  // Not set when no chat is open.
+  common.v1.ChatRef watching = 5;
+}
+
+message RefreshResponse {}
+
+message WatchRequest {
+  string user_id = 1;
+  string device_id = 2;
+  common.v1.ChatRef chat = 3;
+}
+
+message WatchResponse {
+  // False when the user may not see this chat.
+  bool allowed = 1;
+  // Only for a direct chat, and not set when the other person blocked the user.
+  connection.v1.PresenceUpdate current = 2;
+}
+
+message UnwatchRequest {
+  string user_id = 1;
+  string device_id = 2;
+}
+
+message UnwatchResponse {}
+
+message TypingRequest {
+  string user_id = 1;
+  string device_id = 2;
+  common.v1.ChatRef chat = 3;
+  connection.v1.TypingKind kind = 4;
+}
+
+message TypingResponse {}

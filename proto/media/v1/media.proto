@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package media.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/media/v1;mediav1";
+
+// MediaService is internal. Apps use the HTTP API instead.
+service MediaService {
+  // CheckFile says whether a file is ready and belongs to the user.
+  // Caller: User, before it saves a new profile photo.
+  rpc CheckFile(CheckFileRequest) returns (CheckFileResponse);
+}
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_PHOTO = 1;
+  FILE_KIND_VIDEO = 2;
+  FILE_KIND_VOICE = 3;
+  FILE_KIND_DOCUMENT = 4;
+  FILE_KIND_AVATAR = 5;
+}
+
+message CheckFileRequest {
+  string file_id = 1;
+  string owner_id = 2;
+  FileKind kind = 3;
+}
+
+message CheckFileResponse {
+  bool usable = 1;
+}

@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package chat.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1;chatv1";
+
+import "chat/v1/log.proto";
+import "common/v1/common.proto";
+
+// CopyTask is the value on topic chat.copies, keyed by source_user_id (the
+// owner of the log the message was saved in first).
+message CopyTask {
+  common.v1.EventMeta meta = 1;
+  string source_user_id = 2;
+  int64 source_seq = 3;
+  // Message.chat is not used here; each copy gets its own.
+  Message message = 4;
+  oneof target {
+    // Direct chat: copy to the sender's own log.
+    DirectCopy direct = 5;
+    // Group: copy to every current member except the sender.
+    GroupCopy group = 6;
+  }
+  // Only on topic chat.copies.retry: the members still without a copy.
+  repeated string only_user_ids = 7;
+}
+
+message DirectCopy {
+  string receiver_id = 1;
+}
+
+message GroupCopy {
+  string group_id = 1;
+}
+
+// ReceiptBatch is the value on topic chat.receipts, keyed by to_user_id.
+message ReceiptBatch {
+  common.v1.EventMeta meta = 1;
+  string to_user_id = 2;
+  repeated Receipt receipts = 3;
+}
+
+enum MediaLinkOp {
+  MEDIA_LINK_OP_UNSPECIFIED = 0;
+  MEDIA_LINK_OP_ADD = 1;
+  MEDIA_LINK_OP_REMOVE = 2;
+}
+
+// MediaLinkChanged is the value on topic chat.media-links, keyed by message_id.
+message MediaLinkChanged {
+  common.v1.EventMeta meta = 1;
+  MediaLinkOp op = 2;
+  string message_id = 3;
+  // Empty for REMOVE: Chat does not keep the file id after deletion.
+  string file_id = 4;
+  int64 at_ms = 5;
+}

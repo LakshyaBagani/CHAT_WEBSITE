@@ -1,0 +1,207 @@
+syntax = "proto3";
+
+package connection.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/connection/v1;connectionv1";
+
+import "chat/v1/log.proto";
+import "common/v1/common.proto";
+
+// ConnectionService delivers events to connected devices.
+service ConnectionService {
+  // Push sends one event to one connection held by this server. OK means the
+  // event is in the connection's send queue, not that the device has it.
+  // Caller: Chat, using the route from Attach or Redis.
+  rpc Push(PushRequest) returns (PushResponse);
+  // Send works on any Connection server: it finds the devices in Redis and
+  // passes the event to the servers that hold them.
+  // Callers: Presence, Call, Media.
+  rpc Send(SendRequest) returns (SendResponse);
+  // CloseDevice closes a connection held by this server.
+  // Callers: Connection (a newer connection, or a removed device), Chat (a
+  // removed device).
+  rpc CloseDevice(CloseDeviceRequest) returns (CloseDeviceResponse);
+}
+
+message PushRequest {
+  string device_id = 1;
+  string conn_id = 2;
+  ServerEvent event = 3;
+}
+
+enum PushResult {
+  PUSH_RESULT_UNSPECIFIED = 0;
+  PUSH_RESULT_QUEUED = 1;
+  // No such connection here. Forget the route.
+  PUSH_RESULT_NOT_CONNECTED = 2;
+  // The send queue is full. The connection is being closed, except for
+  // presence and typing, which are dropped.
+  PUSH_RESULT_SLOW = 3;
+}
+
+message PushResponse {
+  PushResult result = 1;
+}
+
+message Target {
+  string user_id = 1;
+  // Empty: all connected devices of the user.
+  string device_id = 2;
+  // Skip this device when device_id is empty.
+  string except_device_id = 3;
+}
+
+message SendRequest {
+  // At most 1024.
+  repeated Target targets = 1;
+  ServerEvent event = 2;
+}
+
+message SendResponse {
+  // Devices whose connection accepted the event.
+  repeated Target reached = 1;
+}
+
+enum CloseReason {
+  CLOSE_REASON_UNSPECIFIED = 0;
+  CLOSE_REASON_REPLACED = 1;
+  CLOSE_REASON_LOGGED_OUT = 2;
+  CLOSE_REASON_REMOVED = 3;
+  CLOSE_REASON_ACCOUNT_DELETED = 4;
+}
+
+message CloseDeviceRequest {
+  string device_id = 1;
+  // Empty: whatever connection the device has here.
+  string conn_id = 2;
+  CloseReason reason = 3;
+}
+
+message CloseDeviceResponse {}
+
+// ServerEvent is turned into one JSON frame, see docs/contracts/websocket.md.
+message ServerEvent {
+  oneof event {
+    LogBatch log_batch = 1;
+    PresenceUpdate presence = 2;
+    TypingUpdate typing = 3;
+    CallIncoming call_incoming = 4;
+    CallRinging call_ringing = 5;
+    CallAccepted call_accepted = 6;
+    CallStopped call_stopped = 7;
+    CallSignal call_signal = 8;
+    CallAvailable call_available = 9;
+    TransferUpdate transfer = 10;
+    MediaRequested media_requested = 11;
+    MediaReady media_ready = 12;
+  }
+}
+
+message LogBatch {
+  repeated chat.v1.LogEntry entries = 1;
+}
+
+message PresenceUpdate {
+  string user_id = 1;
+  bool online = 2;
+  // 0: unknown.
+  int64 last_seen_ms = 3;
+}
+
+enum TypingKind {
+  TYPING_KIND_UNSPECIFIED = 0;
+  TYPING_KIND_STOPPED = 1;
+  TYPING_KIND_TEXT = 2;
+  TYPING_KIND_VOICE = 3;
+}
+
+message TypingUpdate {
+  common.v1.ChatRef chat = 1;
+  string user_id = 2;
+  TypingKind kind = 3;
+}
+
+message CallIncoming {
+  string call_id = 1;
+  common.v1.ChatRef chat = 2;
+  string caller_id = 3;
+  bool video = 4;
+  int64 expires_at_ms = 5;
+}
+
+// CallRinging tells the caller that a device of the other person is ringing.
+message CallRinging {
+  string call_id = 1;
+  string user_id = 2;
+}
+
+message CallAccepted {
+  string call_id = 1;
+  string user_id = 2;
+  string device_id = 3;
+}
+
+enum CallStopReason {
+  CALL_STOP_REASON_UNSPECIFIED = 0;
+  CALL_STOP_REASON_ANSWERED_ELSEWHERE = 1;
+  CALL_STOP_REASON_DECLINED = 2;
+  CALL_STOP_REASON_BUSY = 3;
+  CALL_STOP_REASON_NO_ANSWER = 4;
+  CALL_STOP_REASON_CANCELLED = 5;
+  CALL_STOP_REASON_ENDED = 6;
+}
+
+message CallStopped {
+  string call_id = 1;
+  CallStopReason reason = 2;
+}
+
+message CallSignal {
+  string call_id = 1;
+  string from_user_id = 2;
+  string from_device_id = 3;
+  // SDP offer, SDP answer or ICE candidate as JSON. The server does not read it.
+  bytes payload = 4;
+}
+
+// CallAvailable shows or hides "Join call" for a group.
+message CallAvailable {
+  string call_id = 1;
+  string group_id = 2;
+  string caller_id = 3;
+  bool video = 4;
+  bool active = 5;
+}
+
+enum TransferState {
+  TRANSFER_STATE_UNSPECIFIED = 0;
+  // For the old phone: start uploading.
+  TRANSFER_STATE_STARTED = 1;
+  // For the new device: a part is ready to download.
+  TRANSFER_STATE_PART_READY = 2;
+  // For the old phone: a part was saved and removed from the server.
+  TRANSFER_STATE_PART_SAVED = 3;
+  // For the new device: there are no more parts.
+  TRANSFER_STATE_UPLOADED = 4;
+  TRANSFER_STATE_FINISHED = 5;
+  TRANSFER_STATE_CANCELLED = 6;
+}
+
+message TransferUpdate {
+  string transfer_id = 1;
+  TransferState state = 2;
+  int32 part = 3;
+}
+
+// MediaRequested asks the phone to upload a file again.
+message MediaRequested {
+  string request_id = 1;
+  string file_id = 2;
+  string message_id = 3;
+}
+
+message MediaReady {
+  string request_id = 1;
+  // Empty when the phone no longer has the file.
+  string file_id = 2;
+}

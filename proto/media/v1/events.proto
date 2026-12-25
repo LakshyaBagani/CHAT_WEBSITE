@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package media.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/media/v1;mediav1";
+
+import "common/v1/common.proto";
+
+// MediaEvent is the value on topic media.events, keyed by user_id.
+message MediaEvent {
+  common.v1.EventMeta meta = 1;
+  string user_id = 2;
+  oneof change {
+    TransferClosed transfer_closed = 3;
+  }
+}
+
+enum TransferOutcome {
+  TRANSFER_OUTCOME_UNSPECIFIED = 0;
+  // The new device saved every part.
+  TRANSFER_OUTCOME_FINISHED = 1;
+  // The user chose to go on without the rest.
+  TRANSFER_OUTCOME_SKIPPED = 2;
+  // Nothing happened for 7 days.
+  TRANSFER_OUTCOME_EXPIRED = 3;
+}
+
+// TransferClosed: for a phone-to-phone transfer, User now logs out the old
+// phone, whatever the outcome.
+message TransferClosed {
+  string transfer_id = 1;
+  string from_device_id = 2;
+  string to_device_id = 3;
+  common.v1.DeviceKind to_kind = 4;
+  TransferOutcome outcome = 5;
+}
