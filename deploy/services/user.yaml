@@ -1,0 +1,41 @@
+# Accounts, login, tokens, devices, blocks and contacts. In development no SMS is
+# sent: http://localhost:19106/dev/otp?phone=%2B14155550123 has the last code.
+services:
+  user:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/user
+    build: { args: { SERVICE: user } }
+    environment: &env
+      SERVICE_NAME: user
+      INSTANCE_ID: user-1
+      POSTGRES_DSN: postgres://user_service:${USER_DB_PASSWORD}@postgres:5432/user_db
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_WAIT_REPLICAS: "0"
+      # Set it to dns:///chat:9090 when the Chat service is there. Until then a
+      # stand-in accepts every device.
+      CHAT_ADDR: ""
+      JWT_KEYS_DIR: /keys
+      OTP_PEPPER: ${OTP_PEPPER}
+      REFRESH_KEY: ${REFRESH_KEY}
+      SMS_SENDER: dev
+      GOMEMLIMIT: 80MiB
+    volumes: [./keys:/keys:ro]
+    ports: [127.0.0.1:19106:9100]
+    mem_limit: 96m
+    depends_on:
+      user-migrate: { condition: service_completed_successfully }
+      kafka-init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  user-migrate:
+    extends: { file: service-base.yaml, service: base }
+    image: chatapp/user
+    build: { args: { SERVICE: user } }
+    command: [migrate]
+    environment: *env
+    restart: "no"
+    healthcheck: { disable: true }
+    mem_limit: 64m
+    depends_on:
+      postgres-init: { condition: service_completed_successfully }
