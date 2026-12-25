@@ -58,6 +58,7 @@ func TestUser(t *testing.T) {
 		"bad requests":                    testBadRequests,
 		"old rows are deleted":            testCleanup,
 		"a standby must have the block":   testStandby,
+		"a late reload after data loss":   testLateReload,
 		"a guess counts after hanging up": testHangUp,
 		"only one server does a job":      testLock,
 		"kept changes and undone ones":    testTransactions,

@@ -199,12 +199,24 @@ func (c *fakeChat) last() registration {
 // flakyRedis is the real store with a switch.
 type flakyRedis struct {
 	*redisstore.Store
-	down atomic.Bool
+	down   atomic.Bool
+	before atomic.Pointer[func()] // runs once, just before the next list is written
+	lost   atomic.Bool            // the next list is written, but the answer is lost
 }
 
 func (f *flakyRedis) PutAcl(ctx context.Context, acl user.Acl) error {
 	if f.down.Load() {
 		return errDown
+	}
+	if before := f.before.Swap(nil); before != nil {
+		(*before)()
+		if err := f.Store.PutAcl(ctx, acl); err != nil {
+			return err
+		}
+		if f.lost.Swap(false) {
+			return errDown
+		}
+		return nil
 	}
 	return f.Store.PutAcl(ctx, acl)
 }

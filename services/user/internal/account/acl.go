@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/postgres"
@@ -15,7 +16,8 @@ import (
 )
 
 const (
-	aclTries = 5 // reads of a list that keeps changing
+	aclTries = 5               // reads of a list that keeps changing
+	aclLimit = 5 * time.Second // of all tries together
 	aclBatch = 500
 )
 
@@ -41,7 +43,23 @@ func NewAclSync(db *postgres.DB, cache AclCache, m *metrics.Metrics, log *slog.L
 
 // Load reads a user's state and block list and writes the copy. When it
 // succeeds, the copy has what it returns or something newer.
+//
+// It goes on when the caller leaves: it may just have written an old list, and
+// nobody else would notice.
 func (s *AclSync) Load(ctx context.Context, u user.ID) (user.Acl, error) {
+	ctx = context.WithoutCancel(ctx)
+	acl, err := s.load(ctx, u)
+	if err != nil && !errors.Is(err, postgres.ErrNotFound) {
+		// It is unknown what Redis has now. Let the repair job look at it, also
+		// if a newer version was confirmed in the meantime.
+		return user.Acl{}, errors.Join(err, s.db.AclUnsynced(ctx, u))
+	}
+	return acl, err
+}
+
+func (s *AclSync) load(ctx context.Context, u user.ID) (user.Acl, error) {
+	ctx, cancel := context.WithTimeout(ctx, aclLimit)
+	defer cancel()
 	for range aclTries {
 		acl, err := s.db.Acl(ctx, u)
 		if err != nil {
