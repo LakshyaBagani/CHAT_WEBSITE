@@ -1,0 +1,49 @@
+package telemetry
+
+import (
+	"context"
+	"path"
+	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/status"
+)
+
+// ServerOptions add traces and rpc_server_duration_seconds to a gRPC server.
+func (t *Telemetry) ServerOptions() []grpc.ServerOption {
+	observe := func(method string, start time.Time, err error) {
+		t.metrics.rpcServer.WithLabelValues(method, status.Code(err).String()).Observe(time.Since(start).Seconds())
+	}
+	return []grpc.ServerOption{
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithTracerProvider(t.traces), otelgrpc.WithPropagators(t.propagator))),
+		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+			start := time.Now()
+			resp, err := next(ctx, req)
+			observe(info.FullMethod, start, err)
+			return resp, err
+		}),
+		grpc.ChainStreamInterceptor(func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+			start := time.Now()
+			err := next(srv, stream)
+			observe(info.FullMethod, start, err)
+			return err
+		}),
+	}
+}
+
+// DialOptions add traces and dependency_duration_seconds to the client of
+// another service. Each try of a call is measured.
+func (t *Telemetry) DialOptions(dependency string) []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(t.traces), otelgrpc.WithPropagators(t.propagator))),
+		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			done := t.Dependency(dependency, path.Base(method))
+			err := invoke(ctx, method, req, reply, cc, opts...)
+			done(err)
+			return err
+		}),
+	}
+}
