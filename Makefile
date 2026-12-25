@@ -1,0 +1,82 @@
+# make help shows all targets.
+SHELL := bash
+.DEFAULT_GOAL := help
+
+# Each service adds its containers with one file in deploy/services/.
+COMPOSE_FILES := deploy/compose.yaml $(sort $(wildcard deploy/services/*.yaml))
+COMPOSE := docker compose --project-directory deploy --env-file deploy/.env $(addprefix -f ,$(COMPOSE_FILES))
+MODULES = $$(go list -m -f '{{.Dir}}')
+WAIT := deploy/scripts/wait-healthy.sh
+
+.PHONY: help
+help: ## Show this list
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "%-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+##
+.PHONY: tools proto proto-check keys dev-secrets
+tools: ## Install protoc and its Go plugins into bin/
+	@deploy/scripts/install-tools.sh
+
+proto: tools ## Generate Go code from the .proto files
+	@deploy/scripts/generate-proto.sh
+
+proto-check: ## Fail if the generated code is not up to date
+	@before=$$(find proto -name '*.pb.go' | LC_ALL=C sort | xargs shasum); \
+	$(MAKE) --no-print-directory proto; \
+	after=$$(find proto -name '*.pb.go' | LC_ALL=C sort | xargs shasum); \
+	diff <(echo "$$before") <(echo "$$after") || { echo "The generated code was old. Commit the new files." >&2; exit 1; }
+
+keys: ## Make the key for signing login tokens, if there is none
+	@deploy/scripts/generate-keys.sh
+
+dev-secrets: ## Fill deploy/.env with random secrets, if they are missing
+	@deploy/scripts/dev-secrets.sh
+
+##
+.PHONY: up down reset ps logs obs-up obs-down
+up: dev-secrets keys ## Build and start everything, and wait until it is healthy
+	$(COMPOSE) up --detach --build
+	@$(WAIT)
+
+down: dev-secrets ## Stop everything; the data stays
+	$(COMPOSE) --profile observability down
+
+reset: dev-secrets ## Stop everything and DELETE all local data
+	$(COMPOSE) --profile observability down --volumes
+
+ps: dev-secrets ## Show the containers
+	$(COMPOSE) --profile observability ps --all
+
+logs: dev-secrets ## Follow the logs; one service: make logs s=chat
+	$(COMPOSE) --profile observability logs --follow --tail 100 $(s)
+
+OBSERVABILITY := otel-collector prometheus loki tempo grafana
+
+obs-up: dev-secrets ## Start Grafana (localhost:13000), Prometheus, Loki and Tempo
+	$(COMPOSE) --profile observability up --detach --no-deps $(OBSERVABILITY)
+	@$(WAIT)
+
+obs-down: dev-secrets ## Stop them; their data stays
+	$(COMPOSE) --profile observability rm --stop --force $(OBSERVABILITY)
+
+##
+.PHONY: fmt lint test test-integration tidy
+fmt: ## Format the Go code
+	@gofmt -w $(MODULES) deploy/image
+
+lint: ## Check format, go vet and go.mod files
+	@bad=$$(gofmt -l $(MODULES) deploy/image); \
+	if [ -n "$$bad" ]; then echo "Not formatted (make fmt):"; echo "$$bad"; exit 1; fi
+	@for dir in $(MODULES); do \
+	  echo "lint $${dir#$(CURDIR)/}"; \
+	  (cd "$$dir" && go vet ./... && go vet -tags integration ./... && GOWORK=off go mod tidy -diff) || exit 1; \
+	done
+
+test: ## Run the unit tests with the race detector
+	@for dir in $(MODULES); do (cd "$$dir" && go test -race ./...) || exit 1; done
+
+test-integration: ## Run all tests, also those that start containers
+	@for dir in $(MODULES); do (cd "$$dir" && go test -race -tags integration -timeout 15m ./...) || exit 1; done
+
+tidy: ## Tidy the go.mod files
+	@for dir in $(MODULES); do (cd "$$dir" && GOWORK=off go mod tidy) || exit 1; done
