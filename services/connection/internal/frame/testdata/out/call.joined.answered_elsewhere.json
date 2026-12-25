@@ -1,0 +1,9 @@
+{
+  "type": "call.joined",
+  "id": "c2",
+  "data": {
+    "result": "answered_elsewhere",
+    "access": null,
+    "peer": null
+  }
+}

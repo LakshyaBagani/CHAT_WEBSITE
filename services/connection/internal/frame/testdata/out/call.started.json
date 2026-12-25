@@ -1,0 +1,23 @@
+{
+  "type": "call.started",
+  "id": "c1",
+  "data": {
+    "result": "ok",
+    "call_id": "01970000-0000-7000-8000-0000000000c1",
+    "access": {
+      "ice": {
+        "servers": [
+          {
+            "urls": [
+              "turn:localhost:13478"
+            ],
+            "username": "u",
+            "credential": "c"
+          }
+        ],
+        "expires_at_ms": 1766650000000
+      }
+    },
+    "ring_until_ms": 1766650000000
+  }
+}

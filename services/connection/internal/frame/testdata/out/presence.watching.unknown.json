@@ -1,0 +1,8 @@
+{
+  "type": "presence.watching",
+  "id": "w1",
+  "data": {
+    "allowed": true,
+    "current": null
+  }
+}

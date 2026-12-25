@@ -1,0 +1,9 @@
+{
+  "type": "hello",
+  "id": "h1",
+  "data": {
+    "saved_seq": 812,
+    "app_open": true,
+    "app_version": "1.0.0"
+  }
+}

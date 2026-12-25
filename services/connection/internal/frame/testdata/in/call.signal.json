@@ -1,0 +1,11 @@
+{
+  "type": "call.signal",
+  "id": "c5",
+  "data": {
+    "call_id": "01970000-0000-7000-8000-0000000000c1",
+    "payload": {
+      "type": "offer",
+      "sdp": "v=0"
+    }
+  }
+}

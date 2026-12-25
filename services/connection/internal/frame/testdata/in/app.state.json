@@ -1,0 +1,7 @@
+{
+  "type": "app.state",
+  "id": "s1",
+  "data": {
+    "open": false
+  }
+}

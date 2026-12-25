@@ -1,0 +1,14 @@
+{
+  "type": "call.joined",
+  "id": "c6",
+  "data": {
+    "result": "ok",
+    "access": {
+      "livekit": {
+        "url": "ws://localhost:17880",
+        "token": "t"
+      }
+    },
+    "peer": null
+  }
+}

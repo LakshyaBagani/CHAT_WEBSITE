@@ -1,0 +1,19 @@
+{
+  "type": "msg.send",
+  "id": "01970000-0000-7000-8000-0000000000a2",
+  "data": {
+    "chat": {
+      "kind": "direct",
+      "id": "01970000-0000-7000-8000-000000000002"
+    },
+    "prev_id": "01970000-0000-7000-8000-0000000000a1",
+    "content": {
+      "gif": {
+        "giphy_id": "g1",
+        "url": "https://media.giphy.com/media/g1/giphy.gif",
+        "width": 200,
+        "height": 100
+      }
+    }
+  }
+}

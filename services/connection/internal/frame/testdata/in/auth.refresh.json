@@ -1,0 +1,7 @@
+{
+  "type": "auth.refresh",
+  "id": "a1",
+  "data": {
+    "access_token": "header.claims.signature"
+  }
+}
