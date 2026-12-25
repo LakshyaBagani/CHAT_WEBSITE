@@ -12,7 +12,7 @@ func TestSettings(t *testing.T) {
 	base := map[string]string{
 		"APP_ENV": "dev", "SERVICE_NAME": "user", "INSTANCE_ID": "user-1", "POSTGRES_DSN": "postgres://x", "REDIS_ADDR": "redis:6379",
 		"REDIS_PASSWORD": "p", "REDIS_WAIT_REPLICAS": "0", "KAFKA_BROKERS": "kafka:9092", "JWT_KEYS_DIR": "/keys",
-		"OTP_PEPPER": secret, "REFRESH_KEY": secret, "SMS_SENDER": "dev",
+		"OTP_PEPPER": secret, "REFRESH_KEY": secret, "SMS_SENDER": "dev", "MEDIA_ADDR": "dns:///media:9090",
 	}
 	twilio := map[string]string{"APP_ENV": "prod", "CHAT_ADDR": "dns:///chat:9090", "SMS_SENDER": "twilio",
 		"TWILIO_ACCOUNT_SID": "AC1", "TWILIO_AUTH_TOKEN": "t", "TWILIO_FROM": "+1"}

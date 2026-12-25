@@ -28,10 +28,17 @@ type Deps struct {
 	Acl            *AclSync
 	Profiles       *redisstore.Store
 	Codes          *login.Codes
+	Files          Files
 	ContactsPerDay int
 	Metrics        *metrics.Metrics
 	Log            *slog.Logger
 	Now            func() time.Time
+}
+
+// Files knows the uploaded files.
+type Files interface {
+	// PhotoUsable says whether a file is a finished profile photo of this user.
+	PhotoUsable(ctx context.Context, owner user.ID, file user.FileID) (bool, error)
 }
 
 // Service manages accounts.
@@ -66,6 +73,15 @@ type ProfileChange struct {
 func (s *Service) UpdateProfile(ctx context.Context, u user.ID, change ProfileChange) (user.Account, user.Number, error) {
 	if err := change.normalize(); err != nil {
 		return user.Account{}, user.Number{}, err
+	}
+	if change.Avatar != nil && *change.Avatar != nil {
+		usable, err := s.Files.PhotoUsable(ctx, u, **change.Avatar)
+		if err != nil {
+			return user.Account{}, user.Number{}, err
+		}
+		if !usable {
+			return user.Account{}, user.Number{}, user.Refuse(user.Invalid, "avatar_file_id is not a finished profile photo of yours.")
+		}
 	}
 	now := s.Now()
 	err := s.DB.InTx(ctx, "update_profile", func(ctx context.Context, tx *postgres.Tx) error {

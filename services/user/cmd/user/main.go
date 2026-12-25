@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	mediav1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/media/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/account"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/chat"
@@ -30,6 +31,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/httpapi"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/jobs"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/login"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/media"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/postgres"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/user/internal/redisstore"
@@ -147,15 +149,19 @@ func serve(ctx context.Context) (err error) {
 	}
 	var chatDevices login.ChatDevices = chat.Fake{Log: log}
 	if s.ChatAddr != "" {
-		conn, err := grpc.NewClient(s.ChatAddr, append(t.DialOptions("chat"),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`))...)
+		conn, err := dial("chat", s.ChatAddr, t)
 		if err != nil {
-			return fmt.Errorf("chat client: %w", err)
+			return err
 		}
 		defer func() { _ = conn.Close() }()
 		chatDevices = chat.NewDevices(chatv1.NewChatServiceClient(conn), t)
 	}
+	mediaConn, err := dial("media", s.MediaAddr, t)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = mediaConn.Close() }()
+	files := media.NewFiles(mediav1.NewMediaServiceClient(mediaConn), t)
 
 	// The service itself.
 	keys, err := login.LoadKeys(s.JWTKeysDir, s.AccessTokenTTL)
@@ -167,7 +173,7 @@ func serve(ctx context.Context) (err error) {
 	sessions := login.NewSessions(keys, s.RefreshKey)
 	logins := login.NewService(login.Deps{DB: db, Codes: codes, Sessions: sessions, Chat: chatDevices, Acl: acl, Metrics: m, Log: log, Now: time.Now})
 	devices := device.NewService(device.Deps{DB: db, Links: redis, Chat: chatDevices, Sessions: sessions, Now: time.Now})
-	accounts := account.NewService(account.Deps{DB: db, Acl: acl, Profiles: redis, Codes: codes,
+	accounts := account.NewService(account.Deps{DB: db, Acl: acl, Profiles: redis, Codes: codes, Files: files,
 		ContactsPerDay: s.ContactChecksPerDay, Metrics: m, Log: log, Now: time.Now})
 
 	stopping := make(chan struct{})
@@ -254,6 +260,16 @@ func stopServers(web *http.Server, rpc *grpc.Server) {
 		rpc.GracefulStop()
 	})
 	both.Wait()
+}
+
+func dial(service, addr string, t *telemetry.Telemetry) (*grpc.ClientConn, error) {
+	conn, err := grpc.NewClient(addr, append(t.DialOptions(service),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`))...)
+	if err != nil {
+		return nil, fmt.Errorf("%s client: %w", service, err)
+	}
+	return conn, nil
 }
 
 func jobList(db *postgres.DB, acl *account.AclSync, devices *device.Service) []jobs.Job {

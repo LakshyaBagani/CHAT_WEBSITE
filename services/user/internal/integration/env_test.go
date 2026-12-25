@@ -196,6 +196,20 @@ func (c *fakeChat) last() registration {
 	return c.calls[len(c.calls)-1]
 }
 
+// fakeFiles is Media: every file is a usable photo, except the ones named here.
+type fakeFiles struct {
+	unusable sync.Map // user.FileID
+	down     atomic.Bool
+}
+
+func (f *fakeFiles) PhotoUsable(_ context.Context, _ user.ID, file user.FileID) (bool, error) {
+	if f.down.Load() {
+		return false, errDown
+	}
+	_, bad := f.unusable.Load(file)
+	return !bad, nil
+}
+
 // flakyRedis is the real store with a switch.
 type flakyRedis struct {
 	*redisstore.Store
@@ -257,6 +271,7 @@ type env struct {
 	clock   *testkit.Clock
 	sms     *phoneNetwork
 	chat    *fakeChat
+	files   *fakeFiles
 	metrics *metrics.Metrics
 	acl     *account.AclSync
 	logins  *login.Service
@@ -277,7 +292,7 @@ func (s *servers) newEnv(t *testing.T) *env {
 	name := fmt.Sprintf("user_%d", s.databases.Add(1))
 	s.createDatabase(t, "CREATE DATABASE "+name+" TEMPLATE template_user")
 	e := &env{servers: s, dsn: s.databaseDSN(name), clock: testkit.NewClock(time.Now()),
-		sms: &phoneNetwork{last: map[string]string{}}, chat: &fakeChat{}}
+		sms: &phoneNetwork{last: map[string]string{}}, chat: &fakeChat{}, files: &fakeFiles{}}
 
 	// Everything that is logged at any level must be free of secrets.
 	logs := &syncBuffer{}
@@ -324,7 +339,7 @@ func (s *servers) newEnv(t *testing.T) *env {
 	e.logins = login.NewService(login.Deps{DB: e.db, Codes: codes, Sessions: sessions, Chat: e.chat, Acl: e.acl,
 		Metrics: e.metrics, Log: e.log, Now: e.clock.Now})
 	e.devices = device.NewService(device.Deps{DB: e.db, Links: e.redis, Chat: e.chat, Sessions: sessions, Now: e.clock.Now})
-	accounts := account.NewService(account.Deps{DB: e.db, Acl: e.acl, Profiles: e.redis.Store, Codes: codes,
+	accounts := account.NewService(account.Deps{DB: e.db, Acl: e.acl, Profiles: e.redis.Store, Codes: codes, Files: e.files,
 		ContactsPerDay: contactLimit, Metrics: e.metrics, Log: e.log, Now: e.clock.Now})
 	e.rpc = grpcapi.NewServer(e.db, e.acl, accounts, e.log)
 	stopping := make(chan struct{})
