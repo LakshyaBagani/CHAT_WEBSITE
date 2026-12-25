@@ -10,6 +10,8 @@ Migrations are numbered SQL files in `services/<name>/migrations`, run before th
 
 Replication: `NetworkTopologyStrategy`, 3 copies in production, 1 locally. Writes and reads use `LOCAL_QUORUM`; the Paxos phase uses `LOCAL_SERIAL`.
 
+**`commitlog_sync: batch` on every node.** The default, `periodic`, confirms a write up to 10 seconds before it is on the disk. If the nodes that have it crash together, a message with a single tick is lost, and its `seq` is given out again. With `batch`, a node confirms after the disk has the write; writes that wait together share one flush.
+
 ### 1.1 `user_log`
 
 Everything Chat knows about one user is one partition, so every change is one atomic, conditional batch.
