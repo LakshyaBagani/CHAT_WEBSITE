@@ -1,0 +1,150 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
+)
+
+const (
+	callItems = 256
+	callBytes = 1 << 20
+	callsMax  = 16
+	callLimit = 5 * time.Second
+)
+
+// Logs adds entries to the logs of users on any server: a *cluster.Router.
+type Logs interface {
+	Append(ctx context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult
+	ShardOf(user string) (shardroute.ShardID, bool)
+}
+
+// Members knows who is in a group now: a *access.Checker.
+type Members interface {
+	AllMembers(ctx context.Context, group string, atLeast int64) (access.GroupAcl, error)
+}
+
+// fanout gives the same entry to many users.
+type fanout struct {
+	logs  Logs
+	calls chan struct{} // at most callsMax at once
+	log   *slog.Logger
+}
+
+func newFanout(logs Logs, log *slog.Logger) *fanout {
+	return &fanout{logs: logs, calls: make(chan struct{}, callsMax), log: log}
+}
+
+// give adds the entry to the logs of the users that targets returns, until all
+// have it. It asks targets again before each try, so somebody who was removed in
+// the meantime gets nothing. With a limit it stops after that time and returns
+// the users that are left.
+func (f *fanout) give(ctx context.Context, entry *chatv1.LogEntry, limit time.Duration,
+	targets func(context.Context) ([]string, error),
+) (left []string, err error) {
+	start := time.Now()
+	has := map[string]bool{}
+	for failed := 0; ; failed++ {
+		users, err := targets(ctx)
+		if err != nil {
+			return nil, err // nobody knows who is left; the caller starts again
+		}
+		users = slices.DeleteFunc(users, func(u string) bool { return has[u] })
+		left = f.once(ctx, entry, users, has)
+		switch {
+		case len(left) == 0:
+			return nil, nil
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case limit > 0 && time.Since(start) >= limit:
+			return left, nil
+		}
+		if failed == 0 {
+			f.log.WarnContext(ctx, "some users did not get an entry, trying again", "users", len(left))
+		}
+		if !pause(ctx, failed) {
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// once tries each user one time. It notes in has who has the entry, and returns
+// the others.
+func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, users []string, has map[string]bool) (left []string) {
+	byShard := map[shardroute.ShardID][]string{}
+	for _, u := range users {
+		shard, known := f.logs.ShardOf(u)
+		if !known {
+			left = append(left, u)
+			continue
+		}
+		byShard[shard] = append(byShard[shard], u)
+	}
+	perCall := max(1, min(callItems, callBytes/(proto.Size(entry)+64)))
+	var wg sync.WaitGroup
+	var mu sync.Mutex // guards has and left
+	for _, list := range byShard {
+		for part := range slices.Chunk(list, perCall) {
+			wg.Go(func() {
+				results := f.call(ctx, entry, part)
+				mu.Lock()
+				defer mu.Unlock()
+				for i, u := range part {
+					if results[i] == chatv1.AppendResult_APPEND_RESULT_DONE {
+						has[u] = true
+					} else {
+						left = append(left, u)
+					}
+				}
+			})
+		}
+	}
+	wg.Wait()
+	return left
+}
+
+func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, users []string) []chatv1.AppendResult {
+	select {
+	case f.calls <- struct{}{}:
+	case <-ctx.Done():
+		return make([]chatv1.AppendResult, len(users))
+	}
+	defer func() { <-f.calls }()
+	ctx, cancel := context.WithTimeout(ctx, callLimit)
+	defer cancel()
+	items := make([]*chatv1.AppendItem, len(users))
+	for i, u := range users {
+		items[i] = &chatv1.AppendItem{UserId: u, Entry: entry}
+	}
+	return f.logs.Append(ctx, items)
+}
+
+// membersOf returns the members of a group, without some users. A group that
+// does not exist any more has none.
+func membersOf(ctx context.Context, m Members, group string, atLeast int64, without string) ([]string, error) {
+	acl, err := m.AllMembers(ctx, group, atLeast)
+	if errors.Is(err, access.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read members: %w", err)
+	}
+	users := make([]string, 0, len(acl.Roles))
+	for u := range acl.Roles {
+		if u != without {
+			users = append(users, u)
+		}
+	}
+	slices.Sort(users)
+	return users, nil
+}

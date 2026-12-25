@@ -1,0 +1,406 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/proto"
+
+	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
+	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
+	notificationv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/notification/v1"
+	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/telemetry"
+)
+
+var (
+	quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tel   = sync.OnceValue(func() *telemetry.Telemetry {
+		t, err := telemetry.New(context.Background(), telemetry.Options{Service: "chat", Instance: "test"}, quiet)
+		if err != nil {
+			panic(err)
+		}
+		return t
+	})
+)
+
+// logs is a fake of all Chat servers. Users in down do not answer.
+type logs struct {
+	mu    sync.Mutex
+	down  map[string]bool
+	calls int
+	most  int                           // items in one call
+	got   map[string][]*chatv1.LogEntry // by user, each entry id once
+}
+
+func newLogs(down ...string) *logs {
+	l := &logs{down: map[string]bool{}, got: map[string][]*chatv1.LogEntry{}}
+	for _, u := range down {
+		l.down[u] = true
+	}
+	return l
+}
+
+func (l *logs) Append(_ context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	l.most = max(l.most, len(items))
+	results := make([]chatv1.AppendResult, len(items))
+	for i, item := range items {
+		if l.down[item.UserId] {
+			results[i] = chatv1.AppendResult_APPEND_RESULT_RETRY
+			continue
+		}
+		results[i] = chatv1.AppendResult_APPEND_RESULT_DONE
+		if !slices.ContainsFunc(l.got[item.UserId], func(e *chatv1.LogEntry) bool { return e.EntryId == item.Entry.EntryId }) {
+			l.got[item.UserId] = append(l.got[item.UserId], item.Entry)
+		}
+	}
+	return results
+}
+
+func (l *logs) ShardOf(user string) (shardroute.ShardID, bool) {
+	return shardroute.ShardID("s" + string('0'+user[0]%2)), true
+}
+
+func (l *logs) users() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Sorted(maps.Keys(l.got))
+}
+
+// members is a fake of access.Checker for one group.
+type members struct {
+	mu      sync.Mutex
+	version int64
+	list    []string
+	gone    bool
+}
+
+func (m *members) AllMembers(_ context.Context, _ string, atLeast int64) (access.GroupAcl, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gone {
+		return access.GroupAcl{}, access.ErrNotFound
+	}
+	if m.version < atLeast {
+		return access.GroupAcl{}, errors.New("too old")
+	}
+	g := access.GroupAcl{Known: true, Version: m.version, Roles: map[string]access.Role{}}
+	for _, u := range m.list {
+		g.Roles[u] = access.Member
+	}
+	return g, nil
+}
+
+// producer is a fake of Kafka.
+type producer struct {
+	mu   sync.Mutex
+	got  []*kgo.Record
+	fail func(*kgo.Record) error
+}
+
+func (p *producer) Produce(_ context.Context, r *kgo.Record, promise func(*kgo.Record, error)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fail != nil {
+		if err := p.fail(r); err != nil {
+			go promise(r, err)
+			return
+		}
+	}
+	p.got = append(p.got, r)
+	go promise(r, nil)
+}
+
+func ids(n int) (list []string) {
+	for range n {
+		list = append(list, uuid.NewString())
+	}
+	slices.Sort(list)
+	return list
+}
+
+func same(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: %v, want %v", what, got, want)
+	}
+}
+
+func groupCopy(sender string) *chatv1.CopyTask {
+	return &chatv1.CopyTask{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, SourceUserId: sender,
+		Message: &chatv1.Message{MessageId: uuid.NewString(), SenderId: sender, SenderDeviceId: uuid.NewString(), SavedAtMs: 1},
+		Target:  &chatv1.CopyTask_Group{Group: &chatv1.GroupCopy{GroupId: uuid.NewString()}}}
+}
+
+func TestOffsetsMoveOnlyOverFinishedRecords(t *testing.T) {
+	t.Parallel()
+	p := newPartition(t.Context())
+	var rs []*kgo.Record
+	for offset := range int64(5) {
+		r := &kgo.Record{Offset: offset * 2} // offsets can have gaps
+		rs = append(rs, r)
+		p.start(r)
+	}
+	for _, step := range []struct {
+		finish int
+		want   *kgo.Record
+	}{{1, nil}, {2, nil}, {0, rs[2]}, {4, nil}, {3, rs[4]}} {
+		if got := p.finish(rs[step.finish]); got != step.want {
+			t.Errorf("after record %d: commit %v, want %v", step.finish, got, step.want)
+		}
+	}
+}
+
+func TestGroupCopies(t *testing.T) {
+	t.Parallel()
+	users := ids(700)
+	l, m := newLogs(), &members{version: 1, list: users}
+	task := groupCopy(users[0])
+	if err := Copies(l, m, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "receivers", l.users(), users[1:])
+	if l.most > callItems {
+		t.Errorf("%d items in one call", l.most)
+	}
+	if e := l.got[users[1]][0]; e.EntryId != task.Message.MessageId || e.GetMessage().Chat.Id != task.GetGroup().GroupId {
+		t.Errorf("entry %v", e)
+	}
+}
+
+func TestDirectCopyGoesToTheSender(t *testing.T) {
+	t.Parallel()
+	l := newLogs()
+	task := groupCopy(uuid.NewString())
+	receiver := uuid.NewString()
+	task.Target = &chatv1.CopyTask_Direct{Direct: &chatv1.DirectCopy{ReceiverId: receiver}}
+	if err := Copies(l, &members{}, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "receivers", l.users(), []string{task.Message.SenderId})
+	if chat := l.got[task.Message.SenderId][0].GetMessage().Chat; chat.Id != receiver || chat.Kind != commonv1.ChatKind_CHAT_KIND_DIRECT {
+		t.Errorf("chat %v", chat)
+	}
+}
+
+// Someone is removed while their copy is tried again.
+func TestRemovedMemberGetsNoLateCopy(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		users := ids(4)
+		l, m := newLogs(users[2], users[3]), &members{version: 1, list: users}
+		done := make(chan error, 1)
+		go func() {
+			done <- Copies(l, m, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])})
+		}()
+		time.Sleep(5 * time.Second)
+		m.mu.Lock()
+		m.version, m.list = 2, users[:3]
+		m.mu.Unlock()
+		l.mu.Lock()
+		clear(l.down)
+		l.mu.Unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		same(t, "receivers", l.users(), users[1:3])
+	})
+}
+
+func TestSlowCopiesAreDoneLater(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		users := ids(5)
+		l, m, p := newLogs(users[3], users[4]), &members{version: 1, list: users}, &producer{}
+		start := time.Now()
+		if err := Copies(l, m, p, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])}); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took < moveOnAfter || took > moveOnAfter+longestWait {
+			t.Errorf("moved on after %v", took)
+		}
+		if len(p.got) != 1 || p.got[0].Topic != topicCopyRetry || string(p.got[0].Key) != users[0] {
+			t.Fatalf("records %v", p.got)
+		}
+		rest, err := decodeCopy(p.got[0].Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(rest.OnlyUserIds)
+		same(t, "left", rest.OnlyUserIds, users[3:])
+
+		clear(l.down)
+		if err := CopyRetries(l, m, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{rest}); err != nil {
+			t.Fatal(err)
+		}
+		same(t, "receivers", l.users(), users[1:])
+	})
+}
+
+// One change of a group can cause two events with the same version.
+func TestTwoGroupEventsWithOneVersion(t *testing.T) {
+	t.Parallel()
+	group := uuid.NewString()
+	event := func(version int64, change *groupv1.GroupEvent) *groupv1.GroupEvent {
+		change.Meta, change.GroupId = &commonv1.EventMeta{EventId: uuid.NewString(), Version: version}, group
+		return change
+	}
+	users := ids(3)
+	left := func(u string) *groupv1.GroupEvent {
+		return &groupv1.GroupEvent{Change: &groupv1.GroupEvent_MembersRemoved{MembersRemoved: &groupv1.MembersRemoved{UserIds: []string{u}, Left: true}}}
+	}
+	t.Run("the last admin leaves", func(t *testing.T) {
+		l, m := newLogs(), &members{version: 7, list: users[1:]}
+		removed := event(7, left(users[0]))
+		role := event(7, &groupv1.GroupEvent{Change: &groupv1.GroupEvent_RoleChanged{RoleChanged: &groupv1.RoleChanged{UserId: users[1], Role: groupv1.Role_ROLE_ADMIN}}})
+		topic := Groups(l, m, quiet)
+		for _, e := range []*groupv1.GroupEvent{removed, role, removed} { // the last one is a repeat
+			if err := topic.Handle(t.Context(), []*groupv1.GroupEvent{e}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		same(t, "receivers", l.users(), users)
+		if list := l.got[users[0]]; len(list) != 1 || list[0].EntryId != removed.Meta.EventId {
+			t.Errorf("who left got %v", list)
+		}
+		for _, u := range users[1:] {
+			if list := l.got[u]; len(list) != 2 || list[0].EntryId != removed.Meta.EventId || list[1].EntryId != role.Meta.EventId {
+				t.Errorf("a member got %v", list)
+			}
+		}
+	})
+	for name, m := range map[string]*members{"empty": {version: 9}, "unknown": {gone: true}} {
+		t.Run("the last member leaves, the group is "+name, func(t *testing.T) {
+			l := newLogs()
+			err := Groups(l, m, quiet).Handle(t.Context(), []*groupv1.GroupEvent{
+				event(9, left(users[0])), event(9, &groupv1.GroupEvent{Change: &groupv1.GroupEvent_Deleted{Deleted: &groupv1.GroupDeleted{}}}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			same(t, "receivers", l.users(), users[:1])
+			if len(l.got[users[0]]) != 1 {
+				t.Errorf("got %v", l.got[users[0]])
+			}
+		})
+	}
+	t.Run("the list is older than the event", func(t *testing.T) {
+		l := newLogs()
+		err := Groups(l, &members{version: 6, list: users}, quiet).Handle(t.Context(), []*groupv1.GroupEvent{event(7, left(users[0]))})
+		if err == nil || errors.Is(err, errHopeless) || len(l.got) != 0 {
+			t.Errorf("error %v, want one that is tried again", err)
+		}
+	})
+}
+
+func TestReceiptsAreMerged(t *testing.T) {
+	t.Parallel()
+	sender, a, b := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	receipt := func(from string, kind chatv1.ReceiptKind, at int64) *chatv1.Receipt {
+		return &chatv1.Receipt{Chat: userlog.Direct(from), FromUserId: from, Kind: kind, UpTo: &commonv1.Position{SavedAtMs: at, MessageId: "m"}}
+	}
+	const delivered, read = chatv1.ReceiptKind_RECEIPT_KIND_DELIVERED, chatv1.ReceiptKind_RECEIPT_KIND_READ
+	batch := func(rs ...*chatv1.Receipt) *chatv1.ReceiptBatch {
+		return &chatv1.ReceiptBatch{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, ToUserId: sender, Receipts: rs}
+	}
+	l := newLogs()
+	err := Receipts(l, quiet).Handle(t.Context(), []*chatv1.ReceiptBatch{
+		batch(receipt(a, delivered, 5)), batch(receipt(a, delivered, 9), receipt(b, delivered, 1)), batch(receipt(a, read, 5), receipt(a, delivered, 7)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.got[sender]) != 1 {
+		t.Fatalf("entries %v", l.got[sender])
+	}
+	got := l.got[sender][0].GetReceipts().Receipts
+	if len(got) != 3 || got[0].UpTo.SavedAtMs != 9 || got[1].FromUserId != b || got[2].Kind != read {
+		t.Errorf("receipts %v", got)
+	}
+}
+
+func TestRecordsThatCannotBeHandled(t *testing.T) {
+	t.Parallel()
+	good := groupCopy(uuid.NewString())
+	encode := func(m proto.Message) []byte {
+		b, err := proto.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	bad := proto.CloneOf(good)
+	bad.SourceUserId = "x"
+	if _, err := decodeCopy(encode(good)); err != nil {
+		t.Error(err)
+	}
+	for name, value := range map[string][]byte{"rubbish": {0xff}, "empty": nil, "bad id": encode(bad)} {
+		if _, err := decodeCopy(value); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	if _, err := Users(nil).Decode(encode(&userv1.UserEvent{UserId: uuid.NewString()})); err == nil {
+		t.Error("an event without an id was accepted")
+	}
+	if _, err := Receipts(nil, quiet).Decode(encode(&chatv1.ReceiptBatch{ToUserId: "x"})); err == nil {
+		t.Error("ticks for nobody were accepted")
+	}
+	if _, err := Groups(nil, nil, quiet).Decode(encode(&groupv1.GroupEvent{GroupId: "x"})); err == nil {
+		t.Error("an event of no group was accepted")
+	}
+}
+
+func TestSendingTasks(t *testing.T) {
+	t.Parallel()
+	owner := userlog.UserID(uuid.New())
+	copied := groupCopy(uuid.NewString())
+	trace := map[string]string{"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+	tasks := []userlog.Task{
+		{Key: "1", TaskRow: &chatv1.TaskRow{Trace: trace, Work: &chatv1.TaskRow_Copy{Copy: copied}}},
+		{Key: "2", TaskRow: &chatv1.TaskRow{Work: &chatv1.TaskRow_Receipts{Receipts: &chatv1.ReceiptBatch{ToUserId: "to"}}}},
+		{Key: "3", TaskRow: &chatv1.TaskRow{Work: &chatv1.TaskRow_MediaLink{MediaLink: &chatv1.MediaLinkChanged{MessageId: "m"}}}},
+		{Key: "4", TaskRow: &chatv1.TaskRow{Work: &chatv1.TaskRow_Push{Push: &chatv1.PushTask{Command: &notificationv1.PushCommand{UserId: owner.String()}}}}},
+		{Key: "5", TaskRow: &chatv1.TaskRow{}},
+	}
+	p := &producer{fail: func(r *kgo.Record) error {
+		if r.Topic == topicMediaLinks {
+			return errors.New("no")
+		}
+		return nil
+	}}
+	done, err := NewTasks(p, tel()).Send(t.Context(), owner, tasks)
+	if err == nil {
+		t.Error("no error")
+	}
+	same(t, "done", done, []string{"1", "2", "4"})
+	var topics, keys []string
+	for _, r := range p.got {
+		topics, keys = append(topics, r.Topic), append(keys, string(r.Key))
+	}
+	same(t, "topics", topics, []string{topicCopies, topicReceipts, topicPush})
+	same(t, "keys", keys, []string{copied.SourceUserId, "to", owner.String()})
+	traced := false
+	for _, h := range p.got[0].Headers {
+		traced = traced || h.Key == "traceparent" && string(h.Value[3:35]) == "0af7651916cd43dd8448eb211c80319c"
+	}
+	if !traced {
+		t.Errorf("the trace is lost: %v", p.got[0].Headers)
+	}
+}

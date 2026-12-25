@@ -112,7 +112,7 @@ func (w *Watcher) Changes() <-chan struct{}  // buffer 1, "look again"
 | `/chat/shards/<id>/candidates/n_` | ephemeral, sequential | `{"addr","instance"}` for each server of the shard |
 | `/chat/shards/<id>/master` | ephemeral | `{"addr","instance","epoch"}` |
 
-`chatctl ring init` creates the ring, and `chatctl ring add|remove` changes it. Servers never change the ring.
+`chat ring init <shard>...` creates the ring, and `chat ring add|remove <shard>` changes it. They are commands of the Chat program (`/service` in its image). Servers never change the ring.
 
 **Becoming master.** The candidate with the lowest number tries; the others watch the one before them. One ZooKeeper transaction does all of this, or nothing:
 
@@ -295,7 +295,7 @@ User calls `RegisterDevice` **before** it hands out tokens, so no message can be
 
 **Logs.** `log/slog`, JSON, to stdout and to the collector. Fields: `service`, `instance`, `trace_id`, `span_id`, and where known `user_id`, `device_id`, `message_id`, `chat_id`. Types that hold secrets (`OTP`, `Token`, `Phone`, message content) implement `slog.LogValuer` and print `[hidden]`; phones print the last 2 digits. A test in `shared/logging` checks this.
 
-**Traces.** OpenTelemetry through gRPC (`otelgrpc`), HTTP (`otelhttp`) and Kafka headers. Connection starts a new trace for each frame. The trace id of a message is stored in its task, so the copy continues the same trace. The collector keeps all traces with an error or longer than 500 ms, and 1% of the rest.
+**Traces.** OpenTelemetry through gRPC (`otelgrpc`), HTTP (`otelhttp`) and Kafka headers. Connection starts a new trace for each frame. The trace headers of a request are stored in the tasks it makes (`TaskRow.trace`), so the copy continues the same trace. The collector keeps all traces with an error or longer than 500 ms, and 1% of the rest.
 
 **Metrics.** Prometheus format on the admin port. Every service has:
 

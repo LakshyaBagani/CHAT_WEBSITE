@@ -17,7 +17,11 @@ Checks, saves, copies and delivers messages, ticks, edits and deletes. Read [LLD
 | `internal/deliver` | Routes and `Push` calls |
 | `internal/cassandra` | `LogStore`, `HintStore` |
 | `internal/events` | Task sender, consumers |
-| `internal/grpcapi` | Handlers, forwarding to the master |
+| `internal/grpcapi` | Handlers |
+| `internal/cluster` | Finding the master, forwarding to it |
+| `internal/redis`, `internal/clients` | Reading Redis, calling other services |
+
+The program has the commands `chat migrate` and `chat ring init|add|remove`; without one it runs the server.
 
 Planning is separate from IO because it holds nearly all the rules and can be tested with tables.
 
@@ -106,13 +110,15 @@ Sending is described in [LLD 4.3 and 4.4](../LLD.md#43-saving-a-direct-message-a
 
 **Group events** (`group.events`): read the member list; if Redis has a lower version than the event, call `LoadGroupAcl` first. Append the event to the log of each member, and of each person in `members_removed`. `deleted` is not sent to anyone.
 
-**Account deleted:** claim, then one batch sets `deleted` and removes the rows of every kind. The static row stays, so later copies are answered `DONE` and thrown away.
+**Account deleted:** claim, then one batch sets `deleted` and removes the rows of every kind. It waits until Kafka has the user's copy, ticks and media-link tasks, because their messages were already confirmed to others. The static row stays, so later copies are answered `DONE` and thrown away.
 
 **Daily check:** when an actor loads and `devices_checked_at_ms` is older than 24 hours, it compares its devices with `UserService.ListDevices` in the background. It notes its own devices first and asks User second. A noted device that User does not list is removed; an active device that has no row is registered. The order matters: User saves a device before it registers it here, so a device that is being added is never removed by mistake.
 
 **Ring change:** a master drops the actors of slots it lost, gets a new number, and reads the hints of slots it gained.
 
-**Forwarding:** the handler looks up the master. If it is another server, it calls it with `x-chat-hops` + 1. `Append` with users of several shards is split first.
+**Forwarding:** the handler looks up the master. If it is another server, it calls it with `x-chat-hops` + 1. `Append` with users of several shards is split first. A consumer of `user.events` can run on any server too, so it passes the event to the master with a private call between Chat servers, `chat.internal.PeerService/ApplyUserEvent` (`internal/cluster`).
+
+**Late `Attach` or `Detach`:** when a device moves quickly between Connection servers, the calls of its old connection can come after those of the new one. Connection writes `conn:user:{id}` before it calls `Attach`, so after every `Attach`, and after a connection has ended, the actor reads this key and uses the connection named there.
 
 ## Goroutines
 
