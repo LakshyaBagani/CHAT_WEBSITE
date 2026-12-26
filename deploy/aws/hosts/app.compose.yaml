@@ -1,0 +1,211 @@
+# One app server: the gateway and one of each of our services. All servers are
+# the same, except for the shards of Chat and the media server that Call uses.
+#
+# Everything uses the network of the machine: no address translation and no
+# extra hop for tens of thousands of connections. So each service has ports of
+# its own: 80nn for HTTP, 90nn for gRPC, 91nn for metrics. The services find
+# each other at 127.0.0.1. Only Chat and Connection are also called by the other
+# servers, at the address that they announce.
+#
+# The memory limits add up to 7.1 GB of the 7.6 GB that the machine has. The
+# container names are the names of the services in the collected logs.
+name: load-test
+
+x-service: &service
+  network_mode: host
+  restart: unless-stopped
+  # Amazon Linux allows a container only 32,768 open files.
+  ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
+  # Longer than the 25 seconds that a clean shutdown may take.
+  stop_grace_period: 30s
+
+x-env: &env
+  APP_ENV: dev # the senders for SMS and pushes that send nothing need this
+  LOG_LEVEL: info
+  LOG_SLOW_MS: "500"
+  KAFKA_BROKERS: ${KAFKA_BROKERS:?}
+
+x-redis: &redis
+  REDIS_ADDR: ${REDIS_ADDR:?}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+  REDIS_TLS: "true"
+
+services:
+  gateway:
+    <<: *service
+    container_name: gateway
+    image: ${ENVOY_IMAGE:?}
+    command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, warn, --component-log-level, "jwt:error", --concurrency, "4"]
+    volumes: [/opt/load-test/rendered/envoy.yaml:/etc/envoy/envoy.yaml:ro]
+    mem_limit: 1800m
+
+  connection:
+    <<: *service
+    container_name: connection
+    image: load-test/connection:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: connection
+      INSTANCE_ID: connection-${HOST_NUMBER:?}
+      HTTP_ADDR: :8004
+      GRPC_ADDR: :9004
+      ADMIN_ADDR: :9104
+      ADVERTISE_ADDR: ${HOST_IP:?}:9004
+      ZOOKEEPER_SERVERS: ${ZOOKEEPER_SERVERS:?}
+      PRESENCE_ADDR: dns:///127.0.0.1:9008
+      CALL_ADDR: dns:///127.0.0.1:9011
+      JWKS_URL: http://127.0.0.1:8006/.well-known/jwks.json
+      ALLOWED_ORIGINS: http://localhost:3000
+      CONN_MAX: "30000"
+      GOMEMLIMIT: 2300MiB
+    mem_limit: 2600m
+
+  chat:
+    <<: *service
+    container_name: chat
+    image: load-test/chat:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: chat
+      INSTANCE_ID: chat-${HOST_NUMBER:?}
+      HTTP_ADDR: :8001
+      GRPC_ADDR: :9001
+      ADMIN_ADDR: :9101
+      ADVERTISE_ADDR: ${HOST_IP:?}:9001
+      CASSANDRA_HOSTS: ${CASSANDRA_HOSTS:?}
+      CASSANDRA_KEYSPACE: chat
+      ZOOKEEPER_SERVERS: ${ZOOKEEPER_SERVERS:?}
+      USER_ADDR: dns:///127.0.0.1:9006
+      GROUP_ADDR: dns:///127.0.0.1:9007
+      CHAT_SHARDS: ${CHAT_SHARDS:?} # see candidates in render.py
+      CHAT_CACHE_BYTES: "402653184"
+      # A call to another server takes longer than on one machine, so more of them
+      # run at the same time.
+      CHAT_FANOUT_CALLS: "128"
+      CHAT_EVENT_LANES: "256"
+      GOMEMLIMIT: 1300MiB
+    mem_limit: 1500m
+
+  user:
+    <<: *service
+    container_name: user
+    image: load-test/user:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: user
+      INSTANCE_ID: user-${HOST_NUMBER:?}
+      HTTP_ADDR: :8006
+      GRPC_ADDR: :9006
+      ADMIN_ADDR: :9106
+      POSTGRES_DSN: postgres://user_service:${USER_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/user_db?sslmode=require
+      REDIS_WAIT_REPLICAS: "1"
+      MEDIA_ADDR: dns:///127.0.0.1:9009
+      CHAT_ADDR: dns:///127.0.0.1:9001
+      JWT_KEYS_DIR: /keys
+      OTP_PEPPER: ${OTP_PEPPER:?}
+      REFRESH_KEY: ${REFRESH_KEY:?}
+      SMS_SENDER: dev
+      GOMEMLIMIT: 170MiB
+    volumes: [/opt/load-test/secrets/keys:/keys:ro]
+    mem_limit: 200m
+
+  group:
+    <<: *service
+    container_name: group
+    image: load-test/group:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: group
+      INSTANCE_ID: group-${HOST_NUMBER:?}
+      HTTP_ADDR: :8007
+      GRPC_ADDR: :9007
+      ADMIN_ADDR: :9107
+      POSTGRES_DSN: postgres://group_service:${GROUP_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/group_db?sslmode=require
+      REDIS_WAIT_REPLICAS: "1"
+      USER_ADDR: dns:///127.0.0.1:9006
+      GOMEMLIMIT: 170MiB
+    mem_limit: 200m
+
+  presence:
+    <<: *service
+    container_name: presence
+    image: load-test/presence:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: presence
+      INSTANCE_ID: presence-${HOST_NUMBER:?}
+      HTTP_ADDR: :8008
+      GRPC_ADDR: :9008
+      ADMIN_ADDR: :9108
+      USER_ADDR: dns:///127.0.0.1:9006
+      GROUP_ADDR: dns:///127.0.0.1:9007
+      CONNECTION_ADDR: dns:///127.0.0.1:9004
+      GOMEMLIMIT: 170MiB
+    mem_limit: 200m
+
+  media:
+    <<: *service
+    container_name: media
+    image: load-test/media:${SERVICES_TAG:?}
+    environment:
+      <<: *env
+      SERVICE_NAME: media
+      INSTANCE_ID: media-${HOST_NUMBER:?}
+      HTTP_ADDR: :8009
+      GRPC_ADDR: :9009
+      ADMIN_ADDR: :9109
+      POSTGRES_DSN: postgres://media_service:${MEDIA_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/media_db?sslmode=require
+      USER_ADDR: dns:///127.0.0.1:9006
+      CONNECTION_ADDR: dns:///127.0.0.1:9004
+      # The bucket's own host name: see stack/storage.tf.
+      S3_ENDPOINT: ${MEDIA_BUCKET_HOST:?}
+      S3_PUBLIC_ENDPOINT: https://${MEDIA_BUCKET_HOST:?}
+      S3_REGION: ${AWS_REGION:?}
+      S3_USE_TLS: "true"
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?}
+      GOMEMLIMIT: 170MiB
+    mem_limit: 200m
+
+  notification:
+    <<: *service
+    container_name: notification
+    image: load-test/notification:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: notification
+      INSTANCE_ID: notification-${HOST_NUMBER:?}
+      HTTP_ADDR: :8010
+      GRPC_ADDR: :9010
+      ADMIN_ADDR: :9110
+      POSTGRES_DSN: postgres://notification_service:${NOTIFICATION_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/notification_db?sslmode=require
+      USER_ADDR: dns:///127.0.0.1:9006
+      GROUP_ADDR: dns:///127.0.0.1:9007
+      CHAT_ADDR: dns:///127.0.0.1:9001
+      PUSH_SENDER: dev
+      GOMEMLIMIT: 170MiB
+    mem_limit: 200m
+
+  call:
+    <<: *service
+    container_name: call
+    image: load-test/call:${SERVICES_TAG:?}
+    environment:
+      <<: [*env, *redis]
+      SERVICE_NAME: call
+      INSTANCE_ID: call-${HOST_NUMBER:?}
+      HTTP_ADDR: :8011
+      GRPC_ADDR: :9011
+      ADMIN_ADDR: :9111
+      USER_ADDR: dns:///127.0.0.1:9006
+      GROUP_ADDR: dns:///127.0.0.1:9007
+      CONNECTION_ADDR: dns:///127.0.0.1:9004
+      CHAT_ADDR: dns:///127.0.0.1:9001
+      TURN_URLS: turn:${MEDIA_IP:?}:3478?transport=udp,turn:${MEDIA_IP:?}:3478?transport=tcp
+      TURN_SECRET: ${TURN_SECRET:?}
+      LIVEKIT_URL: http://${MEDIA_IP:?}:7880
+      LIVEKIT_PUBLIC_URL: ws://${MEDIA_IP:?}:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?}
+      GOMEMLIMIT: 170MiB
+    mem_limit: 200m

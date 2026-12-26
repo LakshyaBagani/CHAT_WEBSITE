@@ -1,0 +1,42 @@
+#!/bin/bash
+# The first start of ${name}. There are no secrets in here, because everybody who
+# may look at the machine can read this.
+set -euo pipefail
+
+# The end comes first, before anything else can fail: at the expiry time the
+# machine switches itself off, and a machine of this fleet that is switched off
+# is deleted together with its disks. This needs neither AWS nor the network.
+cat > /etc/systemd/system/expire.service <<'UNIT'
+[Unit]
+Description=The time of the load test is over
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block poweroff
+UNIT
+cat > /etc/systemd/system/expire.timer <<'UNIT'
+[Unit]
+Description=Switches this machine off at ${expires_at}
+[Timer]
+OnCalendar=${calendar}
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now expire.timer
+if [ "$(date +%s)" -ge "$(date -d '${expires_at}' +%s)" ]; then
+  systemctl poweroff
+  exit 1
+fi
+
+export AWS_DEFAULT_REGION=${region}
+source=s3://${bucket}/runs/${run_id}
+umask 077
+mkdir -p /opt/load-test
+cd /opt/load-test
+# The rights of a new machine can take a moment to work.
+for try in $(seq 60); do
+  aws s3 cp --only-show-errors "$source/hosts/" hosts --recursive && [ -s hosts/boot.sh ] && break
+  sleep 5
+done
+exec bash hosts/boot.sh ${name} ${bucket} ${run_id}

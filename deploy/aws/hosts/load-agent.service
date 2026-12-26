@@ -1,0 +1,18 @@
+[Unit]
+Description=Reports the logs, containers and load of this machine
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+User=load
+EnvironmentFile=/opt/load-test/secrets/load.env
+EnvironmentFile=/opt/load-test/agent.env
+ExecStart=/usr/local/bin/load agent -listen :7071 $AGENT_OPTIONS -data /var/lib/load-agent
+StateDirectory=load-agent
+StateDirectoryMode=0700
+LimitNOFILE=65536
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

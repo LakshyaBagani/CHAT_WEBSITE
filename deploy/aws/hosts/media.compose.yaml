@@ -1,0 +1,58 @@
+# One media server: LiveKit for group calls, coturn for calls that need a relay.
+# The LiveKit servers find each other through Redis.
+name: load-test
+
+x-service: &service
+  network_mode: host
+  restart: unless-stopped
+  ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
+
+services:
+  livekit:
+    <<: *service
+    container_name: livekit
+    image: ${LIVEKIT_IMAGE:?}
+    command: [--config, /etc/livekit.yaml, --node-ip, "${HOST_IP:?}"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?}: ${LIVEKIT_API_SECRET:?}"
+      REDIS_HOST: ${REDIS_ADDR:?}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      LIVEKIT_REDIS_USE_TLS: "true"
+    volumes: [/opt/load-test/rendered/livekit.yaml:/etc/livekit.yaml:ro]
+
+  # It relays only to the network of the test machines, never to the backend, to
+  # programs that listen on 127.0.0.1 or to the address that hands out the
+  # machine's rights. Two people who both use a relay reach each other through
+  # that network too, because the media servers are in it.
+  coturn:
+    <<: *service
+    container_name: coturn
+    image: ${COTURN_IMAGE:?}
+    command:
+      - -n
+      - --log-file=stdout
+      - --verbose
+      - --prometheus
+      - --listening-ip=${HOST_IP:?}
+      - --relay-ip=${HOST_IP:?}
+      - --listening-port=3478
+      - --min-port=20000
+      - --max-port=59999
+      - --realm=load.test
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?}
+      - --no-tls
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=240.0.0.0-255.255.255.255
+      - --allowed-peer-ip=${TEST_RANGE:?}
+    tmpfs: [/var/lib/coturn]

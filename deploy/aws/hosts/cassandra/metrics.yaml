@@ -1,0 +1,31 @@
+# What Cassandra shows on port 7072. Only the key numbers: all of them would be
+# tens of thousands of lines.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+includeObjectNames:
+  - "org.apache.cassandra.metrics:type=ClientRequest,scope=*,name=*"
+  - "org.apache.cassandra.metrics:type=ThreadPools,path=*,scope=*,name=*"
+  - "org.apache.cassandra.metrics:type=CommitLog,name=*"
+  - "org.apache.cassandra.metrics:type=Compaction,name=*"
+  - "org.apache.cassandra.metrics:type=DroppedMessage,scope=*,name=*"
+  - "org.apache.cassandra.metrics:type=Storage,name=*"
+  - "org.apache.cassandra.metrics:type=Client,name=*"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=ReadLatency"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=WriteLatency"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=LiveSSTableCount"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=LiveDiskSpaceUsed"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=PendingCompactions"
+  - "org.apache.cassandra.metrics:type=Table,keyspace=chat,scope=*,name=TombstoneScannedHistogram"
+rules:
+  # Times are in microseconds.
+  - pattern: 'org.apache.cassandra.metrics<type=(ClientRequest|DroppedMessage), scope=(.+), name=(.+)><>(Count|50thPercentile|95thPercentile|99thPercentile|Max)'
+    name: cassandra_$1_$3_$4
+    labels: { scope: "$2" }
+  - pattern: 'org.apache.cassandra.metrics<type=ThreadPools, path=(.+), scope=(.+), name=(.+)><>(Count|Value)'
+    name: cassandra_threadpools_$3
+    labels: { path: "$1", pool: "$2" }
+  - pattern: 'org.apache.cassandra.metrics<type=Table, keyspace=chat, scope=(.+), name=(.+)><>(Count|Value|95thPercentile|99thPercentile)'
+    name: cassandra_table_$2_$3
+    labels: { table: "$1" }
+  - pattern: 'org.apache.cassandra.metrics<type=(CommitLog|Compaction|Storage|Client), name=(.+)><>(Count|Value|95thPercentile|99thPercentile)'
+    name: cassandra_$1_$2_$3

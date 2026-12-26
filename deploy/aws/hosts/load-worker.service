@@ -1,0 +1,17 @@
+[Unit]
+Description=Plays test users
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=load
+EnvironmentFile=/opt/load-test/secrets/load.env
+ExecStart=/usr/local/bin/load worker -listen :7070 -data /var/lib/load
+StateDirectory=load
+StateDirectoryMode=0700
+LimitNOFILE=1048576
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
