@@ -17,7 +17,18 @@ type Metrics struct {
 	Epoch           *prometheus.GaugeVec
 	TakeoverSeconds prometheus.Histogram
 	Fenced          prometheus.Counter
+
+	// These tell a full limit of our own from a slow Cassandra.
+	CassandraWait  *prometheus.HistogramVec // by result: SlotFree or SlotNone
+	CassandraCalls prometheus.Gauge
+	CassandraLimit prometheus.Gauge
 }
+
+// Results of waiting for one of the slots for calls to Cassandra.
+const (
+	SlotFree = "ok"
+	SlotNone = "gave_up"
+)
 
 // New registers the metrics.
 func New(reg prometheus.Registerer) *Metrics {
@@ -45,9 +56,18 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "chat_takeover_seconds", Help: "From becoming master until all hints are read.", Buckets: append(fast, 30, 60)}),
 		Fenced: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "chat_fenced_total", Help: "Users that this server lost to a newer master."}),
+		CassandraWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "chat_cassandra_wait_seconds",
+			Help:    "Time that a call to Cassandra waited until it could start, or gave up.",
+			Buckets: fast}, []string{"result"}),
+		CassandraCalls: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "chat_cassandra_calls", Help: "Calls to Cassandra that are running."}),
+		CassandraLimit: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "chat_cassandra_calls_limit", Help: "Calls to Cassandra that can run at the same time."}),
 	}
 	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.Actors,
-		m.CacheBytes, m.Cache, m.Master, m.Epoch, m.TakeoverSeconds, m.Fenced)
+		m.CacheBytes, m.Cache, m.Master, m.Epoch, m.TakeoverSeconds, m.Fenced,
+		m.CassandraWait, m.CassandraCalls, m.CassandraLimit)
 	return m
 }
 

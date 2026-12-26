@@ -355,7 +355,7 @@ Never use ids as labels. Service documents list the extra metrics.
 
 - **Wait between tries:** 50 ms, doubling, at most 1 s, half of it random. Only `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `RESOURCE_EXHAUSTED` are tried again. Only the direct caller retries, never two layers.
 - **Breaker** (`sony/gobreaker`): one per dependency, and one per shard in Connection. It opens after 5 failures in a row, for 5 seconds, then lets one call through.
-- **Separate limits:** each client has its own number of concurrent calls: 256 for gRPC, 64 for Redis, 128 for Cassandra, 20 connections for PostgreSQL.
+- **Separate limits:** each client has its own number of concurrent calls: 256 for gRPC, 64 for Redis, 128 for Cassandra (`CHAT_CASSANDRA_CALLS`), 20 connections for PostgreSQL.
 - **Full queues:** see each service. In short: messages wait on the phone, a slow device is disconnected, typing and presence are dropped.
 - **Shutdown,** at most 25 s after SIGTERM: `/readyz` fails; wait 2 s; stop accepting; Connection closes its sockets with 1001 over 10 s; finish running requests; stop consumers and commit; Chat writes waiting acks, removes its `master` and candidate nodes, so that a slave takes over at once; close clients; flush traces.
 

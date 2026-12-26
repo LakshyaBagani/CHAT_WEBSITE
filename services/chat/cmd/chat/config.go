@@ -35,6 +35,8 @@ type settings struct {
 	UserAddr      string         `env:"USER_ADDR" default:"dns:///user:9090"`
 	GroupAddr     string         `env:"GROUP_ADDR" default:"dns:///group:9090"`
 
+	CassandraCalls int `env:"CHAT_CASSANDRA_CALLS" default:"128"`
+
 	Shards     []string      `env:"CHAT_SHARDS" default:"s0,s1"`
 	Inbox      int           `env:"CHAT_ACTOR_INBOX" default:"256"`
 	Idle       time.Duration `env:"CHAT_ACTOR_IDLE" default:"5m"`
@@ -53,6 +55,7 @@ func (s *settings) check() error {
 		name string
 		ok   bool
 	}{
+		{"CHAT_CASSANDRA_CALLS", s.CassandraCalls > 0},
 		{"CHAT_ACTOR_INBOX", s.Inbox > 0},
 		{"CHAT_ACTOR_IDLE", s.Idle > 0},
 		{"CHAT_CACHE_BYTES", s.CacheBytes > 0},

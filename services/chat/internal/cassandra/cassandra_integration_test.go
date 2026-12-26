@@ -3,7 +3,6 @@
 package cassandra
 
 import (
-	"context"
 	"io"
 	"net"
 	"sync"
@@ -12,14 +11,14 @@ import (
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
-
-func unmeasured(context.Context, string, string) func(error) { return func(error) {} }
 
 func open(t *testing.T) (*Store, *proxy) {
 	t.Helper()
@@ -39,7 +38,7 @@ func open(t *testing.T) (*Store, *proxy) {
 		}
 	}
 	p := newProxy(t, addr)
-	store, err := Open([]string{p.addr}, "chat", unmeasured)
+	store, err := Open([]string{p.addr}, "chat", 128, unmeasured, metrics.New(prometheus.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +64,7 @@ func TestCassandra(t *testing.T) {
 func testNodeAway(t *testing.T, p *proxy) {
 	stores := make([]*Store, 20)
 	for i := range stores {
-		store, err := Open([]string{p.addr}, "chat", unmeasured)
+		store, err := Open([]string{p.addr}, "chat", 128, unmeasured, metrics.New(prometheus.NewRegistry()))
 		if err != nil {
 			t.Fatal(err)
 		}

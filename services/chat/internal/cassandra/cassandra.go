@@ -14,6 +14,7 @@ import (
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
 
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/migrations"
 )
 
@@ -21,7 +22,6 @@ const (
 	readTry    = 500 * time.Millisecond
 	readTries  = 2
 	writeLimit = time.Second
-	maxCalls   = 128 // at the same time
 )
 
 // Dependency measures one call; see telemetry.Telemetry.
@@ -31,17 +31,24 @@ type Dependency func(ctx context.Context, dependency, operation string) (done fu
 type Store struct {
 	session *gocql.Session
 	measure Dependency
-	slots   chan struct{}
+	metrics *metrics.Metrics
+	slots   chan struct{} // one for each call that can run at the same time
 	now     func() time.Time
 }
 
-// Open connects. It fails if no server answers.
-func Open(hosts []string, keyspace string, measure Dependency) (*Store, error) {
+// Open connects. It fails if no server answers. At most maxCalls calls run at
+// the same time.
+func Open(hosts []string, keyspace string, maxCalls int, measure Dependency, m *metrics.Metrics) (*Store, error) {
 	session, err := connect(hosts, keyspace, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{session: session, measure: measure, slots: make(chan struct{}, maxCalls), now: time.Now}, nil
+	return newStore(session, maxCalls, measure, m), nil
+}
+
+func newStore(session *gocql.Session, maxCalls int, measure Dependency, m *metrics.Metrics) *Store {
+	m.CassandraLimit.Set(float64(maxCalls))
+	return &Store{session: session, measure: measure, metrics: m, slots: make(chan struct{}, maxCalls), now: time.Now}
 }
 
 func connect(hosts []string, keyspace string, timeout time.Duration) (*gocql.Session, error) {
@@ -142,14 +149,24 @@ func withoutComments(statement string) string {
 	return strings.TrimSpace(strings.Join(kept, ""))
 }
 
-// acquire waits for one of the slots for calls to Cassandra.
+// acquire waits for one of the slots for calls to Cassandra. measure does not
+// see this time, nor the calls that give up: Cassandra is not the reason.
 func (s *Store) acquire(ctx context.Context) error {
+	start := time.Now()
 	select {
 	case s.slots <- struct{}{}:
+		s.metrics.CassandraWait.WithLabelValues(metrics.SlotFree).Observe(time.Since(start).Seconds())
+		s.metrics.CassandraCalls.Inc()
 		return nil
 	case <-ctx.Done():
+		s.metrics.CassandraWait.WithLabelValues(metrics.SlotNone).Observe(time.Since(start).Seconds())
 		return fmt.Errorf("cassandra: too many calls: %w", ctx.Err())
 	}
+}
+
+func (s *Store) release() {
+	s.metrics.CassandraCalls.Dec()
+	<-s.slots
 }
 
 // read runs a query that changes nothing, up to two times.
@@ -166,13 +183,14 @@ func (s *Store) read(ctx context.Context, operation string, query func(context.C
 	return nil
 }
 
+// once runs a query one time. The limit is also for the wait for a slot.
 func (s *Store) once(ctx context.Context, operation string, within time.Duration, query func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	if err := s.acquire(ctx); err != nil {
 		return err
 	}
-	defer func() { <-s.slots }()
+	defer s.release()
 	done := s.measure(ctx, "cassandra", operation)
 	err := query(ctx)
 	done(err)
