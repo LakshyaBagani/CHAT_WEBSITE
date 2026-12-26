@@ -160,17 +160,24 @@ func full(o Options, climb bool) Timeline {
 	return append(t, down, last())
 }
 
-// limit is the search for the size at which the backend fails. The accounts and
-// the workers must be enough for its ceiling.
+// limit is the search for the size at which the backend fails: more users, then
+// more messages, then waves. Its machines take 360,000 connections, so more users
+// than its ceiling would only show the limit of the settings.
 func limit(o Options) Timeline {
+	const mostCalls = 1500 // what the workers that call were sized for
 	t := start()
-	for _, n := range []int{25000, 50000, 75000, 100000, 150000, 200000, 250000} {
+	for _, n := range []int{25000, 50000, 75000, 100000, 150000, 200000, 250000, 300000, 350000} {
 		t = append(t, users(n, 2*minute, 5*minute))
 	}
-	busy := users(250000, 2*minute, 10*minute)
-	busy.Name, busy.Level.Senders, busy.Level.Sends, busy.Level.PairCalls = "sends_12500", 125000, 12500, 1000
-	t = append(t, busy)
-	t = append(t, Waves(o.Seed, busy.Level, Level{Users: 400000, Sends: 100000, PairCalls: 1500}, 60*minute)...)
+	for _, sends := range []int{12500, 20000, 30000} {
+		busy := users(350000, minute, 5*minute)
+		busy.Name, busy.Level.Senders, busy.Level.Sends = fmt.Sprintf("sends_%d", sends), 10*sends, float64(sends)
+		t = append(t, busy)
+	}
+	t = append(t, Waves(o.Seed, t[len(t)-1].Level, Level{Users: 350000, Sends: 100000, PairCalls: mostCalls}, 60*minute)...)
+	for i := range t {
+		t[i].Level.PairCalls = min(t[i].Level.PairCalls, mostCalls)
+	}
 	down := users(50000, 5*minute, 0)
 	down.Name, down.Descent = "down_50000", true
 	return append(t, down, last())

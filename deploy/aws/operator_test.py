@@ -129,7 +129,7 @@ def plan():
         lines = json.load(f)["lines"]
     bill = {line["id"]: line["quantity"]["pilot"] for line in lines if line["counted"] == "fleet"}
     return {
-        "variables": {"zone": {"value": "ap-south-1a"}},
+        "variables": {"zone": {"value": "ap-southeast-2a"}},
         "planned_values": {
             "outputs": {"bill": {"value": bill}, "vcpus": {"value": 68}},
             "root_module": {"resources": resources},
@@ -176,7 +176,7 @@ class Scripts(unittest.TestCase):
             "types": ["c7g.xlarge", "m7g.xlarge", "t4g.nano"],
             "parameters": PARAMETERS,
             "offers": 1,
-            "zone": "ap-south-1a",
+            "zone": "ap-southeast-2a",
             "plan": plan(),
             "state": [],
             "left": {},
@@ -250,7 +250,7 @@ class Up(Scripts):
         self.assertIn("Host control\n  HostName 198.51.100.4\n", self.read(".run/ssh_config"))
 
     def test_moves_the_database_into_the_right_zone(self):
-        self.world["zone"] = "ap-south-1b"
+        self.world["zone"] = "ap-southeast-2b"
         code, text, calls = self.up()
         self.assertEqual(code, 0, text)
         self.assertIn("reboot-db-instance --db-instance-identifier chat-load-test-1 --force-failover", calls)
@@ -277,7 +277,7 @@ class Up(Scripts):
             ("no images", {"images": []}, "images.env is not in the bucket"),
             ("one image missing", {"images": IMAGES[:-1]}, "bin/jmx-exporter.jar is not in the bucket"),
             ("small quota", {"quota": 5.0}, "needs 68 vCPUs, and the account may use 5"),
-            ("no such machines", {"types": ["m7g.xlarge"]}, "ap-south-1a has no c7g.xlarge"),
+            ("no such machines", {"types": ["m7g.xlarge"]}, "ap-southeast-2a has no c7g.xlarge"),
             ("no such database", {"offers": 0}, "RDS does not offer PostgreSQL 18.7 on db.r7g.large"),
             ("fixed parameter", {"parameters": PARAMETERS[1:]}, "RDS does not let us set log_min_duration_statement"),
             ("bad plan", {"fails": ["stack plan "]}, ""),
@@ -312,7 +312,7 @@ class Up(Scripts):
         os.remove(self.path(f".run/runs/{RUN}.json"))
         earlier(12)
         self.refuses(self.up(), "90% of the budget or more")
-        code, text, _ = self.up(LOAD_TEST_BUDGET_USD="80")
+        code, text, _ = self.up(LOAD_TEST_BUDGET_USD="120")
         self.assertEqual(code, 0, text)
 
     def test_the_limit_is_45_and_not_a_cent_less(self):
@@ -559,9 +559,9 @@ class Cost(unittest.TestCase):
     def test_units_of_time(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as bill:
             for ids, hours, want in [
-                ({"control/m7g.xlarge": 2}, 1.5, 2 * 0.1166 * 1.5),
-                ({"redis/cache.r7g.large": 2}, 1.5, 2 * 0.1792 * 2),  # a started hour is a whole one
-                ({"disk/gp3-gb": 7200}, 1, 7200 * 0.0912 / 720),
+                ({"control/m7g.xlarge": 2}, 1.5, 2 * 0.204 * 1.5),
+                ({"redis/cache.r7g.large": 2}, 1.5, 2 * 0.2104 * 2),  # a started hour is a whole one
+                ({"disk/gp3-gb": 7200}, 1, 7200 * 0.096 / 720),
             ]:
                 with self.subTest(ids):
                     bill.seek(0)

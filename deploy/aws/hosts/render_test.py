@@ -55,7 +55,7 @@ def fleet(servers=6, shards=6, cassandra=3, media=2, chat_workers=2, media_worke
     return {
         "run_id": "r12261530",
         "profile": "pilot",
-        "region": "ap-south-1",
+        "region": "ap-southeast-2",
         "test_range": "10.0.2.0/24",
         "shards": [f"s{i}" for i in range(shards)],
         "hosts": machines,

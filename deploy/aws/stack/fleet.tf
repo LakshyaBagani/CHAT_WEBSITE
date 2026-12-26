@@ -11,7 +11,7 @@ locals {
   }
 
   # pilot: 10,000 users. core: 100,000. climb: 150,000. break250: 250,000 and
-  # then up until something fails; it does not fit into the budget of the others.
+  # then up to 350,000 or until something fails. It needs 196 vCPUs.
   presets = {
     pilot = {
       app_servers  = 6, chat_shards = 6, cassandra_nodes = 3, media_servers = 2
@@ -26,8 +26,8 @@ locals {
       chat_workers = 9, media_workers = 3, media_worker_type = "c7g.2xlarge"
     }
     break250 = {
-      app_servers  = 10, chat_shards = 10, cassandra_nodes = 6, media_servers = 2
-      chat_workers = 16, media_workers = 4, media_worker_type = "c7g.2xlarge"
+      app_servers  = 12, chat_shards = 12, cassandra_nodes = 6, media_servers = 2
+      chat_workers = 18, media_workers = 4, media_worker_type = "c7g.2xlarge"
     }
   }
   preset = local.presets[var.profile]

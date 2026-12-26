@@ -43,6 +43,33 @@ func TestTotals(t *testing.T) {
 	}
 }
 
+// The machines of this profile have room for 360,000 connections and 1,500 calls.
+func TestTheSearchForTheLimitStaysWithinItsMachines(t *testing.T) {
+	for seed := range 50 {
+		line := must(t, Break250, Options{Seed: seed})
+		var users int
+		var sends float64
+		for _, s := range line {
+			if s.Level.Users > 350_000 || s.Level.PairCalls > 1500 {
+				t.Fatalf("seed %d, %s: %+v", seed, s.Name, s.Level)
+			}
+			if s.Wave > 0 || s.Descent {
+				break
+			}
+			if s.Level.Users < users || s.Level.Sends < sends {
+				t.Errorf("%s has less load than the stage before", s.Name)
+			}
+			users, sends = s.Level.Users, s.Level.Sends
+		}
+		if users != 350_000 || sends != 30_000 {
+			t.Errorf("before the waves: %d users and %.0f messages a second", users, sends)
+		}
+		if line.Length() > 3*time.Hour+15*time.Minute {
+			t.Errorf("seed %d takes %v", seed, line.Length())
+		}
+	}
+}
+
 func TestImportantStages(t *testing.T) {
 	line := must(t, Climb, Options{Stretch: true})
 	want := map[string]float64{"burst": 600_000, "extra_burst": 450_000}
