@@ -302,9 +302,13 @@ func (s *Service) Delete(ctx context.Context, c user.Caller, challenge user.Chal
 		return err
 	}
 	now := s.Now()
+	attempt := login.Attempt{Challenge: challenge, Install: install, Code: code}
+	if err := s.Codes.Confirm(ctx, attempt, postgres.DeleteAccount, now); err != nil {
+		return err
+	}
 	// A guess counts even if the caller hangs up while it is checked.
 	err = s.DB.InTx(context.WithoutCancel(ctx), "delete_account", func(ctx context.Context, tx *postgres.Tx) error {
-		sent, err := s.Codes.Check(ctx, tx, login.Attempt{Challenge: challenge, Install: install, Code: code}, postgres.DeleteAccount, now)
+		sent, err := s.Codes.Check(ctx, tx, attempt, postgres.DeleteAccount, now)
 		if err != nil {
 			return err
 		}

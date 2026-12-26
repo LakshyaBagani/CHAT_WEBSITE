@@ -59,3 +59,14 @@ func TestRefusalIs(t *testing.T) {
 		t.Error("another code matches")
 	}
 }
+
+func TestFictional(t *testing.T) {
+	for number, want := range map[string]bool{
+		"+14155550100": true, "+12125550199": true,
+		"+14155550200": false, "+14155551234": false, "+14155560123": false, "+919812345678": false, "+441555501234": false, "+141555501234": false,
+	} {
+		if got := StoredNumber(number).Fictional(); got != want {
+			t.Errorf("Fictional(%s) = %v, want %v", number, got, want)
+		}
+	}
+}

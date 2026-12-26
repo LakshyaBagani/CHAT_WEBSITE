@@ -5,6 +5,7 @@ package user
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -150,6 +151,12 @@ type Number struct{ logging.Phone }
 // StoredNumber wraps a number that was checked before it was stored. Checking it
 // again could refuse it after an update of the numbering rules.
 func StoredNumber(e164 string) Number { return Number{logging.NewPhone(e164)} }
+
+var fictional = regexp.MustCompile(`^\+1[0-9]{3}55501[0-9]{2}$`)
+
+// Fictional tells whether the number is one of those that are kept for films and
+// examples (+1 415 555 0123). Nobody can own one.
+func (n Number) Fictional() bool { return fictional.MatchString(n.Reveal()) }
 
 // ParseNumber accepts a real number in international form (+91...).
 func ParseNumber(text string) (Number, error) {

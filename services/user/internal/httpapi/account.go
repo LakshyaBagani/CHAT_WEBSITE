@@ -136,7 +136,7 @@ func (a *api) requestDeletion(w http.ResponseWriter, r *http.Request, c user.Cal
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, challengeAnswer{sent.Challenge.String(), sent.ExpiresAt.UnixMilli()})
+	writeJSON(w, http.StatusAccepted, newChallengeAnswer(sent))
 	return nil
 }
 

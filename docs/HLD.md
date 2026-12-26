@@ -662,6 +662,8 @@ Users can search message text (in all chats or one chat), contact and group name
 | Phone app | Phone number and SMS OTP. Stays logged in until logout |
 | Website | QR code, or a code typed into the phone app. Logs out after 7 days without use |
 | OTP | Valid for 5 minutes, at most 3 an hour for each number |
+| Sending | Twilio Verify makes, sends and checks the code. The limits in this table stay ours |
+| Demo | Optional. Numbers that nobody can own (+1 xxx 555 01xx) get their code in the app instead of an SMS |
 | Wrong OTP | 3 tries, then a wait of 5 minutes, 1 hour, 12 hours, and 24 hours after that |
 | Who has to wait | The device that is trying, so wrong guesses on one device do not make the real owner wait |
 | New phone | Logs out the old phone. If chats are being moved, this happens after the copy finishes |
@@ -681,6 +683,8 @@ Users can search message text (in all chats or one chat), contact and group name
 **Trade-off.** There is no end-to-end encryption, so the server can read a message while it is stored. Short retention limits how much is exposed. Without an extra PIN, someone with a stolen SIM could take over an account, but would not see its old chats.
 
 **Known limitation.** The limit of 3 OTPs an hour is per phone number. Someone else can use them up, and the owner then cannot log in on a new phone for up to an hour. A phone that is already logged in is not affected. This is accepted for version 1.
+
+**Demo accounts are open.** Anyone can log in with a demo number, so nothing in such an account is private. Demo login is off unless it is switched on.
 
 ### 5.17 Failure handling
 

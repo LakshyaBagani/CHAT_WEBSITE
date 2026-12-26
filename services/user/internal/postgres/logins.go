@@ -24,7 +24,7 @@ type Challenge struct {
 	Number     user.Number
 	Install    user.InstallID
 	Purpose    Purpose
-	CodeHash   []byte
+	CodeHash   []byte // nil while only the SMS provider knows the code
 	WrongTries int
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
@@ -113,6 +113,14 @@ func (t *Tx) LockChallenge(ctx context.Context, id user.ChallengeID, install use
 	}
 	c.Number = user.StoredNumber(phone)
 	return c, nil
+}
+
+// SetCodeHash stores the hash of a code that the SMS provider called right.
+func (t *Tx) SetCodeHash(ctx context.Context, id user.ChallengeID, hash []byte) error {
+	if _, err := t.tx.Exec(ctx, `UPDATE otp_challenges SET code_hash = $2 WHERE id = $1 AND code_hash IS NULL`, id, hash); err != nil {
+		return fmt.Errorf("store code hash: %w", err)
+	}
+	return nil
 }
 
 // CountWrongTry stores one more wrong guess.

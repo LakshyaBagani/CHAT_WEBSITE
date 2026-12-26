@@ -137,13 +137,18 @@ func serve(ctx context.Context) (err error) {
 	defer func() { _ = redis.Close() }()
 
 	admin := t.NewAdmin(db.Ping)
-	var sender login.SMSSender
-	if s.SMSSender == smsDev {
+	codesDeps := login.CodesDeps{DB: db, Demo: s.DemoLogin, Pepper: s.OTPPepper, Metrics: m, Now: time.Now}
+	switch s.SMSSender {
+	case smsDev:
 		outbox := sms.NewDevOutbox(redis, log)
 		admin.Handle("GET /dev/otp", outbox)
-		sender = outbox
-	} else {
-		sender = sms.NewTwilio(sms.TwilioOptions{
+		codesDeps.SMS = outbox
+	case smsVerify:
+		codesDeps.Provider = sms.NewVerify(sms.VerifyOptions{
+			BaseURL: s.VerifyBaseURL, Service: s.VerifyService, APIKey: s.TwilioKey, APISecret: s.TwilioSecret,
+		}, t)
+	default:
+		codesDeps.SMS = sms.NewTwilio(sms.TwilioOptions{
 			BaseURL: s.TwilioBaseURL, AccountSID: s.TwilioAccountSID, AuthToken: s.TwilioAuthToken, From: s.TwilioFrom,
 		}, t)
 	}
@@ -169,7 +174,7 @@ func serve(ctx context.Context) (err error) {
 		return err
 	}
 	acl := account.NewAclSync(db, redis, m, log)
-	codes := login.NewCodes(db, sender, s.OTPPepper, m, time.Now)
+	codes := login.NewCodes(codesDeps)
 	sessions := login.NewSessions(keys, s.RefreshKey)
 	logins := login.NewService(login.Deps{DB: db, Codes: codes, Sessions: sessions, Chat: chatDevices, Acl: acl, Metrics: m, Log: log, Now: time.Now})
 	devices := device.NewService(device.Deps{DB: db, Links: redis, Chat: chatDevices, Sessions: sessions, Now: time.Now})

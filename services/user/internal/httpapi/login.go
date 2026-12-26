@@ -27,6 +27,11 @@ const (
 type challengeAnswer struct {
 	ChallengeID string `json:"challenge_id"`
 	ExpiresAtMS int64  `json:"expires_at_ms"`
+	DemoCode    string `json:"demo_code,omitempty"` // only for fictional numbers
+}
+
+func newChallengeAnswer(s login.Sent) challengeAnswer {
+	return challengeAnswer{ChallengeID: s.Challenge.String(), ExpiresAtMS: s.ExpiresAt.UnixMilli(), DemoCode: s.DemoCode.Reveal()}
 }
 
 func (a *api) requestCode(w http.ResponseWriter, r *http.Request) error {
@@ -49,7 +54,7 @@ func (a *api) requestCode(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusAccepted, challengeAnswer{sent.Challenge.String(), sent.ExpiresAt.UnixMilli()})
+	writeJSON(w, http.StatusAccepted, newChallengeAnswer(sent))
 	return nil
 }
 
