@@ -23,12 +23,11 @@ import (
 const (
 	topicFailed = "failed.chat"
 
-	lanes = 64
-	// maxUnfinished is for all partitions of one consumer together, which is
-	// stricter than the contract.
-	maxUnfinished = 1000
-	maxPoll       = 256
-	maxFetchBytes = 4 << 20 // from each broker
+	// unfinishedPerLane limits the records in work, for all partitions of one
+	// consumer together. 64 lanes have about the 1,000 of the contract.
+	unfinishedPerLane = 16
+	maxPoll           = 256
+	maxFetchBytes     = 4 << 20 // from each broker
 
 	firstWait   = 200 * time.Millisecond
 	longestWait = 30 * time.Second
@@ -60,6 +59,7 @@ type Consumer[T any] struct {
 	client *kgo.Client
 	tel    *telemetry.Telemetry
 	log    *slog.Logger
+	lanes  int
 
 	unfinished chan struct{} // one place for each record that is being handled
 
@@ -69,9 +69,10 @@ type Consumer[T any] struct {
 
 // NewConsumer makes a consumer. It connects in the background, so the server
 // also starts while Kafka is away. Run must be called, and closes the client.
-func NewConsumer[T any](brokers []string, instance string, topic Topic[T], tel *telemetry.Telemetry, log *slog.Logger) (*Consumer[T], error) {
-	c := &Consumer[T]{topic: topic, tel: tel, log: log.With("topic", topic.Name),
-		unfinished: make(chan struct{}, maxUnfinished), partitions: map[int32]*partition{}}
+// lanes is how many records with different keys are handled at the same time.
+func NewConsumer[T any](brokers []string, instance string, lanes int, topic Topic[T], tel *telemetry.Telemetry, log *slog.Logger) (*Consumer[T], error) {
+	c := &Consumer[T]{topic: topic, tel: tel, log: log.With("topic", topic.Name), lanes: lanes,
+		unfinished: make(chan struct{}, lanes*unfinishedPerLane), partitions: map[int32]*partition{}}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ClientID(instance),
@@ -141,9 +142,9 @@ type delivery[T any] struct {
 func (c *Consumer[T]) Run(ctx context.Context) error {
 	defer c.client.CloseAllowingRebalance()
 	var wg sync.WaitGroup
-	queues := make([]chan delivery[T], lanes)
+	queues := make([]chan delivery[T], c.lanes)
 	for i := range queues {
-		queue := make(chan delivery[T], maxUnfinished) // never full
+		queue := make(chan delivery[T], cap(c.unfinished)) // never full
 		queues[i] = queue
 		wg.Go(func() { c.lane(queue) })
 	}
@@ -187,15 +188,15 @@ func (c *Consumer[T]) poll(ctx context.Context, queues []chan delivery[T]) {
 			}
 			// The record counts as unfinished while it waits in the lane.
 			traced, finish := c.tel.StartConsume(p.ctx, r)
-			queues[laneOf(r.Key)] <- delivery[T]{ctx: traced, partition: p, record: r, finish: finish}
+			queues[laneOf(r.Key, c.lanes)] <- delivery[T]{ctx: traced, partition: p, record: r, finish: finish}
 		}
 	}
 }
 
-func laneOf(key []byte) uint32 {
+func laneOf(key []byte, lanes int) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write(key) // never fails
-	return h.Sum32() % lanes
+	return h.Sum32() % uint32(lanes)
 }
 
 func (c *Consumer[T]) begin(r *kgo.Record) *partition {

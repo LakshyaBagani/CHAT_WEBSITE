@@ -256,7 +256,7 @@ Finished tasks are deleted with the next flush (at most 200 ms later), in the sa
 **Copy workers** run in every Chat server, master or slave, as consumers of `chat.copies`:
 
 1. Read the member list from Redis **now**, not when the message was saved. Leave out the sender.
-2. Group the members by shard, and call `Append` on each master, at most 256 items or 1 MB in a call, 16 calls at a time.
+2. Group the members by shard, and call `Append` on each master, at most 256 items or 1 MB in a call, 16 calls at a time (`CHAT_FANOUT_CALLS`).
 3. Items answered with `RETRY`, and failed calls, are tried again. The member list is read again first, so someone removed in the meantime gets nothing.
 4. If a shard has not answered for 60 seconds, the rest goes to `chat.copies.retry` with the missing users, and the partition moves on.
 

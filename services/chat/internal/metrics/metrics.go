@@ -22,6 +22,9 @@ type Metrics struct {
 	CassandraWait  *prometheus.HistogramVec // by result: SlotFree or SlotNone
 	CassandraCalls prometheus.Gauge
 	CassandraLimit prometheus.Gauge
+
+	// FanoutWait shows whether CHAT_FANOUT_CALLS is too low.
+	FanoutWait *prometheus.HistogramVec // by topic
 }
 
 // Results of waiting for one of the slots for calls to Cassandra.
@@ -64,10 +67,14 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "chat_cassandra_calls", Help: "Calls to Cassandra that are running."}),
 		CassandraLimit: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "chat_cassandra_calls_limit", Help: "Calls to Cassandra that can run at the same time."}),
+		FanoutWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "chat_fanout_wait_seconds",
+			Help:    "Time that a call for the entries of other users waited until it could start.",
+			Buckets: fast}, []string{"topic"}),
 	}
 	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.Actors,
 		m.CacheBytes, m.Cache, m.Master, m.Epoch, m.TakeoverSeconds, m.Fenced,
-		m.CassandraWait, m.CassandraCalls, m.CassandraLimit)
+		m.CassandraWait, m.CassandraCalls, m.CassandraLimit, m.FanoutWait)
 	return m
 }
 

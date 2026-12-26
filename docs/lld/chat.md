@@ -128,7 +128,7 @@ Sending is described in [LLD 4.3 and 4.4](../LLD.md#43-saving-a-direct-message-a
 | Shard as master: sweep, hint reader | candidate | mastership is lost or given away |
 | Shard as slave: `Follow` stream | candidate | it becomes master, or shutdown |
 | Actor, and its helper | registry | idle, evicted, mastership lost |
-| Consumers: one poller each, 64 lanes | `main` | shutdown, after the lanes are empty |
+| Consumers: one poller each, `CHAT_EVENT_LANES` lanes | `main` | shutdown, after the lanes are empty |
 
 A mastership has its own `context`. Losing it, or giving it to a server with fewer shards, cancels the context, and the shard waits for all its actors before it can become a candidate again.
 
@@ -150,6 +150,8 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 |---|---|
 | `CHAT_SHARDS` | `s0,s1`: shards this server is a candidate for |
 | `CHAT_CASSANDRA_CALLS` | `128` calls to Cassandra at the same time. Others wait; the wait counts against their time limit |
+| `CHAT_FANOUT_CALLS` | `16` calls to Chat servers at the same time, for each topic, to put copies, ticks and group changes into the logs of others |
+| `CHAT_EVENT_LANES` | `64` records of one topic that are handled at the same time. At most 16 times as many are read ahead |
 | `CHAT_ACTOR_INBOX`, `CHAT_ACTOR_IDLE` | `256`, `5m` |
 | `CHAT_CACHE_BYTES` | `134217728` |
 | `CHAT_FLUSH_DELAY` | `200ms` |
@@ -161,9 +163,9 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 
 ## Metrics
 
-`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`, `chat_cassandra_calls`, `chat_cassandra_calls_limit`, `chat_cassandra_wait_seconds{result}`.
+`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`, `chat_cassandra_calls`, `chat_cassandra_calls_limit`, `chat_cassandra_wait_seconds{result}`, `chat_fanout_wait_seconds{topic}`.
 
-**Is Cassandra slow, or is our own limit too low?** `dependency_duration_seconds{dependency="cassandra"}` has the time of the calls without their wait, and `chat_cassandra_wait_seconds` has only the wait.
+**Is Cassandra slow, or is our own limit too low?** `dependency_duration_seconds{dependency="cassandra"}` has the time of the calls without their wait, and `chat_cassandra_wait_seconds` has only the wait. `chat_fanout_wait_seconds` says the same about `CHAT_FANOUT_CALLS`.
 
 | Wait | Time of the calls | Reason |
 |---|---|---|

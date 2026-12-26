@@ -175,7 +175,7 @@ func serve(ctx context.Context) (err error) {
 	metrics.WatchTasks(tel.Registry, func() (int, float64) { return waitingTasks(shards, time.Now()) })
 	router := cluster.NewRouter(s.Advertise, parts, watcher, peers, tel.TraceHeaders)
 
-	consumers, err := newConsumers(s, router, checker, producer, tel, log)
+	consumers, err := newConsumers(s, router, checker, producer, m, tel, log)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func closeAll(consumers []consumer) {
 
 // newConsumers makes one consumer for each topic.
 func newConsumers(s settings, router *cluster.Router, checker *access.Checker, producer events.Producer,
-	tel *telemetry.Telemetry, log *slog.Logger,
+	m *metrics.Metrics, tel *telemetry.Telemetry, log *slog.Logger,
 ) (all []consumer, err error) {
 	add := func(c consumer, newErr error) {
 		if newErr != nil {
@@ -250,12 +250,13 @@ func newConsumers(s settings, router *cluster.Router, checker *access.Checker, p
 		}
 		all = append(all, c)
 	}
-	brokers, instance := s.KafkaBrokers, s.Instance
-	add(events.NewConsumer(brokers, instance, events.Copies(router, checker, producer, tel, log), tel, log))
-	add(events.NewConsumer(brokers, instance, events.CopyRetries(router, checker, tel, log), tel, log))
-	add(events.NewConsumer(brokers, instance, events.Receipts(router, log), tel, log))
-	add(events.NewConsumer(brokers, instance, events.Users(router), tel, log))
-	add(events.NewConsumer(brokers, instance, events.Groups(router, checker, log), tel, log))
+	brokers, instance, lanes := s.KafkaBrokers, s.Instance, s.EventLanes
+	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Metrics: m, Log: log}
+	add(events.NewConsumer(brokers, instance, lanes, events.Copies(fanout, producer, tel), tel, log))
+	add(events.NewConsumer(brokers, instance, lanes, events.CopyRetries(fanout, tel), tel, log))
+	add(events.NewConsumer(brokers, instance, lanes, events.Receipts(fanout), tel, log))
+	add(events.NewConsumer(brokers, instance, lanes, events.Users(router), tel, log))
+	add(events.NewConsumer(brokers, instance, lanes, events.Groups(fanout), tel, log))
 	if err != nil {
 		closeAll(all)
 		return nil, err

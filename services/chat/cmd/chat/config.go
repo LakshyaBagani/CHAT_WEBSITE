@@ -37,6 +37,8 @@ type settings struct {
 	GroupAddr     string         `env:"GROUP_ADDR" default:"dns:///group:9090"`
 
 	CassandraCalls int `env:"CHAT_CASSANDRA_CALLS" default:"128"`
+	FanoutCalls    int `env:"CHAT_FANOUT_CALLS" default:"16"`
+	EventLanes     int `env:"CHAT_EVENT_LANES" default:"64"`
 
 	Shards     []string      `env:"CHAT_SHARDS" default:"s0,s1"`
 	Inbox      int           `env:"CHAT_ACTOR_INBOX" default:"256"`
@@ -57,6 +59,8 @@ func (s *settings) check() error {
 		ok   bool
 	}{
 		{"CHAT_CASSANDRA_CALLS", s.CassandraCalls > 0},
+		{"CHAT_FANOUT_CALLS", s.FanoutCalls > 0},
+		{"CHAT_EVENT_LANES", s.EventLanes > 0},
 		{"CHAT_ACTOR_INBOX", s.Inbox > 0},
 		{"CHAT_ACTOR_IDLE", s.Idle > 0},
 		{"CHAT_CACHE_BYTES", s.CacheBytes > 0},

@@ -20,7 +20,7 @@ func TestReadsFromAllBrokersAtOnce(t *testing.T) {
 	}
 	defer kafka.Close()
 	handled := make(chan string, 10)
-	c, err := NewConsumer(kafka.ListenAddrs(), "test", Topic[string]{
+	c, err := NewConsumer(kafka.ListenAddrs(), "test", 64, Topic[string]{
 		Name: topicName, Group: "test",
 		Decode: func(value []byte) (string, error) { return string(value), nil },
 		Handle: func(_ context.Context, events []string) error {
