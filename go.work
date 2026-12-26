@@ -12,4 +12,5 @@ use (
 	./services/user
 	./shared
 	./test/e2e
+	./test/load
 )

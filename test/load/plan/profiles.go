@@ -1,0 +1,205 @@
+package plan
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+// Options choose the optional parts of a profile.
+type Options struct {
+	Stretch   bool `json:"stretch"`   // more messages at 150,000 users
+	Skew      bool `json:"skew"`      // busy users and groups
+	Reconnect bool `json:"reconnect"` // 10,000 phones lose the connection
+	Pause     bool `json:"pause"`     // an operator pauses a Chat master
+	Break     bool `json:"break"`     // sudden waves that grow until something fails
+	Seed      int  `json:"seed"`      // of the waves: the same seed gives the same waves
+}
+
+// Names of the profiles. deploy/aws has machines for those that need them, with
+// the same names.
+const (
+	Pair     = "pair"     // only the first two users
+	Small    = "small"    // some hundred users in a few minutes, for a laptop
+	Pilot    = "pilot"    // 10,000 users, and then the message limit at that size
+	Core     = "core"     // 100,000 users
+	Climb    = "climb"    // the same, and then 150,000
+	Break250 = "break250" // 250,000 users, and then waves until something fails
+)
+
+// Profiles are all names.
+var Profiles = []string{Pair, Small, Pilot, Core, Climb, Break250}
+
+const minute = time.Minute
+
+func users(n int, ramp, hold time.Duration) Stage {
+	return Stage{Name: fmt.Sprintf("users_%d", n), Ramp: ramp, Hold: hold, Level: Level{Users: n, Senders: n / 5, Sends: float64(n) / 50, PairCalls: n / 200}}
+}
+
+func start() Timeline {
+	return Timeline{
+		{Name: "pair", Hold: 4 * minute, Level: Level{Users: 2, Senders: 2, Sends: Probe}},
+		{Name: "users_10", Ramp: minute, Hold: 2 * minute, Level: Level{Users: 10, Senders: 5, Sends: 0.5, PairCalls: 2}},
+		{Name: "users_50", Ramp: minute, Hold: 2 * minute, Level: Level{Users: 50, Senders: 10, Sends: 1, PairCalls: 2}},
+		{Name: "users_100", Ramp: minute, Hold: 2 * minute, Level: Level{Users: 100, Senders: 20, Sends: 2, PairCalls: 2}},
+		{Name: "users_500", Ramp: minute, Hold: 3 * minute, Level: Level{Users: 500, Senders: 100, Sends: 10, PairCalls: 3}},
+		users(1000, minute, 3*minute),
+		users(2000, minute, 3*minute),
+		users(5000, minute, 3*minute),
+		users(10000, minute, 5*minute),
+	}
+}
+
+func last() Stage {
+	return Stage{Name: "pair_again", Ramp: minute, Hold: 2 * minute, Descent: true, Level: Level{Users: 2, Senders: 2, Sends: Probe}}
+}
+
+// New builds a profile.
+func New(name string, o Options) (Timeline, error) {
+	big := name == Core || name == Climb
+	if extra := (Options{Break: o.Break, Seed: o.Seed}); !big && o != extra || name == Pair && o.Break || name == Core && o.Stretch {
+		return nil, fmt.Errorf("the profile %s has no such optional part", name)
+	}
+	var t Timeline
+	switch name {
+	case Pilot:
+		t = pilot()
+		if o.Break {
+			from := Level{Users: 10000, Sends: 1500, PairCalls: 50}
+			t = append(t, Waves(o.Seed, from, Level{Users: 10000, Sends: 7500, PairCalls: 100}, 15*minute)...)
+		}
+	case Core, Climb:
+		t = full(o, name == Climb)
+	case Pair:
+		t = start()[:1]
+	case Small:
+		t = small()
+		if o.Break {
+			from := Level{Users: 300, Sends: 10, PairCalls: 3}
+			waves := Waves(o.Seed, from, Level{Users: 400, Sends: 200, PairCalls: 5}, 8*minute)
+			t = slices.Insert(t, slices.IndexFunc(t, func(s Stage) bool { return s.Descent }), waves...)
+		}
+	case Break250:
+		t = limit(o)
+	default:
+		return nil, fmt.Errorf("unknown profile %q, use one of %v", name, Profiles)
+	}
+	return t, t.Check()
+}
+
+// pilot ends with the test of the message limit: the same database servers as in
+// the full run, but few users.
+func pilot() Timeline {
+	t := start()
+	t[len(t)-1].Level.GroupRooms = 1
+	for _, sends := range []int{1000, 2000, 3000, 5000} {
+		t = append(t, Stage{Name: fmt.Sprintf("sends_%d", sends), Ramp: minute, Hold: 4 * minute, Level: Level{Users: 10000, Senders: 10000, Sends: float64(sends), PairCalls: 50, GroupRooms: 1}})
+	}
+	return t
+}
+
+func full(o Options, climb bool) Timeline {
+	t := start()
+	for _, n := range []int{25000, 50000, 75000} {
+		t = append(t, users(n, 2*minute, 5*minute))
+	}
+	t = append(t, users(100000, 2*minute, 10*minute))
+	at100 := func(name string, senders, sends int, ramp, hold time.Duration) Stage {
+		return Stage{Name: name, Ramp: ramp, Hold: hold, Level: Level{Users: 100000, Senders: senders, Sends: float64(sends), PairCalls: 1000, GroupRooms: 10}}
+	}
+	burst := at100("burst", 50000, 10000, 0, minute)
+	recovery := at100("recover", 20000, 2000, 0, 10*minute)
+	burst.Chained, recovery.Chained = true, true
+	burst.Check, recovery.Check = CheckNone, CheckLate
+	again := users(100000, minute, 5*minute)
+	again.Name = "steady_again"
+	t = append(t,
+		at100("calls", 20000, 2000, 2*minute, 5*minute),
+		at100("sends_3000", 30000, 3000, minute, 5*minute),
+		at100("sends_4000", 40000, 4000, minute, 5*minute),
+		at100("peak", 50000, 5000, minute, 30*minute),
+		burst, recovery, again,
+	)
+	if climb {
+		for n := 110000; n <= 150000; n += 10000 {
+			t = append(t, users(n, 2*minute, 5*minute))
+		}
+	}
+	if o.Stretch {
+		at150 := func(name string, senders, sends, calls int, ramp, hold time.Duration) Stage {
+			return Stage{Name: name, Ramp: ramp, Hold: hold, Level: Level{Users: 150000, Senders: senders, Sends: float64(sends), PairCalls: calls}}
+		}
+		burst := at150("extra_burst", 75000, 15000, 1000, 0, 30*time.Second)
+		recovery := at150("extra_recover", 30000, 3000, 750, 0, 5*minute+30*time.Second)
+		burst.Chained, recovery.Chained = true, true
+		burst.Check, recovery.Check = CheckNone, CheckLate
+		t = append(t, at150("extra_5000", 50000, 5000, 1000, 2*minute, 5*minute), at150("extra_7500", 75000, 7500, 1000, 2*minute, 5*minute), burst, recovery)
+	}
+	if o.Break {
+		from := Level{Users: t.Peak().Users, Sends: 5000, PairCalls: 500}
+		t = append(t, Waves(o.Seed, from, Level{Users: from.Users, Sends: 40000, PairCalls: 1000}, 20*minute)...)
+	}
+	down := users(50000, 4*minute, 0)
+	down.Name, down.Descent = "down_50000", true
+	t = append(t, down)
+	for _, d := range []struct {
+		on    bool
+		drill Drill
+	}{{o.Skew, Skew}, {o.Reconnect, Reconnect}, {o.Pause, Pause}} {
+		if d.on {
+			s := users(50000, 0, 10*minute)
+			s.Name, s.Drill, s.Descent = string(d.drill), d.drill, true
+			if d.drill != Skew {
+				s.Check = CheckLate
+			}
+			t = append(t, s)
+		}
+	}
+	down = users(10000, 3*minute, 0)
+	down.Name, down.Descent = "down_10000", true
+	return append(t, down, last())
+}
+
+// limit is the search for the size at which the backend fails. The accounts and
+// the workers must be enough for its ceiling.
+func limit(o Options) Timeline {
+	t := start()
+	for _, n := range []int{25000, 50000, 75000, 100000, 150000, 200000, 250000} {
+		t = append(t, users(n, 2*minute, 5*minute))
+	}
+	busy := users(250000, 2*minute, 10*minute)
+	busy.Name, busy.Level.Senders, busy.Level.Sends, busy.Level.PairCalls = "sends_12500", 125000, 12500, 1000
+	t = append(t, busy)
+	t = append(t, Waves(o.Seed, busy.Level, Level{Users: 400000, Sends: 100000, PairCalls: 1500}, 60*minute)...)
+	down := users(50000, 5*minute, 0)
+	down.Name, down.Descent = "down_50000", true
+	return append(t, down, last())
+}
+
+// small goes through everything that the full run has, in a size for a laptop.
+func small() Timeline {
+	at := func(name string, n int, senders int, sends float64, calls, rooms int, ramp, hold time.Duration) Stage {
+		return Stage{Name: name, Ramp: ramp, Hold: hold, Level: Level{Users: n, Senders: senders, Sends: sends, PairCalls: calls, GroupRooms: rooms}}
+	}
+	burst, recovery := at("burst", 300, 150, 40, 3, 1, 0, 15*time.Second), at("recover", 300, 60, 6, 3, 1, 0, 45*time.Second)
+	burst.Chained, recovery.Chained = true, true
+	burst.Check, recovery.Check = CheckNone, CheckLate
+	skew, reconnect := at("skew", 300, 60, 10, 2, 0, 0, 100*time.Second), at("reconnect", 300, 60, 6, 2, 0, 0, time.Minute)
+	skew.Drill, skew.Descent, reconnect.Drill, reconnect.Descent, reconnect.Check = Skew, true, Reconnect, true, CheckLate
+	end := last()
+	end.Ramp, end.Hold = 20*time.Second, 20*time.Second
+	return Timeline{
+		start()[0],
+		at("users_10", 10, 5, 0.5, 2, 0, 10*time.Second, 30*time.Second),
+		at("users_100", 100, 20, 2, 2, 0, 20*time.Second, 40*time.Second),
+		at("users_300", 300, 60, 6, 3, 0, 30*time.Second, time.Minute),
+		at("calls", 300, 60, 6, 5, 1, 15*time.Second, time.Minute),
+		at("sends_20", 300, 100, 20, 3, 1, 15*time.Second, time.Minute),
+		burst, recovery, skew, reconnect, end,
+	}
+}
+
+// Without returns the timeline without the stages of these names.
+func (t Timeline) Without(names ...string) Timeline {
+	return slices.DeleteFunc(t.Clone(), func(s Stage) bool { return slices.Contains(names, s.Name) })
+}

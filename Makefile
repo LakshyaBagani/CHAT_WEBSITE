@@ -60,7 +60,7 @@ obs-down: dev-secrets ## Stop them; their data stays
 	$(COMPOSE) --profile observability rm --stop --force $(OBSERVABILITY)
 
 ##
-.PHONY: fmt lint test test-integration e2e e2e-chaos tidy
+.PHONY: fmt lint test test-integration e2e e2e-chaos load tidy
 fmt: ## Format the Go code
 	@gofmt -w $(MODULES) deploy/image
 
@@ -88,6 +88,9 @@ e2e-chaos: ## The same while containers are killed, stopped and paused
 	docker ps --quiet --filter label=com.docker.compose.project=chatapp --filter status=paused | xargs docker unpause; \
 	$(WAIT) 60 || { $(COMPOSE) up --detach --no-recreate && $(WAIT); }; \
 	exit $$code
+
+load: ## Play 2 users against it for 5 minutes; more: make load p="small -break"
+	@test/load/local.sh $(or $(p),pair)
 
 tidy: ## Tidy the go.mod files
 	@for dir in $(MODULES); do (cd "$$dir" && GOWORK=off go mod tidy) || exit 1; done

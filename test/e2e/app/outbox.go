@@ -34,6 +34,10 @@ type Outgoing struct {
 	done      chan struct{}
 }
 
+// Prev is the message before this one in the chain, or "". It can change until
+// the message is saved.
+func (o *Outgoing) Prev() string { return o.prev }
+
 // Done is closed when the message has its final answer.
 func (o *Outgoing) Done() <-chan struct{} { return o.done }
 
@@ -217,6 +221,10 @@ func (o *Outbox) Failed(id, code string, retry bool, after time.Duration, now ti
 	o.landed(m)
 	m.notBefore = now.Add(max(after, retryWait(m.Tries)))
 }
+
+// Contradictions is how often an answer of the server did not fit to an earlier
+// one.
+func (o *Outbox) Contradictions() int { return len(o.complaints) }
 
 // Waiting is how many messages have no final answer.
 func (o *Outbox) Waiting() int { return len(o.byID) }
