@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
@@ -129,7 +132,12 @@ func start(t testing.TB, image, port string, opts ...testcontainers.ContainerCus
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), startWithin+time.Minute) // plus the download
 	defer cancel()
-	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(port)}, opts...)
+	// Only on 127.0.0.1: on all addresses, the random port is often one that a
+	// connection of a browser already uses, and then Docker gives up.
+	local := func(c *container.HostConfig) {
+		c.PortBindings = network.PortMap{network.MustParsePort(port): {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}}
+	}
+	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(port), testcontainers.WithHostConfigModifier(local)}, opts...)
 	c, err := testcontainers.Run(ctx, image, opts...)
 	testcontainers.CleanupContainer(t, c) // before the check: a failed start can leave a container
 	if err != nil {
