@@ -24,7 +24,9 @@ const (
 	storageImage   = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372"
 )
 
-const startWithin = 3 * time.Minute // Cassandra needs about one
+// startWithin is for each container; Cassandra needs about one minute. The wait
+// strategies need it too: without their own limit they give up after a minute.
+const startWithin = 3 * time.Minute
 
 // Postgres starts PostgreSQL and returns the address of an empty database.
 func Postgres(t testing.TB) (dsn string) {
@@ -33,19 +35,10 @@ func Postgres(t testing.TB) (dsn string) {
 		testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": "test", "POSTGRES_DB": "test"}),
 		// The image starts the server twice; the first one accepts no TCP.
 		testcontainers.WithWaitStrategyAndDeadline(startWithin,
-			wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
-			wait.ForListeningPort("5432/tcp")),
+			wait.ForLog("database system is ready to accept connections").WithOccurrence(2).WithStartupTimeout(startWithin),
+			wait.ForListeningPort("5432/tcp").WithStartupTimeout(startWithin)),
 	)
 	return "postgres://postgres:test@" + addr + "/test?sslmode=disable"
-}
-
-// Redis starts Redis without a password and returns host:port.
-func Redis(t testing.TB) (addr string) {
-	t.Helper()
-	return start(t, redisImage, "6379/tcp",
-		testcontainers.WithCmd("redis-server", "--save", "", "--appendonly", "no"),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Ready to accept connections")),
-	)
 }
 
 // Cassandra starts one Cassandra node and returns host:port. It has no
@@ -54,7 +47,7 @@ func Cassandra(t testing.TB) (addr string) {
 	t.Helper()
 	return start(t, cassandraImage, "9042/tcp",
 		testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": "512M", "HEAP_NEWSIZE": "128M"}),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients")),
+		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients").WithStartupTimeout(startWithin)),
 	)
 }
 
@@ -66,7 +59,7 @@ func ZooKeeper(t testing.TB) (addr string) {
 		testcontainers.WithEnv(map[string]string{"ZOO_TICK_TIME": "500", "JVMFLAGS": "-Xmx128m"}),
 		// Its last line at the start. Between "binding to port" and this one it
 		// still refuses clients.
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("ZooKeeper audit is")),
+		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("ZooKeeper audit is").WithStartupTimeout(startWithin)),
 	)
 }
 
@@ -84,7 +77,8 @@ func ObjectStorage(t testing.TB) Storage {
 	s.Endpoint = start(t, storageImage, "9000/tcp",
 		testcontainers.WithEnv(map[string]string{"MINIO_ROOT_USER": s.AccessKey, "MINIO_ROOT_PASSWORD": s.SecretKey}),
 		testcontainers.WithCmd("server", "/data"),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForHTTP("/minio/health/ready").WithPort("9000/tcp")),
+		// /minio/health/ready answers a moment before the storage does.
+		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForHTTP("/minio/health/cluster").WithPort("9000/tcp").WithStartupTimeout(startWithin)),
 	)
 	return s
 }
@@ -123,29 +117,44 @@ func Kafka(t testing.TB) (broker string) {
 			"KAFKA_HEAP_OPTS":                                "-Xmx384m",
 		}),
 		testcontainers.WithLifecycleHooks(configure),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Kafka Server started")),
+		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Kafka Server started").WithStartupTimeout(startWithin)),
 	)
 }
 
 // start runs an image until the test ends and returns the host address of port.
 func start(t testing.TB, image, port string, opts ...testcontainers.ContainerCustomizer) string {
 	t.Helper()
+	return address(t, run(t, image, []string{port}, opts...), port)
+}
+
+// run runs an image until the test ends.
+func run(t testing.TB, image string, ports []string, opts ...testcontainers.ContainerCustomizer) testcontainers.Container {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), startWithin+time.Minute) // plus the download
 	defer cancel()
 	// Only on 127.0.0.1: on all addresses, the random port is often one that a
 	// connection of a browser already uses, and then Docker gives up.
 	local := func(c *container.HostConfig) {
-		c.PortBindings = network.PortMap{network.MustParsePort(port): {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}}
+		c.PortBindings = network.PortMap{}
+		for _, port := range ports {
+			c.PortBindings[network.MustParsePort(port)] = []network.PortBinding{{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}
+		}
 	}
-	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(port), testcontainers.WithHostConfigModifier(local)}, opts...)
+	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(ports...), testcontainers.WithHostConfigModifier(local)}, opts...)
 	c, err := testcontainers.Run(ctx, image, opts...)
 	testcontainers.CleanupContainer(t, c) // before the check: a failed start can leave a container
 	if err != nil {
 		t.Fatalf("start %s: %v", image, err)
 	}
-	addr, err := hostPort(ctx, c, port)
+	return c
+}
+
+// address returns the host address of a port of a container.
+func address(t testing.TB, c testcontainers.Container, port string) string {
+	t.Helper()
+	addr, err := hostPort(t.Context(), c, port)
 	if err != nil {
-		t.Fatalf("address of %s: %v", image, err)
+		t.Fatal(err)
 	}
 	return addr
 }

@@ -14,6 +14,7 @@ const refreshEvery = 30 * time.Second
 
 type settings struct {
 	config.Common
+	RedisTLS       config.RedisTLS
 	KafkaBrokers   []string       `env:"KAFKA_BROKERS"`
 	RedisAddr      string         `env:"REDIS_ADDR"`
 	RedisPassword  logging.Secret `env:"REDIS_PASSWORD" default:""`

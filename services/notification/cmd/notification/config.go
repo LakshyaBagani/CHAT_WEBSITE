@@ -10,6 +10,7 @@ import (
 
 type settings struct {
 	config.Common
+	RedisTLS config.RedisTLS
 
 	PostgresDSN   logging.Secret `env:"POSTGRES_DSN"`
 	RedisAddr     string         `env:"REDIS_ADDR"`

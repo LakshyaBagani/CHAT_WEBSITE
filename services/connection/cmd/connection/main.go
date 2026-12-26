@@ -82,7 +82,11 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 	watcher := shardroute.NewWatcher(zoo, log)
 	masters := clients.NewMasters(watcher)
 
-	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), tel.Dependency, tel.SetBreaker)
+	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
+	if err != nil {
+		return err
+	}
+	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), redisTLS, tel.Dependency, tel.SetBreaker)
 	defer store.Close()
 	chat := clients.NewChat(masters, tel.SetBreaker, tel.DialOptions("chat")...)
 	defer chat.Close()

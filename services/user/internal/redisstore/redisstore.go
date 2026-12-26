@@ -5,6 +5,7 @@ package redisstore
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"time"
@@ -20,6 +21,11 @@ const (
 	tryLimit  = 100 * time.Millisecond
 	callLimit = 500 * time.Millisecond // both tries, and connecting
 	maxConns  = 64
+
+	// dialLimit is longer than a call waits. The pool goes on without the call
+	// and keeps the connection for the next one. A shorter limit would make a
+	// Redis that is busy with TLS handshakes start them again and again.
+	dialLimit = time.Second
 )
 
 // ErrNotFound means that the key does not exist (any more).
@@ -29,6 +35,7 @@ var ErrNotFound = errors.New("not found")
 type Options struct {
 	Addr     string
 	Password logging.Secret
+	TLS      *tls.Config // nil: without TLS
 	// WaitReplicas is how many standbys must have a block before it counts.
 	WaitReplicas int
 }
@@ -45,8 +52,8 @@ type Store struct {
 func Open(o Options, t *telemetry.Telemetry) *Store {
 	return &Store{
 		client: redis.NewClient(&redis.Options{
-			Addr: o.Addr, Password: o.Password.Reveal(),
-			DialTimeout: tryLimit, ReadTimeout: tryLimit, WriteTimeout: tryLimit, PoolTimeout: tryLimit,
+			Addr: o.Addr, Password: o.Password.Reveal(), TLSConfig: o.TLS,
+			DialTimeout: dialLimit, DialerRetries: 1, ReadTimeout: tryLimit, WriteTimeout: tryLimit, PoolTimeout: tryLimit,
 			PoolSize: maxConns, MaxRetries: 1, ContextTimeoutEnabled: true,
 		}),
 		waitReplicas: o.WaitReplicas,

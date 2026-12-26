@@ -134,7 +134,11 @@ func serve(ctx context.Context) (err error) {
 	}
 	defer db.Close()
 	relay = events.NewRelay(db, kafka, t, log)
-	redis := redisstore.Open(redisstore.Options{Addr: s.RedisAddr, Password: s.RedisPassword, WaitReplicas: s.WaitReplicas}, t)
+	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
+	if err != nil {
+		return err
+	}
+	redis := redisstore.Open(redisstore.Options{Addr: s.RedisAddr, Password: s.RedisPassword, TLS: redisTLS, WaitReplicas: s.WaitReplicas}, t)
 	defer func() { _ = redis.Close() }()
 
 	admin := t.NewAdmin(db.Ping)

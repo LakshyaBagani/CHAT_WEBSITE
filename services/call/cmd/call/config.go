@@ -16,6 +16,7 @@ const maxPeople = 32 // the most that the design allows in one group call
 
 type settings struct {
 	config.Common
+	RedisTLS       config.RedisTLS
 	KafkaBrokers   []string       `env:"KAFKA_BROKERS"`
 	RedisAddr      string         `env:"REDIS_ADDR"`
 	RedisPassword  logging.Secret `env:"REDIS_PASSWORD" default:""`

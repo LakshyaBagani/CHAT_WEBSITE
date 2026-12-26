@@ -4,6 +4,7 @@ package redisstore
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -22,12 +23,18 @@ const (
 	maxTries  = 2
 	callLimit = 400 * time.Millisecond // both tries, and connecting
 	maxConns  = 64
+
+	// dialLimit is longer than a call waits. The pool goes on without the call
+	// and keeps the connection for the next one. A shorter limit would make a
+	// Redis that is busy with TLS handshakes start them again and again.
+	dialLimit = time.Second
 )
 
 // Options say where Redis is.
 type Options struct {
 	Addr     string
 	Password logging.Secret
+	TLS      *tls.Config // nil: without TLS
 }
 
 // Store is a pool of connections to Redis.
@@ -41,8 +48,8 @@ type Store struct {
 func Open(o Options, t *telemetry.Telemetry) *Store {
 	return &Store{
 		client: redis.NewClient(&redis.Options{
-			Addr: o.Addr, Password: o.Password.Reveal(),
-			DialTimeout: tryLimit, ReadTimeout: tryLimit, WriteTimeout: tryLimit, PoolTimeout: tryLimit,
+			Addr: o.Addr, Password: o.Password.Reveal(), TLSConfig: o.TLS,
+			DialTimeout: dialLimit, DialerRetries: 1, ReadTimeout: tryLimit, WriteTimeout: tryLimit, PoolTimeout: tryLimit,
 			PoolSize: maxConns, MaxRetries: -1, // call repeats
 			ContextTimeoutEnabled: true,
 		}),

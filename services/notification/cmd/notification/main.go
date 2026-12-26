@@ -108,7 +108,11 @@ func serve(ctx context.Context) (err error) {
 		return err
 	}
 	defer db.Close()
-	redis := redisstore.Open(redisstore.Options{Addr: s.RedisAddr, Password: s.RedisPassword}, t)
+	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
+	if err != nil {
+		return err
+	}
+	redis := redisstore.Open(redisstore.Options{Addr: s.RedisAddr, Password: s.RedisPassword, TLS: redisTLS}, t)
 	defer func() { _ = redis.Close() }()
 	userConn, err := dial("user", s.UserAddr, t)
 	if err != nil {

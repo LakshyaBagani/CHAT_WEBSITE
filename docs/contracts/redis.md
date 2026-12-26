@@ -4,6 +4,18 @@ One Redis with a standby. Eviction policy `volatile-lru`: only keys with a TTL c
 
 Redis runs **without persistence** (`save ""`, `appendonly no`). An empty Redis is safe, because entries are loaded from PostgreSQL. A restart with old data from disk is not: it could bring back a member whose removal was already confirmed.
 
+## Connecting
+
+| Setting | Meaning |
+|---|---|
+| `REDIS_ADDR`, `REDIS_PASSWORD` | `host:port` and the password |
+| `REDIS_TLS` | `true`: every connection uses TLS 1.2 or later. The default is `false`, for the local setup |
+| `REDIS_CA_FILE` | Only for a private CA: a PEM file with its certificate. The CAs of the system stay trusted. It is an error without `REDIS_TLS=true` |
+
+With TLS, the certificate must have the host of `REDIS_ADDR` as a name and be signed by a trusted CA. No setting turns this check off. AWS ElastiCache accepts a password only with TLS; its certificates come from a CA that the system knows.
+
+## Keys
+
 **Only the writer in this table changes a key.** Other services read only the keys that name them as readers.
 
 | Key | Type | Content | Writer | Readers | TTL |

@@ -354,6 +354,7 @@ Never use ids as labels. Service documents list the extra metrics.
 | FCM, APNs, SMS | 5 s | 3; SMS 1 | Tag or `apns-id`; a second SMS would cost money and confuse |
 
 - **Wait between tries:** 50 ms, doubling, at most 1 s, half of it random. Only `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `RESOURCE_EXHAUSTED` are tried again. Only the direct caller retries, never two layers.
+- **Connecting to Redis** may take 1 s, which is longer than a command waits. The pool goes on without the command and keeps the connection for the next one. So a Redis that is busy with many TLS handshakes does not have to start them again.
 - **Breaker** (`sony/gobreaker`): one per dependency, and one per shard in Connection. It opens after 5 failures in a row, for 5 seconds, then lets one call through.
 - **Separate limits:** each client has its own number of concurrent calls: 256 for gRPC, 64 for Redis, 128 for Cassandra (`CHAT_CASSANDRA_CALLS`), 20 connections for PostgreSQL.
 - **Full queues:** see each service. In short: messages wait on the phone, a slow device is disconnected, typing and presence are dropped.
@@ -376,6 +377,7 @@ Environment variables only, read once in `main` by `shared/config` into a struct
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | all | `http://otel-collector:4317`; empty turns export off |
 | `KAFKA_BROKERS` | all | `kafka:9092` |
 | `REDIS_ADDR`, `REDIS_PASSWORD` | all but Media | `redis:6379` |
+| `REDIS_TLS`, `REDIS_CA_FILE` | all but Media | `false`, empty: see [Connecting](contracts/redis.md#connecting) |
 | `REDIS_WAIT_REPLICAS` | User, Group | `0` |
 | `POSTGRES_DSN` | User, Group, Media, Notification | its own database and login |
 | `CASSANDRA_HOSTS`, `CASSANDRA_KEYSPACE` | Chat | `cassandra:9042`, `chat` |

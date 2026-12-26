@@ -5,6 +5,7 @@ package redis
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"time"
@@ -34,11 +35,12 @@ type Client struct {
 	measure Dependency
 }
 
-// New makes a client. It does not connect yet.
-func New(addr, password string, measure Dependency, setBreaker func(string, bool)) *Client {
+// New makes a client. It does not connect yet. tlsConfig is nil for a Redis
+// without TLS.
+func New(addr, password string, tlsConfig *tls.Config, measure Dependency, setBreaker func(string, bool)) *Client {
 	return &Client{
 		rdb: redis.NewClient(&redis.Options{
-			Addr: addr, Password: password,
+			Addr: addr, Password: password, TLSConfig: tlsConfig,
 			PoolSize:              poolSize,
 			MaxRetries:            -1, // repeated here
 			DialerRetries:         1,

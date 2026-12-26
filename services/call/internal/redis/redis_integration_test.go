@@ -4,6 +4,7 @@ package redis_test
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -23,7 +24,7 @@ func unmeasured(context.Context, string, string) func(error) { return func(error
 func TestRedis(t *testing.T) {
 	t.Parallel()
 	addr := testkit.Redis(t)
-	client := redis.New(addr, "", unmeasured, func(string, bool) {})
+	client := redis.New(addr, "", nil, unmeasured, func(string, bool) {})
 	raw := goredis.NewClient(&goredis.Options{Addr: addr})
 	t.Cleanup(func() { _, _ = client.Close(), raw.Close() })
 	store, ctx := redis.NewStore(client), t.Context()
@@ -45,7 +46,8 @@ func TestRedis(t *testing.T) {
 			t.Errorf("fields %v", got)
 		}
 		for _, k := range []string{key, groupKey} {
-			if ttl := raw.PTTL(ctx, k).Val(); ttl < 12*time.Hour-time.Minute || ttl > 12*time.Hour {
+			// The clock of Docker's machine can be a little behind.
+			if ttl := raw.PTTL(ctx, k).Val(); ttl < 12*time.Hour-time.Minute || ttl > 12*time.Hour+time.Second {
 				t.Errorf("%s ends in %v", k, ttl)
 			}
 		}
@@ -92,11 +94,20 @@ func TestRedis(t *testing.T) {
 	})
 }
 
+func TestTLS(t *testing.T) {
+	t.Parallel()
+	testkit.CheckRedisTLS(t, func(ctx context.Context, addr, password string, tlsConfig *tls.Config) error {
+		client := redis.New(addr, password, tlsConfig, unmeasured, func(string, bool) {})
+		defer client.Close()
+		return client.Ping(ctx)
+	})
+}
+
 func TestRedisAway(t *testing.T) {
 	t.Parallel()
 	const password = "pw-7f3k-not-for-logs"
 	var opened atomic.Bool
-	client := redis.New("127.0.0.1:1", password, unmeasured, func(_ string, open bool) { opened.Store(open) })
+	client := redis.New("127.0.0.1:1", password, nil, unmeasured, func(_ string, open bool) { opened.Store(open) })
 	defer client.Close()
 	for range 5 {
 		_, err := redis.NewStore(client).Load(t.Context(), calltest.NewCall())
