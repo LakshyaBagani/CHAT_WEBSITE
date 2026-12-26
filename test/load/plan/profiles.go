@@ -161,18 +161,21 @@ func full(o Options, climb bool) Timeline {
 }
 
 // limit is the search for the size at which the backend fails: more users, then
-// more messages, then waves. Its machines take 360,000 connections, so more users
+// more messages, then waves. All of it grows exponentially, from two users on. Its machines take 360,000 connections, so more users
 // than its ceiling would only show the limit of the settings.
 func limit(o Options) Timeline {
 	const mostCalls = 1500 // what the workers that call were sized for
 	t := start()
-	for _, n := range []int{25000, 50000, 75000, 100000, 150000, 200000, 250000, 300000, 350000} {
-		t = append(t, users(n, 2*minute, 5*minute))
+	for _, n := range []int{16000, 25000, 40000, 64000, 100000, 160000, 250000, 350000} {
+		t = append(t, users(n, 3*minute, 5*minute))
 	}
 	for _, sends := range []int{12500, 20000, 30000} {
 		busy := users(350000, minute, 5*minute)
 		busy.Name, busy.Level.Senders, busy.Level.Sends = fmt.Sprintf("sends_%d", sends), 10*sends, float64(sends)
 		t = append(t, busy)
+	}
+	for i := range t {
+		t[i].Curve = Exponential
 	}
 	t = append(t, Waves(o.Seed, t[len(t)-1].Level, Level{Users: 350000, Sends: 100000, PairCalls: mostCalls}, 60*minute)...)
 	for i := range t {

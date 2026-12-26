@@ -56,6 +56,9 @@ func TestTheSearchForTheLimitStaysWithinItsMachines(t *testing.T) {
 			if s.Wave > 0 || s.Descent {
 				break
 			}
+			if s.Curve != Exponential || users >= 1000 && float64(s.Level.Users) > 2.5*float64(users) {
+				t.Errorf("%s does not go on with the exponential growth", s.Name)
+			}
 			if s.Level.Users < users || s.Level.Sends < sends {
 				t.Errorf("%s has less load than the stage before", s.Name)
 			}

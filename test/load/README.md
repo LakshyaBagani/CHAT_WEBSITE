@@ -52,7 +52,7 @@ All addresses are in `run.json`. Only private ones are allowed, so the load can 
 | `pilot` | up to 10,000 | up to 5,000 | 50 and a group call | 0:55 |
 | `core` | up to 100,000 | up to 5,000, a burst of 10,000 | 1,000 and 10 group calls | 2:25 |
 | `climb` | up to 150,000 | the same | the same | 3:00 |
-| `break250` | up to 350,000 | up to 30,000 step by step, then waves up to 100,000 | up to 1,500 | about 2:15 |
+| `break250` | up to 350,000, exponentially | up to 30,000 step by step, then waves up to 100,000 | up to 1,500 | about 2:15 |
 
 The load grows step by step. After each step the backend must meet all goals, or the climb ends. More can be added with options:
 
