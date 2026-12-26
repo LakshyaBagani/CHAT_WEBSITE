@@ -122,7 +122,7 @@ func Make(run, watched string) (*Report, error) {
 		return nil, fmt.Errorf("report: the monitor of %s has watched another run, from %s to %s", watched, seen.From.Format(time.DateTime), seen.To.Format(time.DateTime))
 	case seen.From.After(start):
 		r.miss(fmt.Sprintf("The monitor began %v after the run", seen.From.Sub(start).Round(time.Second)), nil)
-	case seen.To.Before(end):
+	case end.Sub(seen.To) >= stats.Width: // the last window is seldom full, so end can be a little late
 		r.miss(fmt.Sprintf("The monitor ended %v before the run", end.Sub(seen.To).Round(time.Second)), nil)
 	}
 	r.Monitor = &seen
