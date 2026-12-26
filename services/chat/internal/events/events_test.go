@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
 
@@ -22,6 +23,7 @@ import (
 	notificationv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/notification/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/telemetry"
@@ -108,6 +110,10 @@ func (m *members) AllMembers(_ context.Context, _ string, atLeast int64) (access
 	return g, nil
 }
 
+func deps(l Logs, m Members) FanoutDeps {
+	return FanoutDeps{Logs: l, Members: m, Calls: 16, Metrics: metrics.New(prometheus.NewRegistry()), Log: quiet}
+}
+
 // producer is a fake of Kafka.
 type producer struct {
 	mu   sync.Mutex
@@ -173,7 +179,7 @@ func TestGroupCopies(t *testing.T) {
 	users := ids(700)
 	l, m := newLogs(), &members{version: 1, list: users}
 	task := groupCopy(users[0])
-	if err := Copies(l, m, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
+	if err := Copies(deps(l, m), &producer{}, tel()).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
 		t.Fatal(err)
 	}
 	same(t, "receivers", l.users(), users[1:])
@@ -191,7 +197,7 @@ func TestDirectCopyGoesToTheSender(t *testing.T) {
 	task := groupCopy(uuid.NewString())
 	receiver := uuid.NewString()
 	task.Target = &chatv1.CopyTask_Direct{Direct: &chatv1.DirectCopy{ReceiverId: receiver}}
-	if err := Copies(l, &members{}, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
+	if err := Copies(deps(l, &members{}), &producer{}, tel()).Handle(t.Context(), []*chatv1.CopyTask{task}); err != nil {
 		t.Fatal(err)
 	}
 	same(t, "receivers", l.users(), []string{task.Message.SenderId})
@@ -208,7 +214,7 @@ func TestRemovedMemberGetsNoLateCopy(t *testing.T) {
 		l, m := newLogs(users[2], users[3]), &members{version: 1, list: users}
 		done := make(chan error, 1)
 		go func() {
-			done <- Copies(l, m, &producer{}, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])})
+			done <- Copies(deps(l, m), &producer{}, tel()).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])})
 		}()
 		time.Sleep(5 * time.Second)
 		m.mu.Lock()
@@ -230,7 +236,7 @@ func TestSlowCopiesAreDoneLater(t *testing.T) {
 		users := ids(5)
 		l, m, p := newLogs(users[3], users[4]), &members{version: 1, list: users}, &producer{}
 		start := time.Now()
-		if err := Copies(l, m, p, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])}); err != nil {
+		if err := Copies(deps(l, m), p, tel()).Handle(t.Context(), []*chatv1.CopyTask{groupCopy(users[0])}); err != nil {
 			t.Fatal(err)
 		}
 		if took := time.Since(start); took < moveOnAfter || took > moveOnAfter+longestWait {
@@ -247,7 +253,7 @@ func TestSlowCopiesAreDoneLater(t *testing.T) {
 		same(t, "left", rest.OnlyUserIds, users[3:])
 
 		clear(l.down)
-		if err := CopyRetries(l, m, tel(), quiet).Handle(t.Context(), []*chatv1.CopyTask{rest}); err != nil {
+		if err := CopyRetries(deps(l, m), tel()).Handle(t.Context(), []*chatv1.CopyTask{rest}); err != nil {
 			t.Fatal(err)
 		}
 		same(t, "receivers", l.users(), users[1:])
@@ -270,7 +276,7 @@ func TestTwoGroupEventsWithOneVersion(t *testing.T) {
 		l, m := newLogs(), &members{version: 7, list: users[1:]}
 		removed := event(7, left(users[0]))
 		role := event(7, &groupv1.GroupEvent{Change: &groupv1.GroupEvent_RoleChanged{RoleChanged: &groupv1.RoleChanged{UserId: users[1], Role: groupv1.Role_ROLE_ADMIN}}})
-		topic := Groups(l, m, quiet)
+		topic := Groups(deps(l, m))
 		for _, e := range []*groupv1.GroupEvent{removed, role, removed} { // the last one is a repeat
 			if err := topic.Handle(t.Context(), []*groupv1.GroupEvent{e}); err != nil {
 				t.Fatal(err)
@@ -289,7 +295,7 @@ func TestTwoGroupEventsWithOneVersion(t *testing.T) {
 	for name, m := range map[string]*members{"empty": {version: 9}, "unknown": {gone: true}} {
 		t.Run("the last member leaves, the group is "+name, func(t *testing.T) {
 			l := newLogs()
-			err := Groups(l, m, quiet).Handle(t.Context(), []*groupv1.GroupEvent{
+			err := Groups(deps(l, m)).Handle(t.Context(), []*groupv1.GroupEvent{
 				event(9, left(users[0])), event(9, &groupv1.GroupEvent{Change: &groupv1.GroupEvent_Deleted{Deleted: &groupv1.GroupDeleted{}}}),
 			})
 			if err != nil {
@@ -303,7 +309,7 @@ func TestTwoGroupEventsWithOneVersion(t *testing.T) {
 	}
 	t.Run("the list is older than the event", func(t *testing.T) {
 		l := newLogs()
-		err := Groups(l, &members{version: 6, list: users}, quiet).Handle(t.Context(), []*groupv1.GroupEvent{event(7, left(users[0]))})
+		err := Groups(deps(l, &members{version: 6, list: users})).Handle(t.Context(), []*groupv1.GroupEvent{event(7, left(users[0]))})
 		if err == nil || errors.Is(err, errHopeless) || len(l.got) != 0 {
 			t.Errorf("error %v, want one that is tried again", err)
 		}
@@ -321,7 +327,7 @@ func TestReceiptsAreMerged(t *testing.T) {
 		return &chatv1.ReceiptBatch{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, ToUserId: sender, Receipts: rs}
 	}
 	l := newLogs()
-	err := Receipts(l, quiet).Handle(t.Context(), []*chatv1.ReceiptBatch{
+	err := Receipts(deps(l, nil)).Handle(t.Context(), []*chatv1.ReceiptBatch{
 		batch(receipt(a, delivered, 5)), batch(receipt(a, delivered, 9), receipt(b, delivered, 1)), batch(receipt(a, read, 5), receipt(a, delivered, 7)),
 	})
 	if err != nil {
@@ -359,10 +365,10 @@ func TestRecordsThatCannotBeHandled(t *testing.T) {
 	if _, err := Users(nil).Decode(encode(&userv1.UserEvent{UserId: uuid.NewString()})); err == nil {
 		t.Error("an event without an id was accepted")
 	}
-	if _, err := Receipts(nil, quiet).Decode(encode(&chatv1.ReceiptBatch{ToUserId: "x"})); err == nil {
+	if _, err := Receipts(deps(nil, nil)).Decode(encode(&chatv1.ReceiptBatch{ToUserId: "x"})); err == nil {
 		t.Error("ticks for nobody were accepted")
 	}
-	if _, err := Groups(nil, nil, quiet).Decode(encode(&groupv1.GroupEvent{GroupId: "x"})); err == nil {
+	if _, err := Groups(deps(nil, nil)).Decode(encode(&groupv1.GroupEvent{GroupId: "x"})); err == nil {
 		t.Error("an event of no group was accepted")
 	}
 }

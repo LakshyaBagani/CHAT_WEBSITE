@@ -9,17 +9,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
 const (
 	callItems = 256
 	callBytes = 1 << 20
-	callsMax  = 16
 	callLimit = 5 * time.Second
 )
 
@@ -34,15 +35,25 @@ type Members interface {
 	AllMembers(ctx context.Context, group string, atLeast int64) (access.GroupAcl, error)
 }
 
+// FanoutDeps are what the topics need that give an entry to many users.
+type FanoutDeps struct {
+	Logs    Logs
+	Members Members
+	Calls   int // calls to Chat servers at the same time, for each topic
+	Metrics *metrics.Metrics
+	Log     *slog.Logger
+}
+
 // fanout gives the same entry to many users.
 type fanout struct {
 	logs  Logs
-	calls chan struct{} // at most callsMax at once
+	calls chan struct{} // one place for each call that is running
+	wait  prometheus.Observer
 	log   *slog.Logger
 }
 
-func newFanout(logs Logs, log *slog.Logger) *fanout {
-	return &fanout{logs: logs, calls: make(chan struct{}, callsMax), log: log}
+func newFanout(d FanoutDeps, topic string) *fanout {
+	return &fanout{logs: d.Logs, calls: make(chan struct{}, d.Calls), wait: d.Metrics.FanoutWait.WithLabelValues(topic), log: d.Log}
 }
 
 // give adds the entry to the logs of the users that targets returns, until all
@@ -114,8 +125,10 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, users []strin
 }
 
 func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, users []string) []chatv1.AppendResult {
+	start := time.Now()
 	select {
 	case f.calls <- struct{}{}:
+		f.wait.Observe(time.Since(start).Seconds())
 	case <-ctx.Done():
 		return make([]chatv1.AppendResult, len(users))
 	}

@@ -32,7 +32,7 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 ## Consumer rules
 
 - Commit an offset only when that record and all earlier ones in the partition are finished.
-- Work on different keys in parallel, and on one key in order (keyed lanes). At most 1,000 unfinished records per partition; then stop fetching it.
+- Work on different keys in parallel, and on one key in order (keyed lanes). At most 1,000 unfinished records per partition (Chat: 16 for each lane, for all partitions together); then stop fetching it.
 - Records can arrive twice. Each effect below is safe to repeat.
 - A temporary error is retried without a limit, waiting 200 ms up to 30 s with jitter. An alert fires when a record is older than 1 minute.
 - A record that can never succeed (cannot be decoded, invalid ids) goes to `failed.<service>`, then its offset is committed. If that write fails, the consumer keeps trying and does not commit.

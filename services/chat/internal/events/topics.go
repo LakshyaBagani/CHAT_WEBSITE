@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -63,14 +62,14 @@ type copies struct {
 }
 
 // Copies handles new messages.
-func Copies(logs Logs, members Members, p Producer, tel *telemetry.Telemetry, log *slog.Logger) Topic[*chatv1.CopyTask] {
-	c := &copies{newFanout(logs, log), members, p, tel, moveOnAfter}
+func Copies(d FanoutDeps, p Producer, tel *telemetry.Telemetry) Topic[*chatv1.CopyTask] {
+	c := &copies{newFanout(d, topicCopies), d.Members, p, tel, moveOnAfter}
 	return Topic[*chatv1.CopyTask]{Name: topicCopies, Group: "chat-copies", Decode: decodeCopy, Handle: c.handle}
 }
 
 // CopyRetries handles the copies that took too long.
-func CopyRetries(logs Logs, members Members, tel *telemetry.Telemetry, log *slog.Logger) Topic[*chatv1.CopyTask] {
-	c := &copies{fanout: newFanout(logs, log), members: members, tel: tel}
+func CopyRetries(d FanoutDeps, tel *telemetry.Telemetry) Topic[*chatv1.CopyTask] {
+	c := &copies{fanout: newFanout(d, topicCopyRetry), members: d.Members, tel: tel}
 	return Topic[*chatv1.CopyTask]{Name: topicCopyRetry, Group: "chat-copies-retry", Decode: decodeCopy, Handle: c.handle}
 }
 
@@ -118,8 +117,8 @@ func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
 
 // Receipts gives ticks to the senders of messages. Those that come within a
 // short time become one entry.
-func Receipts(logs Logs, log *slog.Logger) Topic[*chatv1.ReceiptBatch] {
-	f := newFanout(logs, log)
+func Receipts(d FanoutDeps) Topic[*chatv1.ReceiptBatch] {
+	f := newFanout(d, topicReceipts)
 	return Topic[*chatv1.ReceiptBatch]{
 		Name: topicReceipts, Group: "chat-receipts", Collect: collectReceipts,
 		Decode: func(value []byte) (*chatv1.ReceiptBatch, error) {
@@ -207,10 +206,10 @@ func Users(changes UserChanges) Topic[*userv1.UserEvent] {
 }
 
 // Groups tells members about changes of their group.
-func Groups(logs Logs, members Members, log *slog.Logger) Topic[*groupv1.GroupEvent] {
-	f := newFanout(logs, log)
+func Groups(d FanoutDeps) Topic[*groupv1.GroupEvent] {
+	f := newFanout(d, topicGroups)
 	return Topic[*groupv1.GroupEvent]{
-		Name: "group.events", Group: "chat-group-events",
+		Name: topicGroups, Group: "chat-group-events",
 		Decode: func(value []byte) (*groupv1.GroupEvent, error) {
 			e := &groupv1.GroupEvent{}
 			if err := decode(value, e); err != nil {
@@ -229,7 +228,7 @@ func Groups(logs Logs, members Members, log *slog.Logger) Topic[*groupv1.GroupEv
 				}
 				entry := &chatv1.LogEntry{EntryId: e.Meta.EventId, Body: &chatv1.LogEntry_GroupEvent{GroupEvent: e}}
 				_, err := f.give(ctx, entry, 0, func(ctx context.Context) ([]string, error) {
-					users, err := membersOf(ctx, members, e.GroupId, e.Meta.Version, "")
+					users, err := membersOf(ctx, d.Members, e.GroupId, e.Meta.Version, "")
 					users = append(users, e.GetMembersRemoved().GetUserIds()...)
 					slices.Sort(users)
 					return slices.Compact(users), err

@@ -18,6 +18,7 @@ const (
 	topicCopies     = "chat.copies"
 	topicCopyRetry  = "chat.copies.retry"
 	topicReceipts   = "chat.receipts"
+	topicGroups     = "group.events"
 	topicMediaLinks = "chat.media-links"
 	topicPush       = "notify.push"
 )
