@@ -28,7 +28,7 @@ const (
 	// stricter than the contract.
 	maxUnfinished = 1000
 	maxPoll       = 256
-	maxFetchBytes = 8 << 20
+	maxFetchBytes = 4 << 20 // from each broker
 
 	firstWait   = 200 * time.Millisecond
 	longestWait = 30 * time.Second
@@ -79,7 +79,6 @@ func NewConsumer[T any](brokers []string, instance string, topic Topic[T], tel *
 		kgo.ConsumeTopics(topic.Name),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.FetchMaxBytes(maxFetchBytes),
-		kgo.MaxConcurrentFetches(1),
 		kgo.AutoCommitMarks(),
 		kgo.AutoCommitInterval(time.Second),
 		kgo.OnPartitionsAssigned(func(ctx context.Context, _ *kgo.Client, added map[string][]int32) {
