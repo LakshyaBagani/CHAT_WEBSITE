@@ -207,3 +207,28 @@ func TestReportOfHalfARun(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitorThatEndedTooEarly(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		early time.Duration
+		say   bool
+	}{
+		{"at the end", 0, false},
+		{"within the last window", stats.Width - time.Second, false},
+		{"a window before", stats.Width, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			run, watched := folders(t) // the run takes a minute
+			start := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+			write(t, watched, monitor.SummaryFile, monitor.Summary{From: start.Add(-time.Hour), To: start.Add(time.Minute - c.early)})
+			r, err := Make(run, watched)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(strings.Join(r.Missing, " "), "The monitor ended"); got != c.say {
+				t.Errorf("said so: %v, want %v: %q", got, c.say, r.Missing)
+			}
+		})
+	}
+}

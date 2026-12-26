@@ -187,6 +187,8 @@ def tidy(ax, title, unit="", log=False):
 
 
 def goal(ax, value, name):
+    """Draws the line of a goal, with room for it when all values are far below."""
+    ax.set_ylim(top=max(ax.get_ylim()[1], 2 * value))
     ax.axhline(value, color=QUIET, linewidth=1.5, dashes=(6, 4), zorder=1.5)
     ax.annotate(name, (1, value), xycoords=("axes fraction", "data"), xytext=(0, 3), textcoords="offset points", ha="right", va="bottom", color=QUIET, fontsize=8.5)
 
@@ -239,7 +241,7 @@ def about(run):
 def load(run):
     fig, (users, writers, calls) = over_time(run, 3)
     x = run.minutes
-    for ax, title, real, planned in ((users, "Users online", "users", "planned_users"), (writers, "Users who write", "senders", "planned_senders")):
+    for ax, title, real, planned in ((users, "Users online", "users", "planned_users"), (writers, "Users who wrote in the last minute", "senders", "planned_senders")):
         ax.plot(x, run.of(planned), color=QUIET, linewidth=1.5, dashes=(6, 4), label="planned")
         ax.plot(x, run.of(real), color=BLUE, label="real")
         tidy(ax, title)
@@ -523,7 +525,9 @@ def machines(run):
         return None
     hosts = sorted({k for _, d in parts for k in d})
     fig, axes = plt.subplots(len(parts), 1, figsize=(13, (0.32 * len(hosts) + 0.9) * len(parts) + 1), sharex=True, squeeze=False)
-    edges = [t / 60 for t, _ in run.readings]
+    times = [t / 60 for t, _ in run.readings]
+    # Each cell goes to the next reading. With "nearest" a single machine would get a row without height.
+    edges = times + [times[-1] + (times[-1] - times[0]) / max(len(times) - 1, 1)]
     picture = None
     for ax, (title, data) in zip(axes[:, 0], parts):
         grid = []
@@ -531,8 +535,8 @@ def machines(run):
             row = collections.defaultdict(float)
             for x, v in data.get(h, []):
                 row[x] = max(row[x], 0 if math.isnan(v) else v)
-            grid.append([min(row.get(x, math.nan), 1) for x in edges])
-        picture = ax.pcolormesh(edges, range(len(hosts)), grid, cmap=HEAT, vmin=0, vmax=1, shading="nearest", rasterized=True)
+            grid.append([min(row.get(x, math.nan), 1) for x in times])
+        picture = ax.pcolormesh(edges, [y - 0.5 for y in range(len(hosts) + 1)], grid, cmap=HEAT, vmin=0, vmax=1, rasterized=True)
         ax.set_yticks(range(len(hosts)), [f"{c} / {h}" if c != h else h for c, h in hosts], color=INK, fontsize=9)
         ax.invert_yaxis()
         ax.set_title(title)
