@@ -52,11 +52,12 @@ All addresses are in `run.json`. Only private ones are allowed, so the load can 
 | `pilot` | up to 10,000 | up to 5,000 | 50 and a group call | 0:55 |
 | `core` | up to 100,000 | up to 5,000, a burst of 10,000 | 1,000 and 10 group calls | 2:25 |
 | `climb` | up to 150,000 | the same | the same | 3:00 |
-| `break250` | up to 250,000, then waves up to 400,000 | up to 100,000 | the same | about 2:05 |
+| `break250` | up to 350,000 | up to 30,000 step by step, then waves up to 100,000 | up to 1,500 | about 2:15 |
 
 The load grows step by step. After each step the backend must meet all goals, or the climb ends. More can be added with options:
 
 - `-break`: waves of random height and length, each bigger than the one before: slow swells, sudden jumps, flickering. They go on until something fails, or until the highest load or the longest time of the profile is reached. `-seed` repeats the same waves.
+- `-go-on`: a missed goal does not end the climb. The run ends only when the backend fails: a crash, a service that does not answer, a full disk, processors that stay above 90%, or a message that is lost, doubled or out of order.
 - `-skew`: a few users and groups get most of the messages.
 - `-reconnect`: 10,000 phones lose their connection at once.
 - `-stretch`: more messages at the top of `climb`.

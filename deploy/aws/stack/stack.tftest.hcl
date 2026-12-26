@@ -7,10 +7,10 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:s3:::mock", id = "chat-load-test-media-mock" }
   }
   mock_resource "aws_db_instance" {
-    defaults = { address = "postgres.mock.ap-south-1.rds.amazonaws.com", port = 5432 }
+    defaults = { address = "postgres.mock.ap-southeast-2.rds.amazonaws.com", port = 5432 }
   }
   mock_resource "aws_elasticache_replication_group" {
-    defaults = { primary_endpoint_address = "master.redis.mock.aps1.cache.amazonaws.com" }
+    defaults = { primary_endpoint_address = "master.redis.mock.apse2.cache.amazonaws.com" }
   }
   mock_resource "aws_iam_access_key" {
     defaults = { id = "MOCKACCESSKEY", secret = "mock-secret-key" }
@@ -96,11 +96,11 @@ run "break250" {
     error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
   }
   assert {
-    condition     = output.vcpus == 180 && length(output.fleet.hosts) == 42
-    error_message = "The README says 42 machines and 180 vCPUs."
+    condition     = output.vcpus == 196 && length(output.fleet.hosts) == 46
+    error_message = "The README says 46 machines and 196 vCPUs."
   }
   assert {
-    condition     = length(output.fleet.shards) == 10
+    condition     = length(output.fleet.shards) == 12
     error_message = "One shard for each app server."
   }
 }

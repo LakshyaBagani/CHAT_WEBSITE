@@ -4,7 +4,7 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
   }
   mock_resource "aws_lambda_function" {
-    defaults = { arn = "arn:aws:lambda:ap-south-1:123456789012:function:mock" }
+    defaults = { arn = "arn:aws:lambda:ap-southeast-2:123456789012:function:mock" }
   }
   mock_resource "aws_s3_bucket" {
     defaults = { arn = "arn:aws:s3:::mock" }

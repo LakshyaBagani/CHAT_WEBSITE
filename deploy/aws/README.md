@@ -1,22 +1,22 @@
 # A load test on AWS
 
-This makes the whole backend on AWS in Mumbai (`ap-south-1`), with machines that play the users, for a few hours. Then it deletes all of it. It is not a production setup.
+This makes the whole backend on AWS in Sydney (`ap-southeast-2`), with machines that play the users, for a few hours. Then it deletes all of it. It is not a production setup.
 
 > Nothing here has run on AWS yet. [What was checked](#what-was-checked) and what was not is at the end.
 
 | Machines | pilot | core | climb | break250 |
 |---|---|---|---|---|
-| Users | 10,000 | 100,000 | 150,000 | 250,000, then more until something fails |
-| App servers (`c7g.xlarge`): the gateway and all 8 services | 6 | 6 | 6 | 10 |
-| Chat shards | 6 | 6 | 6 | 10 |
+| Users | 10,000 | 100,000 | 150,000 | 250,000, then up to 350,000 or until something fails |
+| App servers (`c7g.xlarge`): the gateway and all 8 services | 6 | 6 | 6 | 12 |
+| Chat shards | 6 | 6 | 6 | 12 |
 | Cassandra (`r7g.xlarge`) | 3 | 3 | 3 | 6 |
 | Kafka and ZooKeeper (`m7g.xlarge`) | 3 | 3 | 3 | 3 |
 | LiveKit and coturn (`c7g.large`) | 2 | 2 | 2 | 2 |
-| Workers that write (`c7g.xlarge`) | 2 | 6 | 9 | 16 |
+| Workers that write (`c7g.xlarge`) | 2 | 6 | 9 | 18 |
 | Workers that call | 1 × `c7g.xlarge` | 3 × `c7g.2xlarge` | 3 × `c7g.2xlarge` | 4 × `c7g.2xlarge` |
 | Control host (`m7g.xlarge`): also Prometheus and Grafana | 1 | 1 | 1 | 1 |
-| **All machines** | **18** | **24** | **27** | **42** |
-| **vCPUs** | **68** | **104** | **116** | **180** |
+| **All machines** | **18** | **24** | **27** | **46** |
+| **vCPUs** | **68** | **104** | **116** | **196** |
 
 Each profile also has PostgreSQL 18.7 on RDS (`db.r7g.large`) and Valkey 9.1 on ElastiCache (`cache.r7g.large`), both with a standby in a second zone. Everything else is in one zone. Each size can be changed: `up.sh … -var app_servers=8`, see [stack/variables.tf](stack/variables.tf).
 
@@ -26,28 +26,28 @@ Each profile also has PostgreSQL 18.7 on RDS (`db.r7g.large`) and Valkey 9.1 on 
 
 ```
            an hour  planned hours  in all  of it logs  for 6 hours
-pilot         3.60            2.5   12.72        0.44        25.52
-core          4.67            4.5   27.62        1.02        34.83
-climb         5.03           4.75   31.40        1.05        37.58
-break250      7.23              4   41.24        1.88        55.71
+pilot         5.58            2.5   18.75        0.46        38.52
+core          7.61            4.5   42.54        1.06        54.20
+climb         8.29           4.75   48.83        1.10        59.07
+break250     13.18            4.5   74.79        2.03        94.81
 
 USD with 18% tax, prices of 2026-12-26. The sums have 0.5 hours more, in which everything is deleted.
 ```
 
-- **The budget is 50 USD** for the pilot and one full run. `up.sh` refuses when the forecast is 45 or more. The forecast is what all earlier runs have cost, also those that stopped halfway, and what this one costs until half an hour after its expiry.
-- **The pilot and the climb fit** with the planned hours: 44.12 USD. If `down.sh` ends the pilot earlier, the climb may take longer.
+- **The budget is 50 USD** unless `LOAD_TEST_BUDGET_USD` says something else. `up.sh` refuses when the forecast is 90% of it or more. The forecast is what all earlier runs have cost, also those that stopped halfway, and what this one costs until half an hour after its expiry.
+- **The pilot fits into it. The pilot and a full run together do not**: they need a higher total.
 - `.run/runs` on your computer is the list of runs from which `up.sh` counts. Keep it.
-- **break250 does not fit into it** and is not approved. `up.sh` refuses it until somebody sets a new total: `LOAD_TEST_BUDGET_USD=<total> ./up.sh …`.
+- **break250 needs an approved total of its own.** `up.sh` refuses it until somebody sets one: `LOAD_TEST_BUDGET_USD=<total> ./up.sh …`.
 - The sums come from [prices.json](prices.json), not from AWS. The real bill comes a day later: look at it before the second run. `up.sh` refuses prices that nobody has checked for 30 days.
 - 100 GB a month to the internet are free, if the account has not used them. The table does not count on that.
 
 ## Before the first run
 
 1. **The account** must be on the paid plan. A new one starts on the free plan, which has only [small machines](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-free-tier-usage.html). Credits that are left [are used for later bills](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html).
-2. **The quota.** A new account may run only 5 vCPUs. Ask for more some days ahead: 128 are enough for all but break250, which needs 180. `up.sh` checks this first.
+2. **The quota.** A new account may run only 5 vCPUs. Ask for more some days ahead: 128 are enough for all but break250, which needs 196. `up.sh` checks this first.
 
    ```sh
-   aws service-quotas request-service-quota-increase --region ap-south-1 \
+   aws service-quotas request-service-quota-increase --region ap-southeast-2 \
      --service-code ec2 --quota-code L-1216C47A --desired-value 128
    ```
 3. **The computer.** Terraform 1.11 or later, the `aws` command (version 2), `jq`, Docker, Go and `ssh`. A Mac with Apple chip builds the images for ARM directly; others need emulation, which is slow.
@@ -57,7 +57,7 @@ USD with 18% tax, prices of 2026-12-26. The sums have 0.5 hours more, in which e
 
 ### The rights
 
-In somebody else's account, or in one with other things in it, the profile should not have the rights of an administrator. This is all it needs, only in `ap-south-1`:
+In somebody else's account, or in one with other things in it, the profile should not have the rights of an administrator. This is all it needs, only in `ap-southeast-2`:
 
 - **Make, change and delete what belongs to the test.** Everything has the tag `project=chat-load-test`. Buckets, databases, caches, functions, log groups, roles and the one login have names that begin with `chat-load-test`.
 - **See lists** of machines, disks, networks, databases and caches. AWS cannot limit those to a tag. No script lists the roles, logins or buckets of the account.
@@ -84,10 +84,10 @@ All commands are for this folder.
 
 | | pilot | core | climb | break250 |
 |---|---|---|---|---|
-| The plan of the load tool | 0:55 | 2:25 | 3:00 | about 2:05 |
+| The plan of the load tool | 0:55 | 2:25 | 3:00 | about 2:15 |
 | Before it: making everything, and the accounts | 0:30 | 0:40 | 0:45 | 1:05 |
 | After it: last messages, report, export | 0:20 | 0:20 | 0:20 | 0:20 |
-| **Hours for `arm.sh`** | **2.5** | **4.5** | **4.75** | **4** |
+| **Hours for `arm.sh`** | **2.5** | **4.5** | **4.75** | **4.5** |
 
 Optional parts of the plan take longer: `-skew` and `-reconnect` 10 minutes each, `-stretch` 20, `-break` up to 20. `load dry-run -profile climb -skew` shows any plan without a connection.
 
@@ -108,6 +108,7 @@ ready.sh --wait
 
 ```sh
 test.sh                       # or with optional parts: test.sh -skew -reconnect
+test.sh -go-on                # break250: until the backend fails, not only until it is slow
 ```
 
 It does this in `/var/lib/load`:

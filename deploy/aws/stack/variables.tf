@@ -9,19 +9,19 @@ variable "account_id" {
 
 variable "region" {
   type    = string
-  default = "ap-south-1"
+  default = "ap-southeast-2"
 }
 
 variable "zone" {
   description = "Everything that talks a lot is in this zone, because traffic between zones costs money."
   type        = string
-  default     = "ap-south-1a"
+  default     = "ap-southeast-2a"
 }
 
 variable "standby_zone" {
   description = "Only for the second copies of PostgreSQL and Redis."
   type        = string
-  default     = "ap-south-1b"
+  default     = "ap-southeast-2b"
 }
 
 variable "run_id" {
