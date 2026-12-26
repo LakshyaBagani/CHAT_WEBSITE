@@ -92,7 +92,7 @@ export function DeleteAccount() {
             {challenge ? <>
               <Field label={`Code sent to ${showNumber(phone)}`} value={code} onChangeText={(t) => setCode(t.replace(/\D/g, '').slice(0, 6))} keyboardType="number-pad" textContentType="oneTimeCode" />
               <Button title="Delete my account" bad busy={busy} disabled={code.length < 6} onPress={() => void run(() => client.deleteAccount(challenge, code))} />
-            </> : <Button title="Send me a code" busy={busy} onPress={() => void run(async () => setChallenge((await client.requestDeleteCode()).challenge_id))} />}
+            </> : <Button title="Send me a code" busy={busy} onPress={() => void run(async () => { const a = await client.requestDeleteCode(); setChallenge(a.challenge_id); setCode(a.demo_code ?? ''); })} />}
           </View>
         </Card>
       </ScrollView>

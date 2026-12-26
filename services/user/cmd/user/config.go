@@ -26,18 +26,26 @@ type settings struct {
 	OTPPepper      logging.Secret `env:"OTP_PEPPER"`
 	CookieSecure   bool           `env:"COOKIE_SECURE" default:"true"`
 
-	SMSSender        string         `env:"SMS_SENDER"` // dev or twilio
+	SMSSender        string         `env:"SMS_SENDER"` // dev, twilio or twilio_verify
 	TwilioBaseURL    string         `env:"TWILIO_BASE_URL" default:"https://api.twilio.com"`
 	TwilioAccountSID string         `env:"TWILIO_ACCOUNT_SID" default:""`
 	TwilioAuthToken  logging.Secret `env:"TWILIO_AUTH_TOKEN" default:""`
 	TwilioFrom       string         `env:"TWILIO_FROM" default:""`
+
+	VerifyBaseURL string         `env:"TWILIO_VERIFY_URL" default:"https://verify.twilio.com"`
+	VerifyService string         `env:"TWILIO_VERIFY_SERVICE" default:""`
+	TwilioKey     string         `env:"TWILIO_API_KEY" default:""`
+	TwilioSecret  logging.Secret `env:"TWILIO_API_SECRET" default:""`
+
+	DemoLogin bool `env:"DEMO_LOGIN" default:"false"` // fictional numbers get their code in the answer
 
 	ContactChecksPerDay int `env:"CONTACT_CHECKS_PER_DAY" default:"5000"`
 }
 
 const (
 	smsDev    = "dev"
-	smsTwilio = "twilio"
+	smsTwilio = "twilio"        // codes made here, sent as a text
+	smsVerify = "twilio_verify" // codes made and checked by Twilio
 
 	minSecret = 32 // characters
 )
@@ -64,10 +72,18 @@ func (s *settings) check() error {
 	case smsTwilio:
 		wrong(s.TwilioAccountSID == "" || s.TwilioAuthToken.IsZero() || s.TwilioFrom == "",
 			"TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM: must all be set")
-		u, err := url.Parse(s.TwilioBaseURL)
-		wrong(err != nil || u.Host == "" || prod && u.Scheme != "https", "TWILIO_BASE_URL: not valid")
+		wrong(!validURL(s.TwilioBaseURL, prod), "TWILIO_BASE_URL: not valid")
+	case smsVerify:
+		wrong(s.VerifyService == "" || s.TwilioKey == "" || s.TwilioSecret.IsZero(),
+			"TWILIO_VERIFY_SERVICE, TWILIO_API_KEY and TWILIO_API_SECRET: must all be set")
+		wrong(!validURL(s.VerifyBaseURL, prod), "TWILIO_VERIFY_URL: not valid")
 	default:
-		wrong(true, "SMS_SENDER: must be dev or twilio")
+		wrong(true, "SMS_SENDER: must be dev, twilio or twilio_verify")
 	}
 	return errors.Join(problems...)
+}
+
+func validURL(text string, prod bool) bool {
+	u, err := url.Parse(text)
+	return err == nil && u.Host != "" && (!prod || u.Scheme == "https")
 }

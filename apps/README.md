@@ -47,6 +47,8 @@ npm run ports && npm run android   # Android emulator that is already running
 
 `EXPO_PUBLIC_GATEWAY` sets the address of the gateway. In a development build it is `http://localhost:18080`. A release build must be given one, and on Android it uses plain `http` only if that address does.
 
+`EXPO_PUBLIC_DEMO=1` shows "Try the demo without a phone number" on the login page. The backend needs `DEMO_LOGIN=true` for it.
+
 - Log in with any number, such as +1 415 555 0123. The code is on `http://localhost:19106/dev/otp?phone=%2B14155550123`.
 - To link the website, open Settings, Linked devices, Link a device. A simulator has no camera, so type the code.
 - Tokens are in the key chain. Chats are in SQLite, with full text search.

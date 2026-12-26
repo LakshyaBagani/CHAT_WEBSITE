@@ -81,8 +81,8 @@ export async function newPhone(name: string, phone = newNumber()): Promise<Clien
   const patient = async <T,>(f: () => Promise<T>): Promise<T> => {
     for (let i = 0; ; i++) try { return await f(); } catch (e: any) { if (e.code !== 'rate_limited' || i > 40) throw e; await new Promise((r) => setTimeout(r, 300)); }
   };
-  const challenge = await patient(() => c.requestCode(phone));
-  const code = await readCode(phone);
+  const { challenge, demoCode } = await patient(() => c.requestCode(phone));
+  const code = demoCode ?? await readCode(phone);
   await patient(() => c.verifyCode(challenge, code, 'Test phone', false));
   await until('the connection', () => c.store.get().status === 'online');
   await c.updateMe({ display_name: name });

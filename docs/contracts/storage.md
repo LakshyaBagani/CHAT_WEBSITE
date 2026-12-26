@@ -175,7 +175,7 @@ CREATE TABLE otp_challenges (
   phone       text NOT NULL,
   install_id  uuid NOT NULL,
   purpose     text NOT NULL CHECK (purpose IN ('login','delete_account')),
-  code_hash   bytea NOT NULL,                     -- HMAC-SHA256(pepper, id || code)
+  code_hash   bytea,                              -- HMAC-SHA256(pepper, id || code); null while only the SMS provider knows the code
   wrong_tries int NOT NULL DEFAULT 0,
   created_at  timestamptz NOT NULL,
   expires_at  timestamptz NOT NULL,

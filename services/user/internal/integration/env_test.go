@@ -274,6 +274,7 @@ type env struct {
 	files   *fakeFiles
 	metrics *metrics.Metrics
 	acl     *account.AclSync
+	codes   *login.Codes
 	logins  *login.Service
 	devices *device.Service
 	rpc     *grpcapi.Server
@@ -334,17 +335,17 @@ func (s *servers) newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e.acl = account.NewAclSync(e.db, e.redis, e.metrics, e.log)
-	codes := login.NewCodes(e.db, e.sms, secret, e.metrics, e.clock.Now)
+	e.codes = login.NewCodes(login.CodesDeps{DB: e.db, SMS: e.sms, Pepper: secret, Metrics: e.metrics, Now: e.clock.Now})
 	sessions := login.NewSessions(keys, secret)
-	e.logins = login.NewService(login.Deps{DB: e.db, Codes: codes, Sessions: sessions, Chat: e.chat, Acl: e.acl,
+	e.logins = login.NewService(login.Deps{DB: e.db, Codes: e.codes, Sessions: sessions, Chat: e.chat, Acl: e.acl,
 		Metrics: e.metrics, Log: e.log, Now: e.clock.Now})
 	e.devices = device.NewService(device.Deps{DB: e.db, Links: e.redis, Chat: e.chat, Sessions: sessions, Now: e.clock.Now})
-	accounts := account.NewService(account.Deps{DB: e.db, Acl: e.acl, Profiles: e.redis.Store, Codes: codes, Files: e.files,
+	accounts := account.NewService(account.Deps{DB: e.db, Acl: e.acl, Profiles: e.redis.Store, Codes: e.codes, Files: e.files,
 		ContactsPerDay: contactLimit, Metrics: e.metrics, Log: e.log, Now: e.clock.Now})
 	e.rpc = grpcapi.NewServer(e.db, e.acl, accounts, e.log)
 	stopping := make(chan struct{})
 	close(stopping) // a wait for the phone answers at once
-	e.http = s.telemetry.WrapHTTP(httpapi.New(httpapi.Deps{Login: e.logins, Codes: codes, Keys: keys, Devices: e.devices,
+	e.http = s.telemetry.WrapHTTP(httpapi.New(httpapi.Deps{Login: e.logins, Codes: e.codes, Keys: keys, Devices: e.devices,
 		Accounts: accounts, CookieSecure: true, Log: e.log, Stopping: stopping}))
 	return e
 }

@@ -13,6 +13,8 @@ Accounts, login, tokens, devices, profiles, blocks and contact matching.
 ```go
 type SMSSender interface { Send(ctx context.Context, to Phone, text string) error }
 // sms.Twilio: a real HTTP sender, tested against httptest.
+// sms.Verify: Twilio Verify. It is a CodeProvider: it makes, sends and checks the code itself.
+type CodeProvider interface { Start(ctx, to) error; Check(ctx, to, code) (bool, error) }
 // sms.DevOutbox: writes dev:otp:{phone}; the admin port serves GET /dev/otp?phone= . Only with APP_ENV=dev.
 
 type ChatDevices interface {
@@ -28,8 +30,11 @@ type ChatDevices interface {
 2. In one transaction, with an advisory lock on the number: count the codes of the last hour; refuse at 3; store the challenge with a hashed code. Old unused codes of the same number and install end.
 3. Send the SMS after the commit, once. If that fails, answer 503. The code still counts, so a broken provider cannot be used to send without a limit.
 
+With a `CodeProvider`, the stored challenge has no hash yet, and step 3 asks the provider to send its own code. With `DEMO_LOGIN`, a fictional number (+1 xxx 555 01xx) gets a code made here, in the answer as `demo_code`, and no SMS.
+
 **Check an OTP**
 
+0. Only if the challenge has no hash: ask the provider, before the transaction. A right code stores its hash, because the provider accepts a code once and the app may repeat the request. A wrong one is counted in step 2. If the provider is down, answer 503 and count nothing. Twilio keeps one code for a number for 10 minutes and allows 5 guesses for it on all devices together; after that the answer is `expired`, also for the owner, until the 10 minutes are over.
 1. Lock the challenge row. It must belong to this `install_id` and be younger than 5 minutes.
 2. Wrong code: count it. At the third, end the challenge and set the wait for this install: 5 minutes, 1 hour, 12 hours, then 24 hours each time. A correct code resets the count.
 3. Right code, in one transaction: mark it used; find the user by number, or create the user and the number; create the device as `pending` with `challenge_id`. A deleted account's number is free, so it gives a new user.
@@ -96,7 +101,7 @@ The 401 `session_ended` has `reason`: `logged_out`, `removed`, `account_deleted`
 
 ## Configuration
 
-`JWT_KEYS_DIR`, `ACCESS_TOKEN_TTL` `10m`, `OTP_PEPPER` and `REFRESH_KEY` (secrets), `SMS_SENDER` `dev` or `twilio`, `TWILIO_BASE_URL`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM`, `COOKIE_SECURE` (`true`; Chrome and Firefox accept it on localhost), `CONTACT_CHECKS_PER_DAY` `5000`.
+`JWT_KEYS_DIR`, `ACCESS_TOKEN_TTL` `10m`, `OTP_PEPPER` and `REFRESH_KEY` (secrets), `SMS_SENDER` `dev`, `twilio` or `twilio_verify`, `TWILIO_VERIFY_URL`, `TWILIO_VERIFY_SERVICE`, `TWILIO_API_KEY`, `TWILIO_API_SECRET` (secret), `DEMO_LOGIN` `false`, `TWILIO_BASE_URL`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM`, `COOKIE_SECURE` (`true`; Chrome and Firefox accept it on localhost), `CONTACT_CHECKS_PER_DAY` `5000`.
 
 ## Metrics
 

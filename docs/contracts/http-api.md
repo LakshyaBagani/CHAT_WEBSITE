@@ -33,7 +33,7 @@ JSON over HTTPS through the gateway. Locally: `http://localhost:18080`.
 
 | Request | Body | Answer |
 |---|---|---|
-| `POST /v1/auth/otp` | `phone` (E.164), `install_id` (UUID made at install) | 202 `challenge_id`, `expires_at_ms`. 429 `otp_limit` (3 an hour for the number) or `wait` (this install guessed wrong), with `retry_after_ms` |
+| `POST /v1/auth/otp` | `phone` (E.164), `install_id` (UUID made at install) | 202 `challenge_id`, `expires_at_ms`, and `demo_code` only for a demo number. 400 `invalid` if no code can be sent to the number. 429 `otp_limit` (3 an hour for the number) or `wait` (this install guessed wrong), with `retry_after_ms` |
 | `POST /v1/auth/verify` | `challenge_id`, `install_id`, `code`, `device_name`, `keep_old_phone` | 200 session, see below. 400 `wrong_code` with `tries_left`; 429 `wait`; 410 `expired` |
 | `POST /v1/auth/refresh` | Phone: `refresh_token`. Website: cookie `chat_rt`, empty body | 200 session. 401 `session_ended` with `reason`: `logged_out`, `removed`, `account_deleted`, `expired` |
 | `POST /v1/link/sessions` | `device_name` | 201 `link_id`, `secret`, `code` (8 characters), `qr` (text for the QR code), `expires_at_ms`. Lasts 3 minutes |

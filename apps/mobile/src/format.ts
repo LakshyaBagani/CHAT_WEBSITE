@@ -28,3 +28,7 @@ export function toNumber(text: string): string | null {
 }
 export const showNumber = (phone: string): string => parsePhoneNumberFromString(phone)?.formatInternational() ?? phone;
 export const errorText = (e: unknown): string => (e instanceof Error && e.message ? e.message : 'Something went wrong. Try again.');
+
+const demoAreas = [202, 212, 213, 303, 305, 312, 404, 415, 512, 617, 702, 713];
+/** A number that nobody can own: +1 xxx 555 01xx is kept for examples. */
+export const demoNumber = (random = Math.random): string => `+1${demoAreas[Math.floor(random() * demoAreas.length)]}55501${String(Math.floor(random() * 100)).padStart(2, '0')}`;

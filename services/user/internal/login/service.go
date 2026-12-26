@@ -59,6 +59,9 @@ func (s *Service) Verify(ctx context.Context, in VerifyInput) (Session, error) {
 
 func (s *Service) verify(ctx context.Context, in VerifyInput) (Session, error) {
 	now := dbTime(s.Now())
+	if err := s.Codes.Confirm(ctx, in.Attempt, postgres.Login, now); err != nil {
+		return Session{}, err
+	}
 	var p prepared
 	// A guess counts even if the caller hangs up while it is checked.
 	err := s.DB.InTx(context.WithoutCancel(ctx), "login_prepare", func(ctx context.Context, tx *postgres.Tx) error {

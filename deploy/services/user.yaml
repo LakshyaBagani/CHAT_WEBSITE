@@ -17,7 +17,11 @@ services:
       JWT_KEYS_DIR: /keys
       OTP_PEPPER: ${OTP_PEPPER}
       REFRESH_KEY: ${REFRESH_KEY}
-      SMS_SENDER: dev
+      SMS_SENDER: ${SMS_SENDER:-dev}
+      TWILIO_VERIFY_SERVICE: ${TWILIO_VERIFY_SERVICE:-}
+      TWILIO_API_KEY: ${TWILIO_API_KEY:-}
+      TWILIO_API_SECRET: ${TWILIO_API_SECRET:-}
+      DEMO_LOGIN: ${DEMO_LOGIN:-false}
       GOMEMLIMIT: 80MiB
     volumes: [./keys:/keys:ro]
     ports: [127.0.0.1:19106:9100]
