@@ -9,6 +9,7 @@ services:
     environment:
       APP_ENV: dev
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_SLOW_MS: ${LOG_SLOW_MS:-1000}
       # Without the observability profile nothing listens there. The services
       # then drop traces and say so in one log line a minute.
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317

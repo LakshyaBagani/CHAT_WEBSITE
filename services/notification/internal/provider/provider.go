@@ -124,7 +124,7 @@ func inTrouble(err error) bool {
 // Send sends, or answers notification.ErrPaused at once.
 func (g *Guarded) Send(ctx context.Context, p notification.Push) error {
 	err := g.breaker.Do(func() error {
-		done := g.tel.Dependency(g.name, "send")
+		done := g.tel.Dependency(ctx, g.name, "send")
 		err := g.sender.Send(ctx, p)
 		if inTrouble(err) {
 			done(err)

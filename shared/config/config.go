@@ -31,12 +31,19 @@ func (e *Env) UnmarshalText(text []byte) error {
 	return errors.New("must be dev or prod")
 }
 
+// Millis is a number of milliseconds, for a variable whose name ends in _MS.
+type Millis uint32
+
+// Duration converts it.
+func (m Millis) Duration() time.Duration { return time.Duration(m) * time.Millisecond }
+
 // Common has the settings of every service. Embed it in the service's struct.
 type Common struct {
 	Env          Env        `env:"APP_ENV"`
 	Service      string     `env:"SERVICE_NAME"`
 	Instance     string     `env:"INSTANCE_ID"`
 	LogLevel     slog.Level `env:"LOG_LEVEL" default:"info"`
+	LogSlow      Millis     `env:"LOG_SLOW_MS" default:"1000"` // 0: slow requests get no line
 	HTTPAddr     string     `env:"HTTP_ADDR" default:":8080"`
 	GRPCAddr     string     `env:"GRPC_ADDR" default:":9090"`
 	AdminAddr    string     `env:"ADMIN_ADDR" default:":9100"`

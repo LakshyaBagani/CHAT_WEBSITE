@@ -1,0 +1,17 @@
+  <!-- Goes into the logback.xml of the image, see deploy/compose.yaml. Cassandra
+       writes slow reads (over 500 ms) only to a file in the container. This shows
+       them on stdout too. Their CQL has values in it, such as the id of a user,
+       so each value becomes "?". -->
+  <appender name="SLOW_READS" class="ch.qos.logback.core.ConsoleAppender">
+    <filter class="ch.qos.logback.classic.filter.LevelFilter">
+      <level>DEBUG</level>
+      <onMatch>ACCEPT</onMatch>
+      <onMismatch>DENY</onMismatch>
+    </filter>
+    <encoder>
+      <pattern>%-5level [%thread] %date{"yyyy-MM-dd'T'HH:mm:ss,SSS", UTC} %F:%L - %replace(%msg){"(=|&lt;|>|IN) ('(?:[^']|'')*'|[(](?:'(?:[^']|'')*'|[^)'])*[)]|[^ ]+)", "$1 ?"}%n</pattern>
+    </encoder>
+  </appender>
+  <logger name="org.apache.cassandra.db.monitoring" level="DEBUG">
+    <appender-ref ref="SLOW_READS" />
+  </logger>

@@ -167,7 +167,7 @@ func (db *DB) tryTx(ctx context.Context, operation string, fn func(context.Conte
 func (db *DB) call(ctx context.Context, operation string, fn func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, timeLimit)
 	defer cancel()
-	done := db.telemetry.Dependency("postgres", operation)
+	done := db.telemetry.Dependency(ctx, "postgres", operation)
 	err := db.breaker.Do(func() error { return fn(ctx) })
 	if isAnswer(err) {
 		done(nil)

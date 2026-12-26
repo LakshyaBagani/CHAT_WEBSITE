@@ -195,7 +195,7 @@ func (b *Bucket) Delete(ctx context.Context, key string) error {
 
 func (b *Bucket) do(ctx context.Context, operation string, call func(context.Context) error) error {
 	err := b.guard.Do(ctx, limits, func(ctx context.Context) error {
-		done := b.telemetry.Dependency("storage", operation)
+		done := b.telemetry.Dependency(ctx, "storage", operation)
 		err := translate(call(ctx))
 		if isAnswer(err) {
 			done(nil)

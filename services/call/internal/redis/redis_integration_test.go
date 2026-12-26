@@ -3,6 +3,7 @@
 package redis_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -17,7 +18,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
-func unmeasured(string, string) func(error) { return func(error) {} }
+func unmeasured(context.Context, string, string) func(error) { return func(error) {} }
 
 func TestRedis(t *testing.T) {
 	t.Parallel()

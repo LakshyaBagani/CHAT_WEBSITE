@@ -72,6 +72,7 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 		_ = tel.Shutdown(ctx) // without a collector this always fails, and it was logged
 	}()
 	log := logging.New(os.Stdout, options, tel.LogHandler())
+	tel.LogProblems(log, s.LogSlow.Duration())
 
 	zoo, err := shardroute.Dial(s.ZooKeeper, zooKeeperTimeout, log)
 	if err != nil {

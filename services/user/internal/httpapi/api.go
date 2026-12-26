@@ -48,7 +48,7 @@ func New(d Deps) *http.ServeMux {
 	open("POST /v1/auth/verify", a.verify)
 	open("POST /v1/auth/refresh", a.refresh)
 	open("POST /v1/link/sessions", a.startLink)
-	open("GET /v1/link/sessions/{link_id}", a.waitLink)
+	open(WaitLink, a.waitLink)
 	open("GET /.well-known/jwks.json", a.jwks)
 
 	anyDevice("POST /v1/auth/logout", a.logout)

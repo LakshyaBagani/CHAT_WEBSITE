@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,29 +17,41 @@ import (
 //
 // WebSocket upgrades are neither traced nor measured. They last for hours, and
 // each frame has its own trace.
-func (t *Telemetry) WrapHTTP(mux http.Handler) http.Handler {
+//
+// waiting are the routes that keep a request waiting on purpose, as in the mux.
+// LogProblems does not call them slow.
+func (t *Telemetry) WrapHTTP(mux http.Handler, waiting ...string) http.Handler {
 	measured := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		mux.ServeHTTP(sw, r)
 
-		route := r.Pattern // set by the mux
-		if route == "" {
-			route = "unmatched"
-		}
+		route, took := routeOf(r), time.Since(start)
 		trace.SpanFromContext(r.Context()).SetName(route)
-		t.metrics.httpServer.WithLabelValues(route, strconv.Itoa(sw.status)).Observe(time.Since(start).Seconds())
+		t.metrics.httpServer.WithLabelValues(route, strconv.Itoa(sw.status)).Observe(took.Seconds())
+		t.problems.request(r.Context(), route, sw.status, took, slices.Contains(waiting, route))
 	})
 	traced := otelhttp.NewHandler(measured, "http",
 		otelhttp.WithTracerProvider(t.traces), otelhttp.WithPropagators(t.propagator))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-			mux.ServeHTTP(w, r)
+			start := time.Now()
+			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+			mux.ServeHTTP(sw, r)
+			t.problems.request(r.Context(), routeOf(r), sw.status, time.Since(start), true) // it can be refused
 			return
 		}
 		traced.ServeHTTP(w, r)
 	})
+}
+
+// routeOf returns the pattern that the mux has found.
+func routeOf(r *http.Request) string {
+	if r.Pattern == "" {
+		return "unmatched"
+	}
+	return r.Pattern
 }
 
 // statusWriter remembers the status code of the answer.

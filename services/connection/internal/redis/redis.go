@@ -24,7 +24,7 @@ const (
 )
 
 // Dependency measures one call; see telemetry.Telemetry.
-type Dependency func(dependency, operation string) (done func(error))
+type Dependency func(ctx context.Context, dependency, operation string) (done func(error))
 
 // Client runs commands with a time limit and a breaker.
 type Client struct {
@@ -76,7 +76,7 @@ func (c *Client) do(ctx context.Context, operation string, n int, within time.Du
 		_, err = c.breaker.Execute(func() (struct{}, error) {
 			ctx, cancel := context.WithTimeout(ctx, within)
 			defer cancel()
-			done := c.measure("redis", operation)
+			done := c.measure(ctx, "redis", operation)
 			err := f(ctx)
 			done(err)
 			return struct{}{}, err

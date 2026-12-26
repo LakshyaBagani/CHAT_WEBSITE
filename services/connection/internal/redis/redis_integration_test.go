@@ -19,7 +19,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
-func unmeasured(string, string) func(error) { return func(error) {} }
+func unmeasured(context.Context, string, string) func(error) { return func(error) {} }
 
 func setup(t *testing.T) (*redis.Client, *goredis.Client, *testkit.Clock) {
 	t.Helper()

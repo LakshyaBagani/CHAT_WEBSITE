@@ -155,7 +155,7 @@ func TestResult(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := result(tt.err); got != tt.want {
+			if got := resultOf(tt.err); got != tt.want {
 				t.Errorf("result = %q, want %q", got, tt.want)
 			}
 		})

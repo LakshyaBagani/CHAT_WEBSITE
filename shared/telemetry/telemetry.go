@@ -49,6 +49,7 @@ type Telemetry struct {
 	tracer     trace.Tracer
 	propagator propagation.TextMapPropagator
 	metrics    *metrics
+	problems   *problems
 }
 
 // New connects the exporters. It does not wait for the collector: a server also
@@ -62,6 +63,7 @@ func New(ctx context.Context, o Options, log *slog.Logger) (*Telemetry, error) {
 		Registry:   prometheus.NewRegistry(),
 		service:    o.Service,
 		propagator: propagation.TraceContext{},
+		problems:   newProblems(slog.New(slog.DiscardHandler), 0),
 	}
 	t.metrics = newMetrics(t.Registry)
 	t.Registry.MustRegister(

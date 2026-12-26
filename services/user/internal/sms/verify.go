@@ -78,7 +78,7 @@ func (v *Verify) call(ctx context.Context, operation, resource string, form url.
 	if err != nil {
 		return errors.New("twilio: the base URL is not valid")
 	}
-	done := v.telemetry.Dependency("sms", operation)
+	done := v.telemetry.Dependency(ctx, "sms", operation)
 	err = v.breaker.Do(func() error {
 		return post(ctx, v.client, address, v.options.APIKey, v.options.APISecret, form, answer)
 	})

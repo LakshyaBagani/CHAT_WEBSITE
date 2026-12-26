@@ -105,6 +105,7 @@ func serve(ctx context.Context) (err error) {
 		}
 	}()
 	log := logging.New(os.Stdout, logOptions, t.LogHandler())
+	t.LogProblems(log, s.LogSlow.Duration())
 	m := metrics.New(t.Registry)
 
 	// Clients. None of them connects before it is used.
@@ -186,7 +187,7 @@ func serve(ctx context.Context) (err error) {
 		Handler: t.WrapHTTP(httpapi.New(httpapi.Deps{
 			Login: logins, Codes: codes, Keys: keys, Devices: devices, Accounts: accounts,
 			CookieSecure: s.CookieSecure, Log: log, Stopping: stopping,
-		})),
+		}), httpapi.WaitLink),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      35 * time.Second, // a website waits 25 s for its phone

@@ -3,6 +3,9 @@
 # database. Safe to run again; it also applies changed passwords.
 set -euo pipefail
 
+# PostgreSQL logs slow and failed statements. The ones here hold passwords.
+export PGOPTIONS='-c log_min_duration_statement=-1 -c log_lock_waits=off -c log_min_error_statement=panic'
+
 for service in user group media notification; do
   database="${service}_db"
   login="${service}_service"

@@ -20,6 +20,24 @@ Nothing is really sent locally:
 - The last login code of a number: `http://localhost:19106/dev/otp?phone=%2B14155550123`
 - The last 100 pushes: `http://localhost:19110/dev/pushes`
 
+## Finding out what went wrong
+
+Every part writes what failed and what was slow to its log: `make logs`, or `make logs s=gateway` for one. With `make obs-up` the lines of our own services are in Grafana too.
+
+| Container | Lines about |
+|---|---|
+| `gateway` | Answers with status 400 or more, answers that broke off, and requests of 1 second or more. A WebSocket only if it was refused |
+| Our services | [Failed and slow requests](../docs/LLD.md#8-observability), and calls to other systems. `LOG_SLOW_MS=200 make up` changes what counts as slow |
+| `postgres` | Statements of 500 ms or more, and waits of 1 second or more for a lock |
+| `cassandra` | Reads of 500 ms or more, every 5 seconds (`MonitoringTask`), and pauses of 200 ms or more for garbage collection (`GCInspector`) |
+
+No line has the values: ids in a path become `*`, and those in a statement `$1` or `?`. The lines of the gateway are JSON:
+
+- **`flags`** says why the gateway gave up: `UpstreamRequestTimeout` (the service was too slow), `UpstreamConnectionFailure` and `NoHealthyUpstream` (it is not there), `UpstreamOverflow` (too many connections or requests for the gateway's own limit), `RateLimited`. With `-` and the `reason` `via_upstream`, the service answered this itself.
+- **`status` 0:** the client left before there was an answer.
+- **`time`** is when the request began. Envoy writes the lines up to 10 seconds late.
+- **`traceparent`** is there if the client sent this header. The trace id in it is the `trace_id` in the lines of the services.
+
 ## Adding a service
 
 **1. The module.** `services/<name>/` with `cmd/<name>/main.go`, added to `go.work`. Images are built without the workspace, so `go.mod` names the two local modules:

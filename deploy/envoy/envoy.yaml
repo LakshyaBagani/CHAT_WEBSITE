@@ -29,8 +29,56 @@ static_resources:
                 request_headers_timeout: 10s
                 common_http_protocol_options:
                   headers_with_underscores_action: REJECT_REQUEST
+                # One line for each request that failed or took a second or more.
+                # No line for a WebSocket that was open (status 101): its end looks
+                # the same here whether the app closed it or a server died.
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    filter:
+                      or_filter:
+                        filters:
+                          - status_code_filter:
+                              comparison: { op: GE, value: { default_value: 400, runtime_key: none } }
+                          - and_filter:
+                              filters:
+                                - status_code_filter:
+                                    comparison: { op: NE, value: { default_value: 101, runtime_key: none } }
+                                - or_filter:
+                                    filters:
+                                      # The answer broke off after a good status.
+                                      - response_flag_filter: { flags: [UC, UR, LR, UT, UPE, SI, DT, OM] }
+                                      - and_filter:
+                                          filters:
+                                            - duration_filter:
+                                                comparison: { op: GE, value: { default_value: 1000, runtime_key: none } }
+                                            # This route waits up to 25 s on purpose.
+                                            - header_filter:
+                                                header:
+                                                  name: ":path"
+                                                  string_match: { safe_regex: { regex: "/v1/link/sessions/[^/]+" } }
+                                                  invert_match: true
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      # Nothing here may tell who asked: no address, no token, no
+                      # cookie, no query, and no ids in the path.
+                      log_format:
+                        json_format:
+                          time: "%START_TIME%"
+                          method: "%REQ(:METHOD)%"
+                          path: "%DYNAMIC_METADATA(access_log:path)%"
+                          status: "%RESPONSE_CODE%"
+                          flags: "%RESPONSE_FLAGS_LONG%"
+                          reason: "%RESPONSE_CODE_DETAILS%"
+                          duration_ms: "%DURATION%"
+                          upstream: "%UPSTREAM_HOST%"
+                          upstream_ms: "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+                          bytes_in: "%BYTES_RECEIVED%"
+                          bytes_out: "%BYTES_SENT%"
+                          request_id: "%REQ(X-REQUEST-ID)%"
+                          traceparent: "%REQ(TRACEPARENT):55%"
                 http_filters:
-                  # 1. Nobody outside may say who the user is.
+                  # 1. Nobody outside may say who the user is. The last header is
+                  # the path without the query, for the next step.
                   - name: envoy.filters.http.header_mutation
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
@@ -39,7 +87,25 @@ static_resources:
                           - remove: x-user-id
                           - remove: x-device-id
                           - remove: x-device-kind
-                  # 2. Check the token and set the three headers from it.
+                          - append:
+                              header: { key: x-log-path, value: "%PATH(NQ:PATH)%" }
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  # 2. The path for the access log. Every part that does not look
+                  # like a word becomes *, because it can be the id of a user or a
+                  # file. "v1" stays: it has only two characters.
+                  - name: envoy.filters.http.header_to_metadata
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
+                      request_rules:
+                        - header: x-log-path
+                          remove: true
+                          on_header_present:
+                            metadata_namespace: access_log
+                            key: path
+                            regex_value_rewrite:
+                              pattern: { regex: "/([^a-z/]|[^/]{2,}[^a-z_/-])[^/]*" }
+                              substitution: "/*"
+                  # 3. Check the token and set the three headers from it.
                   - name: envoy.filters.http.jwt_authn
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
@@ -88,7 +154,7 @@ static_resources:
                         - match: { path_separated_prefix: /v1/link/sessions }
                         - match: { path_separated_prefix: /v1 }
                           requires: { provider_name: access }
-                  # 3. Limits. The buckets are chosen by the routes below.
+                  # 4. Limits. The buckets are chosen by the routes below.
                   - name: envoy.filters.http.local_ratelimit
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit

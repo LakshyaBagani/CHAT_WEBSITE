@@ -20,7 +20,7 @@ func (t *Telemetry) StartProduce(ctx context.Context, r *kgo.Record) (_ context.
 		trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(attribute.String("messaging.destination.name", r.Topic)))
 	t.propagator.Inject(ctx, headerCarrier{r})
-	measured := t.Dependency("kafka", "produce")
+	measured := t.Dependency(ctx, "kafka", "produce")
 	return ctx, func(err error) {
 		measured(err)
 		endSpan(span, err)
