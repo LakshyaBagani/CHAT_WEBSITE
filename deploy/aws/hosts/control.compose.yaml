@@ -1,0 +1,137 @@
+# The control host: the graphs, and the jobs that prepare the databases once.
+# jobs.sh runs the jobs one after the other. All of them may run again: they
+# change nothing that is there already.
+name: load-test
+
+x-job: &job
+  network_mode: host
+  restart: "no"
+  profiles: [jobs]
+
+services:
+  prometheus:
+    container_name: prometheus
+    image: ${PROMETHEUS_IMAGE:?}
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.listen-address=127.0.0.1:9090
+      - --web.enable-admin-api # for the copy that export.sh takes
+    volumes:
+      - /opt/load-test/rendered/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - /opt/load-test/hosts/local/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - /var/lib/load/prometheus:/prometheus
+
+  grafana:
+    container_name: grafana
+    image: ${GRAFANA_IMAGE:?}
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - /opt/load-test/hosts/control/datasource.yaml:/etc/grafana/provisioning/datasources/datasource.yaml:ro
+      - /opt/load-test/hosts/local/dashboards/files.yaml:/etc/grafana/provisioning/dashboards/files.yaml:ro
+      - /opt/load-test/hosts/local/dashboards/services.json:/var/lib/grafana/dashboards/services.json:ro
+
+  # One database and one login for each service, as locally, and a login that
+  # may only look at statistics. The administrator of RDS is not a superuser:
+  # with createrole_self_grant it may make databases for the logins it makes.
+  postgres-init:
+    <<: *job
+    container_name: postgres-init
+    image: ${POSTGRES_IMAGE:?}
+    entrypoint: [bash, -ec, "bash /init.sh && psql --quiet --no-psqlrc -v ON_ERROR_STOP=1 -f /monitor.sql"]
+    environment:
+      PGHOST: ${POSTGRES_HOST:?}
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_ADMIN_PASSWORD:?}
+      PGSSLMODE: require
+      PGCONNECT_TIMEOUT: "5"
+      PGOPTIONS: -c createrole_self_grant=set,inherit
+      USER_DB_PASSWORD: ${USER_DB_PASSWORD:?}
+      GROUP_DB_PASSWORD: ${GROUP_DB_PASSWORD:?}
+      MEDIA_DB_PASSWORD: ${MEDIA_DB_PASSWORD:?}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:?}
+    volumes:
+      - /opt/load-test/rendered/postgres-init.sh:/init.sh:ro
+      - /opt/load-test/hosts/control/monitor.sql:/monitor.sql:ro
+    tmpfs: [/var/lib/postgresql]
+
+  cassandra-init:
+    <<: *job
+    container_name: cassandra-init
+    image: ${CASSANDRA_IMAGE:?}
+    entrypoint: [cqlsh, "${CASSANDRA_FIRST:?}", --request-timeout=30, -f, /keyspace.cql]
+    volumes: [/opt/load-test/rendered/keyspace.cql:/keyspace.cql:ro]
+    tmpfs: [/var/lib/cassandra]
+
+  kafka-init:
+    <<: *job
+    container_name: kafka-init
+    image: ${KAFKA_IMAGE:?}
+    entrypoint: [bash, /init.sh]
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx256m
+    volumes:
+      - /opt/load-test/rendered/kafka-init.sh:/init.sh:ro
+      - /opt/load-test/rendered/topics.txt:/topics.txt:ro
+    tmpfs: [/mnt/shared/config, /etc/kafka/secrets, /var/lib/kafka/data]
+
+  user-migrate:
+    <<: *job
+    container_name: user-migrate
+    image: load-test/user:${SERVICES_TAG:?}
+    command: [migrate]
+    environment:
+      POSTGRES_DSN: postgres://user_service:${USER_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/user_db?sslmode=require
+
+  group-migrate:
+    <<: *job
+    container_name: group-migrate
+    image: load-test/group:${SERVICES_TAG:?}
+    command: [migrate]
+    environment:
+      POSTGRES_DSN: postgres://group_service:${GROUP_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/group_db?sslmode=require
+
+  media-migrate:
+    <<: *job
+    container_name: media-migrate
+    image: load-test/media:${SERVICES_TAG:?}
+    command: [migrate]
+    environment:
+      POSTGRES_DSN: postgres://media_service:${MEDIA_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/media_db?sslmode=require
+
+  notification-migrate:
+    <<: *job
+    container_name: notification-migrate
+    image: load-test/notification:${SERVICES_TAG:?}
+    command: [migrate]
+    environment:
+      POSTGRES_DSN: postgres://notification_service:${NOTIFICATION_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/notification_db?sslmode=require
+
+  chat-migrate:
+    <<: *job
+    container_name: chat-migrate
+    image: load-test/chat:${SERVICES_TAG:?}
+    command: [migrate]
+    environment:
+      CASSANDRA_HOSTS: ${CASSANDRA_HOSTS:?}
+      CASSANDRA_KEYSPACE: chat
+
+  chat-ring-init:
+    <<: *job
+    container_name: chat-ring-init
+    image: load-test/chat:${SERVICES_TAG:?}
+    command: ring init ${RING:?}
+    environment:
+      ZOOKEEPER_SERVERS: ${ZOOKEEPER_SERVERS:?}

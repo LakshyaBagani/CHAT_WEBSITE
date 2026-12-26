@@ -1,0 +1,8 @@
+[Unit]
+Description=Copies logs and evidence to the bucket
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/load-test/upload.env
+ExecStart=/bin/bash /opt/load-test/hosts/upload.sh
+Nice=10

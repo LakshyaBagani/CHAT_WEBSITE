@@ -1,0 +1,70 @@
+# One of three machines, each with a Kafka broker, which is also a controller,
+# and a ZooKeeper server.
+name: load-test
+
+x-service: &service
+  network_mode: host
+  restart: unless-stopped
+  ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
+
+services:
+  kafka:
+    <<: *service
+    container_name: kafka
+    image: ${KAFKA_IMAGE:?}
+    stop_grace_period: 60s
+    environment:
+      CLUSTER_ID: Y2hhdC1sb2FkLXRlc3QtMQ
+      KAFKA_NODE_ID: ${HOST_NUMBER:?}
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://${HOST_IP:?}:9092,CONTROLLER://${HOST_IP:?}:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${HOST_IP:?}:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: ${KAFKA_VOTERS:?}
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # A record is confirmed when 2 of its 3 copies have it.
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "3"
+      KAFKA_MIN_INSYNC_REPLICAS: "2"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "24"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: "3"
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: "2"
+      # The topics keep records for days. This keeps the disk from filling up
+      # first: 24 partitions of at most 1.5 GB for each topic.
+      KAFKA_LOG_RETENTION_BYTES: "1610612736"
+      KAFKA_LOG_SEGMENT_BYTES: "268435456"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP:--Xms4g -Xmx4g}
+      # With an agent, Java cannot use the prepared classes in the image. It would
+      # log that as an error at every start, so it does not even try.
+      # The command line tools read this too and would want the same port. So:
+      # stack exec -e KAFKA_OPTS= kafka /opt/kafka/bin/kafka-topics.sh ...
+      KAFKA_OPTS: -javaagent:/jmx/exporter.jar=7072:/jmx/kafka.yaml -Xshare:off
+    volumes:
+      - /var/lib/kafka:/var/lib/kafka
+      - /opt/load-test/hosts/kafka/metrics.yaml:/jmx/kafka.yaml:ro
+      - /opt/load-test/bin/jmx-exporter.jar:/jmx/exporter.jar:ro
+
+  zookeeper:
+    <<: *service
+    container_name: zookeeper
+    image: ${ZOOKEEPER_IMAGE:?}
+    environment:
+      ZOO_MY_ID: ${HOST_NUMBER:?}
+      ZOO_SERVERS: ${ZOOKEEPER_ENSEMBLE:?}
+      ZOO_STANDALONE_ENABLED: "false"
+      ZOO_4LW_COMMANDS_WHITELIST: ruok,srvr
+      ZOO_ADMINSERVER_ENABLED: "false"
+      ZOO_AUTOPURGE_PURGEINTERVAL: "24"
+      ZOO_CFG_EXTRA: >-
+        metricsProvider.className=org.apache.zookeeper.metrics.prometheus.PrometheusMetricsProvider
+        metricsProvider.httpPort=7073
+      JVMFLAGS: -Xmx1g
+    volumes:
+      # On the system disk, away from Kafka's writes.
+      - /var/lib/zookeeper/data:/data
+      - /var/lib/zookeeper/log:/datalog

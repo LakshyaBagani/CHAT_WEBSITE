@@ -1,0 +1,46 @@
+# One Cassandra node. Every row has a copy on 3 nodes.
+name: load-test
+
+services:
+  cassandra:
+    container_name: cassandra
+    image: ${CASSANDRA_IMAGE:?}
+    network_mode: host
+    restart: unless-stopped
+    ulimits: { nofile: { soft: 1048576, hard: 1048576 }, memlock: -1 }
+    stop_grace_period: 60s
+    # As in deploy/compose.yaml, a write is confirmed only after it is on the
+    # disk; here the commit log also has a disk of its own.
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        yaml=/etc/cassandra/cassandra.yaml
+        sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' \
+          -e 's|^\(# \)\{0,1\}commitlog_directory: .*|commitlog_directory: /var/lib/cassandra-commitlog|' $$yaml
+        grep -qx 'commitlog_sync: batch' $$yaml
+        grep -qx 'commitlog_directory: /var/lib/cassandra-commitlog' $$yaml
+        # A copy: the image changes the owner of all files in that folder, and
+        # stops if it may not.
+        cp /logback.xml /etc/cassandra/logback.xml
+        chown cassandra /var/lib/cassandra /var/lib/cassandra-commitlog
+        exec docker-entrypoint.sh cassandra -f
+    environment:
+      CASSANDRA_CLUSTER_NAME: load-test
+      CASSANDRA_SEEDS: ${CASSANDRA_SEEDS:?}
+      CASSANDRA_LISTEN_ADDRESS: ${HOST_IP:?}
+      CASSANDRA_BROADCAST_ADDRESS: ${HOST_IP:?}
+      # Of 32 GB. The rest is for the page cache and what is outside the heap.
+      MAX_HEAP_SIZE: ${CASSANDRA_HEAP:-12G}
+      # Each node is told its 16 places in the ring, evenly spread. Without this
+      # the nodes would have to join one after the other, for minutes.
+      JVM_EXTRA_OPTS: >-
+        -Dcassandra.initial_token=${CASSANDRA_TOKENS:?}
+        -Dcassandra.auto_bootstrap=false
+        -javaagent:/jmx/exporter.jar=7072:/jmx/cassandra.yaml
+    volumes:
+      - /var/lib/cassandra:/var/lib/cassandra
+      - /var/lib/cassandra-commitlog:/var/lib/cassandra-commitlog
+      - /opt/load-test/hosts/cassandra/logback.xml:/logback.xml:ro
+      - /opt/load-test/hosts/cassandra/metrics.yaml:/jmx/cassandra.yaml:ro
+      - /opt/load-test/bin/jmx-exporter.jar:/jmx/exporter.jar:ro

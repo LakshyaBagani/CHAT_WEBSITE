@@ -1,0 +1,22 @@
+# What Kafka shows on port 7072: load, delays, and whether copies fall behind.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+includeObjectNames:
+  - "kafka.server:type=BrokerTopicMetrics,name=*"
+  - "kafka.server:type=BrokerTopicMetrics,name=*,topic=*"
+  - "kafka.server:type=ReplicaManager,name=*"
+  - "kafka.server:type=KafkaRequestHandlerPool,name=RequestHandlerAvgIdlePercent"
+  - "kafka.network:type=SocketServer,name=NetworkProcessorAvgIdlePercent"
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=Produce"
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=FetchConsumer"
+  - "kafka.controller:type=KafkaController,name=*"
+  - "kafka.log:type=LogFlushStats,name=LogFlushRateAndTimeMs"
+rules:
+  - pattern: 'kafka.(\w+)<type=(.+), name=(.+), topic=(.+)><>(Count|Value)'
+    name: kafka_$1_$2_$3_$5
+    labels: { topic: "$4" }
+  - pattern: 'kafka.(\w+)<type=(.+), name=(.+), request=(.+)><>(Count|50thPercentile|95thPercentile|99thPercentile|Max)'
+    name: kafka_$1_$2_$3_$5
+    labels: { request: "$4" }
+  - pattern: 'kafka.(\w+)<type=(.+), name=(.+)><>(Count|Value|OneMinuteRate|95thPercentile|99thPercentile|Max)'
+    name: kafka_$1_$2_$3_$4

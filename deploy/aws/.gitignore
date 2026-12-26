@@ -1,0 +1,11 @@
+# Terraform's state holds all passwords of a run.
+*.tfstate
+*.tfstate.*
+*.tfvars.json
+.terraform/
+crash.log
+# Settings of the operator, and what the scripts remember or download.
+/settings.env
+/.run/
+/evidence/
+__pycache__/
