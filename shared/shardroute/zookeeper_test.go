@@ -86,22 +86,36 @@ func runUntilCleanup(t *testing.T, run func(context.Context) error) (stop func()
 
 // chatServer is a candidate in this process that remembers its terms.
 type chatServer struct {
-	addr string
-	stop func()
+	addr   string
+	stop   func()
+	finish func() // what it does before a term ends; may be nil
 
 	mu     sync.Mutex
 	term   *shardroute.Term // nil while not master
 	terms  int
 	active int
 	most   int // most terms at once: must stay 1
+	ended  []endedTerm
 }
+
+type endedTerm struct{ began, stopping, ended time.Time }
 
 func startServer(t *testing.T, s *shardroute.Session, shard shardroute.ShardID, name string) *chatServer {
 	t.Helper()
-	cs := &chatServer{addr: name + ":9090"}
+	cs := &chatServer{}
+	cs.start(t, s, shard, name, func(*shardroute.Candidate) {})
+	return cs
+}
+
+// start runs the candidate after setup.
+func (cs *chatServer) start(t *testing.T, s *shardroute.Session, shard shardroute.ShardID, name string, setup func(*shardroute.Candidate)) {
+	t.Helper()
+	cs.addr = name + ":9090"
 	c := shardroute.NewCandidate(s, shard, shardroute.Server{Addr: cs.addr, Instance: name}, testLog(t).With("server", name))
+	setup(c)
 	cs.stop = runUntilCleanup(t, func(ctx context.Context) error {
 		return c.Run(ctx, func(ctx context.Context, term *shardroute.Term) error {
+			began := time.Now()
 			cs.mu.Lock()
 			cs.term = term
 			cs.terms++
@@ -109,14 +123,18 @@ func startServer(t *testing.T, s *shardroute.Session, shard shardroute.ShardID, 
 			cs.most = max(cs.most, cs.active)
 			cs.mu.Unlock()
 			<-ctx.Done()
+			stopping := time.Now()
+			if cs.finish != nil {
+				cs.finish()
+			}
 			cs.mu.Lock()
 			cs.term = nil
 			cs.active--
+			cs.ended = append(cs.ended, endedTerm{began, stopping, time.Now()})
 			cs.mu.Unlock()
 			return nil
 		})
 	})
-	return cs
 }
 
 func (cs *chatServer) grant() (shardroute.Grant, bool) {

@@ -140,6 +140,17 @@ func serve(ctx context.Context) (err error) {
 	defer zoo.Close()
 	watcher := shardroute.NewWatcher(zoo, log)
 
+	// The first failure of any part starts the shutdown. From then on this server
+	// must not ask for another shard.
+	failed, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	ready := func(ctx context.Context) error {
+		if failed.Err() != nil {
+			return errors.New("stopping")
+		}
+		return db.Ping(ctx)
+	}
+
 	// The service itself.
 	checker := access.NewChecker(cache, users, groups, tel.SetBreaker)
 	budget := actor.NewBudget(s.CacheBytes, m)
@@ -152,7 +163,8 @@ func serve(ctx context.Context) (err error) {
 				Log: db, Hints: db, Devices: deliver.New(connections), Routes: cache,
 				Tasks: events.NewTasks(producer, tel), Users: checker, Metrics: m, Logger: log,
 			},
-			Budget: budget, Hints: db, Peers: peers, Watcher: watcher, SweepEvery: s.SweepEvery, Metrics: m, Log: log,
+			Budget: budget, Hints: db, Peers: peers, Watcher: watcher, SweepEvery: s.SweepEvery,
+			BalanceAfter: s.BalanceAfter, Ready: ready, Metrics: m, Log: log,
 		})
 		parts = append(parts, shards[id])
 	}
@@ -179,10 +191,7 @@ func serve(ctx context.Context) (err error) {
 		return fmt.Errorf("grpc: %w", err)
 	}
 
-	// Groups that stop one after the other. The first failure of any part starts
-	// the shutdown.
-	failed, fail := context.WithCancelCause(ctx)
-	defer fail(nil)
+	// Groups that stop one after the other.
 	group := func() *part { return newPart(context.WithoutCancel(ctx), fail) }
 	reading, leading, serving, last := group(), group(), group(), group()
 	admin := tel.NewAdmin(db.Ping)

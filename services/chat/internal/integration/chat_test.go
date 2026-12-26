@@ -64,6 +64,7 @@ func TestChat(t *testing.T) {
 	t.Run("paused master", func(t *testing.T) { testPausedMaster(t, c) })
 	t.Run("killed masters", func(t *testing.T) { testKilledMasters(t, c) })
 	t.Run("clean stop", func(t *testing.T) { testCleanStop(t, c) })
+	t.Run("handover", func(t *testing.T) { testHandover(t, c) })
 	t.Run("new shard", func(t *testing.T) { testNewShard(t, c) })
 
 	all := c.logs()
@@ -776,6 +777,97 @@ func testCleanStop(t *testing.T, c *cluster) {
 		c.waitForMasters()
 	}
 	l.finish(t)
+}
+
+// testHandover lets one server become the master of both shards. When the others
+// are back, one of them must take a shard, and its users hardly notice.
+func testHandover(t *testing.T, c *cluster) {
+	l := startLoad(t, c, 24, 4)
+	senders := map[shardroute.ShardID]*device{} // one in each shard
+	for len(senders) < 2 {
+		d := c.user(t)
+		master, _ := c.watcher.Table().MasterOf(uuid.MustParse(d.user))
+		senders[master.Shard] = d
+	}
+	receiver := c.user(t)
+	servers := func() int {
+		a, _ := c.watcher.Table().Master("s0")
+		b, _ := c.watcher.Table().Master("s1")
+		if a.Addr == "" || b.Addr == "" {
+			return 0
+		}
+		if a.Addr == b.Addr {
+			return 1
+		}
+		return 2
+	}
+
+	for range 3 {
+		c.waitForMasters()
+		stay := c.servers[rand.N(len(c.servers))]
+		var others []*server
+		var stops sync.WaitGroup
+		for _, s := range c.servers {
+			if s != stay {
+				others = append(others, s)
+				stops.Go(func() {
+					s.signal(syscall.SIGTERM)
+					if err := s.wait(); err != nil {
+						t.Errorf("%s: %v", s.name, err)
+					}
+				})
+			}
+		}
+		stops.Wait()
+		eventually(t, "one master for both shards", func() bool { return servers() == 1 })
+		c.waitForMasters()
+		before := c.watcher.Table()
+
+		// Each sender sends one message after the other.
+		stop := make(chan struct{})
+		var longest sync.Map // time that one message needed, by shard
+		var sending sync.WaitGroup
+		for shard, from := range senders {
+			sending.Go(func() {
+				most := time.Duration(0)
+				for {
+					select {
+					case <-stop:
+						longest.Store(shard, most)
+						return
+					case <-time.After(20 * time.Millisecond):
+					}
+					start := time.Now()
+					if _, result := from.send(direct(receiver), text()); result != saved {
+						t.Errorf("result %v", result)
+					}
+					most = max(most, time.Since(start))
+				}
+			})
+		}
+		for _, s := range others {
+			c.start(s)
+		}
+		testkit.Eventually(t, 40*time.Second, "each shard to have its own server", func() bool { return servers() == 2 })
+		time.Sleep(time.Second)
+		close(stop)
+		sending.Wait()
+
+		for shard := range senders {
+			old, _ := before.Master(shard)
+			now, _ := c.watcher.Table().Master(shard)
+			value, _ := longest.Load(shard)
+			most := value.(time.Duration)
+			t.Logf("shard %s moved: %v; its slowest message needed %v", shard, now.Addr != old.Addr, most.Round(time.Millisecond))
+			if now.Addr != old.Addr && (now.Epoch <= old.Epoch || most > 2*time.Second) {
+				t.Errorf("epoch %d -> %d; a handover must be much quicker than the end of a session", old.Epoch, now.Epoch)
+			}
+		}
+	}
+	l.finish(t)
+	if err := receiver.healthy(); err != nil {
+		t.Error(err)
+	}
 }
 
 // testNewShard adds a shard while people write. The candidates for it are not

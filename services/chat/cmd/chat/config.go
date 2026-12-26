@@ -43,6 +43,8 @@ type settings struct {
 	PushWait   time.Duration `env:"CHAT_PUSH_WAIT" default:"5s"`
 	MaxTasks   int           `env:"CHAT_MAX_TASKS_PER_USER" default:"1000"`
 	SweepEvery time.Duration `env:"CHAT_SWEEP_EVERY" default:"60s"`
+
+	BalanceAfter time.Duration `env:"CHAT_BALANCE_AFTER" default:"30s"`
 }
 
 func (s *settings) check() error {
@@ -63,6 +65,9 @@ func (s *settings) check() error {
 		if !c.ok {
 			problems = append(problems, fmt.Errorf("%s: must be more than 0", c.name))
 		}
+	}
+	if s.BalanceAfter < 0 {
+		problems = append(problems, errors.New("CHAT_BALANCE_AFTER: must not be negative"))
 	}
 	sorted := slices.Sorted(slices.Values(s.Shards))
 	if len(slices.Compact(sorted)) != len(s.Shards) || slices.Contains(s.Shards, "") {

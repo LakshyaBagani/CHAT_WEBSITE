@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
@@ -120,6 +121,7 @@ type Master struct {
 type Table struct {
 	ring    *Ring
 	masters map[ShardID]Master
+	since   time.Time // when the last change was seen
 }
 
 // Ring returns the ring, or nil while it has not been read yet.

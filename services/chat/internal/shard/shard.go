@@ -47,8 +47,12 @@ type Deps struct {
 	Peers      Peers
 	Watcher    *shardroute.Watcher
 	SweepEvery time.Duration
-	Metrics    *metrics.Metrics
-	Log        *slog.Logger
+	// This server asks for the shard of a server with more shards if no master has
+	// changed for BalanceAfter (0: never) and Ready returns nil.
+	BalanceAfter time.Duration
+	Ready        func(context.Context) error
+	Metrics      *metrics.Metrics
+	Log          *slog.Logger
 }
 
 // Shard is this server's part in one shard.
@@ -124,6 +128,7 @@ func (s *Shard) Run(ctx context.Context, session *shardroute.Session) error {
 	s.follow(ctx)
 	defer func() { s.unfollow() }()
 	candidate := shardroute.NewCandidate(session, s.id, s.self, s.deps.Log)
+	candidate.Balance(s.deps.Watcher, s.deps.BalanceAfter, s.deps.Ready)
 	return candidate.Run(ctx, func(leadCtx context.Context, term *shardroute.Term) error {
 		s.unfollow()
 		s.lead(leadCtx, term)
