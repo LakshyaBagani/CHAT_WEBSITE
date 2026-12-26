@@ -111,10 +111,10 @@ export class Client {
     if (!this.installId) this.installId = randomId(this.platform.crypto.random);
     return this.installId;
   }
-  /** Asks for a login code by SMS. */
-  async requestCode(phone: string): Promise<string> {
+  /** Asks for a login code by SMS. A demo number gets no SMS: its code is in the answer. */
+  async requestCode(phone: string): Promise<{ challenge: string; demoCode?: string }> {
     const a = await this.api.post('/v1/auth/otp', { phone, install_id: await this.install() }, { auth: false });
-    return a.challenge_id;
+    return { challenge: a.challenge_id, demoCode: a.demo_code };
   }
   async verifyCode(challenge: string, code: string, deviceName: string, keepOldPhone: boolean): Promise<SessionAnswer> {
     const a = await this.api.post<SessionAnswer>('/v1/auth/verify', {
@@ -151,7 +151,7 @@ export class Client {
       await this.end('logged_out');
     } finally { this.leaving = null; }
   }
-  requestDeleteCode(): Promise<{ challenge_id: string }> { return this.api.post('/v1/account/delete-code'); }
+  requestDeleteCode(): Promise<{ challenge_id: string; demo_code?: string }> { return this.api.post('/v1/account/delete-code'); }
   async deleteAccount(challenge: string, code: string): Promise<void> {
     this.leaving = 'account_deleted';
     try {

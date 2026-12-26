@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Device from 'expo-device';
 import { ApiError } from '@chat/core';
 import { useChat, useClient } from '@chat/core/react';
-import { errorText, homePrefix, showNumber, toNumber, whileTyping } from '../format.ts';
+import { demoNumber, errorText, homePrefix, showNumber, toNumber, whileTyping } from '../format.ts';
 import { Icon } from '../ui/icons.tsx';
 import { Button, Field, IconButton, Tap, Txt } from '../ui/parts.tsx';
 import { useColors } from '../ui/theme.ts';
@@ -27,6 +27,7 @@ export const Head = ({ title, text }: { title: string; text?: string }) => <View
 const reasons: Record<string, string> = {
   removed: 'This phone was removed from your account.', account_deleted: 'Your account was deleted.', expired: 'Please log in again.', logged_out: 'You were logged out. Your account may be in use on another phone.',
 };
+const hasDemo = process.env.EXPO_PUBLIC_DEMO === '1';
 const waitText = (e: unknown): string => {
   if (!(e instanceof ApiError) || !e.retryAfterMs || !['otp_limit', 'wait'].includes(e.code)) return errorText(e);
   const s = Math.ceil(e.retryAfterMs / 1000);
@@ -37,7 +38,7 @@ export function Login() {
   const client = useClient(), c = useColors();
   const ended = useChat((st) => st.ended);
   const [phone, setPhone] = useState(homePrefix), [challenge, setChallenge] = useState<string | null>(null), [code, setCode] = useState('');
-  const [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false), [wait, setWait] = useState(0);
+  const [error, setError] = useState<string | null>(null), [busy, setBusy] = useState(false), [wait, setWait] = useState(0), [demo, setDemo] = useState(false);
   const box = useRef<ComponentRef<typeof TextInput>>(null);
   const number = toNumber(phone);
 
@@ -47,11 +48,12 @@ export function Login() {
     return () => clearTimeout(t);
   }, [wait]);
 
-  const ask = async () => {
-    if (!number) return setError('This does not look like a phone number.');
+  const ask = async (to = number) => {
+    if (!to) return setError('This does not look like a phone number.');
     setBusy(true); setError(null);
-    try { setChallenge(await client.requestCode(number)); setCode(''); setWait(30); } catch (e) { setError(waitText(e)); } finally { setBusy(false); }
+    try { const a = await client.requestCode(to); setChallenge(a.challenge); setCode(a.demoCode ?? ''); setDemo(!!a.demoCode); setWait(30); } catch (e) { setError(waitText(e)); } finally { setBusy(false); }
   };
+  const tryDemo = () => { const n = demoNumber(); setPhone(whileTyping(n)); void ask(n); };
   const check = async (value: string) => {
     if (!challenge || busy) return;
     setBusy(true); setError(null);
@@ -68,7 +70,10 @@ export function Login() {
   };
 
   if (!challenge) return (
-    <Frame foot={<Button title="Continue" onPress={ask} busy={busy} disabled={!number} />}>
+    <Frame foot={<>
+      <Button title="Continue" onPress={() => void ask()} busy={busy} disabled={!number} />
+      {hasDemo ? <Tap disabled={busy} onPress={tryDemo} style={{ alignItems: 'center', paddingVertical: 10 }}><Txt color={c.accent} bold="medium">Try the demo without a phone number</Txt></Tap> : null}
+    </>}>
       <Logo />
       <Head title="Enter your phone number" text="We will send you a code by SMS." />
       {ended ? <View style={[s.note, { backgroundColor: c.tint }]}><Txt>{reasons[ended] ?? 'You were logged out.'}</Txt></View> : null}
@@ -78,7 +83,7 @@ export function Login() {
   return (
     <Frame foot={<Button title="Continue" onPress={() => check(code)} busy={busy} disabled={code.length < 6} />}>
       <IconButton icon="back" label="Back" onPress={() => { setChallenge(null); setError(null); }} style={{ marginLeft: -12, marginBottom: 10 }} />
-      <Head title="Verify your number" text={`Enter the 6-digit code sent to\n${showNumber(number ?? phone)}`} />
+      <Head title="Verify your number" text={demo ? `${showNumber(number ?? phone)} is a demo number, so no SMS is sent. Your code is filled in. Others can use this number too, so do not write anything private.` : `Enter the 6-digit code sent to\n${showNumber(number ?? phone)}`} />
       <Pressable accessible={false} onPress={() => box.current?.focus()} style={s.code}>
         {Array.from({ length: 6 }, (_, i) => (
           <View key={i} style={[s.digit, { backgroundColor: c.field, borderColor: error ? c.end : i === Math.min(code.length, 5) ? c.accent : c.line }]}><Txt size={23} bold="medium" allowFontScaling={false}>{code[i] ?? ''}</Txt></View>
@@ -87,7 +92,7 @@ export function Login() {
           keyboardType="number-pad" textContentType="oneTimeCode" autoComplete="sms-otp" autoFocus caretHidden style={s.hidden} />
       </Pressable>
       {error ? <Txt color={c.end} style={{ marginBottom: 14 }}>{error}</Txt> : null}
-      <Tap disabled={wait > 0 || busy} onPress={ask} style={{ alignSelf: 'flex-start', paddingVertical: 8 }}><Txt color={c.accent} bold="medium">{wait > 0 ? `Send a new code in ${wait} s` : 'Send a new code'}</Txt></Tap>
+      <Tap disabled={wait > 0 || busy} onPress={() => void ask()} style={{ alignSelf: 'flex-start', paddingVertical: 8 }}><Txt color={c.accent} bold="medium">{wait > 0 ? `Send a new code in ${wait} s` : 'Send a new code'}</Txt></Tap>
     </Frame>
   );
 }
