@@ -56,7 +56,7 @@ All addresses are in `run.json`. Only private ones are allowed, so the load can 
 
 The load grows step by step. After each step the backend must meet all goals, or the climb ends. More can be added with options:
 
-- `-break`: waves of random height and length, each bigger than the one before: slow swells, sudden jumps, flickering. They go on until something fails. `-seed` repeats the same waves.
+- `-break`: waves of random height and length, each bigger than the one before: slow swells, sudden jumps, flickering. They go on until something fails, or until the highest load or the longest time of the profile is reached. `-seed` repeats the same waves.
 - `-skew`: a few users and groups get most of the messages.
 - `-reconnect`: 10,000 phones lose their connection at once.
 - `-stretch`: more messages at the top of `climb`.
