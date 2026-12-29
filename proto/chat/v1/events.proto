@@ -23,6 +23,10 @@ message CopyTask {
   }
   // Only on topic chat.copies.retry: the members still without a copy.
   repeated string only_user_ids = 7;
+  // The message that the sender had sent to this group before this one, from any
+  // device. A member's log takes this message only after that one. Empty if
+  // there is none, and on topic chat.copies.retry, whose order is enough.
+  string after_message_id = 8;
 }
 
 message DirectCopy {

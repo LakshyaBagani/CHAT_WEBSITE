@@ -308,6 +308,12 @@ type receiptJSON struct {
 	FromUserID string        `json:"from_user_id"`
 	Kind       string        `json:"kind"`
 	UpTo       *positionJSON `json:"up_to"`
+	Except     []rangeJSON   `json:"except,omitempty"`
+}
+
+type rangeJSON struct {
+	FirstMs int64 `json:"first_ms"`
+	LastMs  int64 `json:"last_ms"`
 }
 
 type readSyncJSON struct {
@@ -398,8 +404,12 @@ func entryOf(e *chatv1.LogEntry) entryJSON {
 	case *chatv1.LogEntry_Receipts:
 		receipts := make([]receiptJSON, 0, len(b.Receipts.GetReceipts()))
 		for _, r := range b.Receipts.GetReceipts() {
+			var except []rangeJSON
+			for _, x := range r.GetExcept() {
+				except = append(except, rangeJSON{x.GetFirstMs(), x.GetLastMs()})
+			}
 			receipts = append(receipts, receiptJSON{
-				chatOf(r.GetChat()), r.GetFromUserId(), word(r.GetKind(), "RECEIPT_KIND_"), positionOf(r.GetUpTo()),
+				chatOf(r.GetChat()), r.GetFromUserId(), word(r.GetKind(), "RECEIPT_KIND_"), positionOf(r.GetUpTo()), except,
 			})
 		}
 		out.Receipts = &receipts

@@ -190,7 +190,7 @@ func (c *Candidate) handOver(ctx context.Context, st status, id int64, own strin
 		}
 		epoch, err := c.claim(ctx, now)
 		if err == nil {
-			return newTerm(c.session, st, id, own, Grant{Epoch: epoch, Ring: now.ring}), nil
+			return newTerm(c.session, st, id, own, c.shard, Grant{Epoch: epoch, Ring: now.ring}), nil
 		}
 		// A conflict can also mean that another shard took a number just now.
 		if !errors.Is(err, errConflict) {

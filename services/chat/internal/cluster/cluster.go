@@ -134,7 +134,7 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 			continue
 		}
 		if actors, ok := r.local(u); ok {
-			wait, err := actors.Start(ctx, u, actor.Append{Entry: item.Entry, Trace: trace})
+			wait, err := actors.Start(ctx, u, actor.Append{Entry: item.Entry, After: item.AfterMessageId, Trace: trace})
 			if err != nil {
 				refused[item.UserId] = true
 				continue
@@ -168,11 +168,14 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 		})
 	}
 	for i, wait := range waits {
-		if _, err := wait(); err == nil {
-			mu.Lock()
+		_, err := wait()
+		mu.Lock()
+		if err == nil {
 			results[i] = chatv1.AppendResult_APPEND_RESULT_DONE
-			mu.Unlock()
+		} else if errors.Is(err, userlog.ErrOutOfOrder) {
+			results[i] = chatv1.AppendResult_APPEND_RESULT_OUT_OF_ORDER
 		}
+		mu.Unlock()
 	}
 	wg.Wait()
 	return results

@@ -41,6 +41,7 @@ type Kind string
 
 const (
 	KindDevice  Kind = "dev"
+	KindHidden  Kind = "hid" // only with Fixes.BlockedTicks
 	KindID      Kind = "id"
 	KindLast    Kind = "last"
 	KindMessage Kind = "msg"
@@ -48,7 +49,7 @@ const (
 )
 
 // Kinds has every kind of row.
-var Kinds = []Kind{KindDevice, KindID, KindLast, KindMessage, KindTask}
+var Kinds = []Kind{KindDevice, KindHidden, KindID, KindLast, KindMessage, KindTask}
 
 const (
 	messageTTL       = 30 * 24 * time.Hour
@@ -76,6 +77,8 @@ func NewBody(k Kind) (proto.Message, error) {
 	switch k {
 	case KindDevice:
 		return &chatv1.DeviceRow{}, nil
+	case KindHidden:
+		return &chatv1.HiddenRow{}, nil
 	case KindID:
 		return &chatv1.IdRow{}, nil
 	case KindLast:
@@ -123,7 +126,7 @@ func Group(id string) *commonv1.ChatRef {
 type Static struct {
 	OwnerEpoch         int64
 	Rev                int64
-	LogSeq             int64
+	LogSeq             int64 // no seq above it was given out
 	LastSavedAtMs      int64
 	DeliveredSeq       int64
 	Deleted            bool
@@ -134,6 +137,9 @@ var (
 	// ErrBusy means that too much work waits for Kafka. Nothing is dropped; the
 	// phone sends the message again.
 	ErrBusy = errors.New("too many unfinished tasks")
+	// ErrOutOfOrder means that a group message came before an earlier one of its
+	// sender.
+	ErrOutOfOrder = errors.New("an earlier message of the sender is missing")
 	// ErrNoDevice means that the user has no such device.
 	ErrNoDevice = errors.New("unknown device")
 	// ErrDeviceGone means that the device was removed or logged out, or that the

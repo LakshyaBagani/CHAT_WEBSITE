@@ -40,10 +40,31 @@ func (s *State) PlanAppend(b *Batch, entry *chatv1.LogEntry, trace map[string]st
 	return nil
 }
 
+// CheckOrder says whether a group message may be added now: the log must have the
+// message that its sender had sent before. A tick counts for everything up to a
+// message, so a later one must never come first. Its errors are ErrOutOfOrder
+// and NeedError.
+func (s *State) CheckOrder(b *Batch, id, after string) error {
+	if after == "" || b.gone() {
+		return nil
+	}
+	if known, _ := b.id(id); known != nil {
+		return nil // a repeat
+	}
+	switch before, err := b.id(after); {
+	case err != nil:
+		return err
+	case before == nil:
+		return ErrOutOfOrder
+	}
+	return nil
+}
+
 func (s *State) planCopy(b *Batch, entry *chatv1.LogEntry, trace map[string]string) error {
 	m := entry.GetMessage()
 	own := m.SenderId == s.owner.String()
 	if own && !b.otherDevice(m.SenderDeviceId, false) {
+		b.skip()
 		return nil
 	}
 	if m.PrevId != "" {
@@ -131,7 +152,11 @@ func (s *State) dropReadPushes(b *Batch, r Read) {
 // PlanDeleteChat tells the user's other devices to drop a chat. op is the same
 // on every retry.
 func (s *State) PlanDeleteChat(b *Batch, op, device string, chat *commonv1.ChatRef, upToMs int64) {
-	if b.gone() || !b.otherDevice(device, false) {
+	if b.gone() {
+		return
+	}
+	if !b.otherDevice(device, false) {
+		b.skip()
 		return
 	}
 	if known, _ := b.id(op); known != nil {

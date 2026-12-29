@@ -45,7 +45,7 @@ func ApplyUpdate(old *State, owner UserID, limits Limits, u *chatv1.CacheUpdate,
 		return nil, nil
 	}
 	st := u.Static
-	b := &Batch{FromRev: u.FromRev, ToRev: u.ToRev, At: now, DeleteMessagesUpTo: u.DeleteMessagesUpTo, Static: Static{
+	b := &Batch{FromRev: u.FromRev, ToRev: u.ToRev, At: now, DeleteMessagesUpTo: u.DeleteMessagesUpTo, lastSeq: st.GetLogSeq(), Static: Static{
 		OwnerEpoch: st.GetOwnerEpoch(), Rev: u.ToRev, LogSeq: st.GetLogSeq(), LastSavedAtMs: st.GetLastSavedAtMs(),
 		DeliveredSeq: st.GetDeliveredSeq(), Deleted: st.GetDeleted(),
 	}}

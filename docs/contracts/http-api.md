@@ -77,7 +77,7 @@ JSON over HTTPS through the gateway. Locally: `http://localhost:18080`.
 | `POST /v1/groups` *key* | any user | `name` (1 to 100 characters), `description` (up to 512), `member_ids` (1 to 1,023) | 201 group. 400 `unknown_user` |
 | `GET /v1/groups` | | | `groups`: `group_id`, `name`, `version`, `member_count`, `role` |
 | `GET /v1/groups/{id}` | member | | `group_id`, `name`, `description`, `send_policy`, `edit_info_policy`, `add_members_policy`, `version`, `member_count`, `created_at_ms` |
-| `GET /v1/groups/{id}/members` | member | up to 1,024 in one answer | `version`, `members`: `user_id`, `role` |
+| `GET /v1/groups/{id}/members` | member | up to 1,024 in one answer | `version`, `members`: `user_id`, `role`, `joined_at_ms` (only with `GROUP_SEND_JOIN_TIMES`) |
 | `PATCH /v1/groups/{id}` | by `edit_info_policy` | `name`, `description` | the new group |
 | `PATCH /v1/groups/{id}/policies` | admin | `send_policy`, `edit_info_policy`, `add_members_policy`: `all` or `admins` | the new group |
 | `POST /v1/groups/{id}/members` | by `add_members_policy` | `user_ids` (up to 256) | the new group. 409 `group_full` |

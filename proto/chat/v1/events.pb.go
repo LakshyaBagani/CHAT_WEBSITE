@@ -86,9 +86,13 @@ type CopyTask struct {
 	//	*CopyTask_Group
 	Target isCopyTask_Target `protobuf_oneof:"target"`
 	// Only on topic chat.copies.retry: the members still without a copy.
-	OnlyUserIds   []string `protobuf:"bytes,7,rep,name=only_user_ids,json=onlyUserIds,proto3" json:"only_user_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	OnlyUserIds []string `protobuf:"bytes,7,rep,name=only_user_ids,json=onlyUserIds,proto3" json:"only_user_ids,omitempty"`
+	// The message that the sender had sent to this group before this one, from any
+	// device. A member's log takes this message only after that one. Empty if
+	// there is none, and on topic chat.copies.retry, whose order is enough.
+	AfterMessageId string `protobuf:"bytes,8,opt,name=after_message_id,json=afterMessageId,proto3" json:"after_message_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CopyTask) Reset() {
@@ -179,6 +183,13 @@ func (x *CopyTask) GetOnlyUserIds() []string {
 		return x.OnlyUserIds
 	}
 	return nil
+}
+
+func (x *CopyTask) GetAfterMessageId() string {
+	if x != nil {
+		return x.AfterMessageId
+	}
+	return ""
 }
 
 type isCopyTask_Target interface {
@@ -430,7 +441,7 @@ var File_chat_v1_events_proto protoreflect.FileDescriptor
 
 const file_chat_v1_events_proto_rawDesc = "" +
 	"\n" +
-	"\x14chat/v1/events.proto\x12\achat.v1\x1a\x11chat/v1/log.proto\x1a\x16common/v1/common.proto\"\xae\x02\n" +
+	"\x14chat/v1/events.proto\x12\achat.v1\x1a\x11chat/v1/log.proto\x1a\x16common/v1/common.proto\"\xd8\x02\n" +
 	"\bCopyTask\x12(\n" +
 	"\x04meta\x18\x01 \x01(\v2\x14.common.v1.EventMetaR\x04meta\x12$\n" +
 	"\x0esource_user_id\x18\x02 \x01(\tR\fsourceUserId\x12\x1d\n" +
@@ -439,7 +450,8 @@ const file_chat_v1_events_proto_rawDesc = "" +
 	"\amessage\x18\x04 \x01(\v2\x10.chat.v1.MessageR\amessage\x12-\n" +
 	"\x06direct\x18\x05 \x01(\v2\x13.chat.v1.DirectCopyH\x00R\x06direct\x12*\n" +
 	"\x05group\x18\x06 \x01(\v2\x12.chat.v1.GroupCopyH\x00R\x05group\x12\"\n" +
-	"\ronly_user_ids\x18\a \x03(\tR\vonlyUserIdsB\b\n" +
+	"\ronly_user_ids\x18\a \x03(\tR\vonlyUserIds\x12(\n" +
+	"\x10after_message_id\x18\b \x01(\tR\x0eafterMessageIdB\b\n" +
 	"\x06target\"-\n" +
 	"\n" +
 	"DirectCopy\x12\x1f\n" +

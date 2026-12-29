@@ -33,6 +33,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/redis"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/shard"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/config"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/logging"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
@@ -110,6 +111,7 @@ func serve(ctx context.Context) (err error) {
 		return err
 	}
 	defer db.Close()
+	db.Hidden = s.Fixes.BlockedTicks || s.Fixes.ExpiredTicks
 	redisTLS, err := s.RedisTLS.Config(s.RedisAddr)
 	if err != nil {
 		return err
@@ -164,7 +166,7 @@ func serve(ctx context.Context) (err error) {
 		shards[id] = shard.New(id, shardroute.Server{Addr: s.Advertise, Instance: s.Instance}, shard.Deps{
 			Actors: s.actors(),
 			ActorDeps: actor.Deps{
-				Log: db, Hints: db, Devices: deliver.New(connections), Routes: cache,
+				Log: db, Plain: db, Hints: db, Devices: deliver.New(connections), Routes: cache,
 				Tasks: events.NewTasks(producer, tel), Users: checker, Metrics: m, Logger: log,
 			},
 			Budget: budget, Hints: db, Peers: peers, Watcher: watcher, SweepEvery: s.SweepEvery,
@@ -251,7 +253,8 @@ func newConsumers(s settings, router *cluster.Router, checker *access.Checker, p
 		all = append(all, c)
 	}
 	brokers, instance, lanes := s.KafkaBrokers, s.Instance, s.EventLanes
-	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Metrics: m, Log: log}
+	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Fixes: userlog.Fixes(s.Fixes),
+		Metrics: m, Log: log}
 	add(events.NewConsumer(brokers, instance, lanes, events.Copies(fanout, producer, tel), tel, log))
 	add(events.NewConsumer(brokers, instance, lanes, events.CopyRetries(fanout, tel), tel, log))
 	add(events.NewConsumer(brokers, instance, lanes, events.Receipts(fanout), tel, log))

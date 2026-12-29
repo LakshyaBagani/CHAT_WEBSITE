@@ -21,6 +21,9 @@ type settings struct {
 	UserAddr      string         `env:"USER_ADDR"`
 
 	MaxGroupMembers int `env:"MAX_GROUP_MEMBERS" default:"1024"`
+	// JoinTimes tells the apps when each member joined, so that a new one does not
+	// count for the ticks of older messages.
+	JoinTimes bool `env:"GROUP_SEND_JOIN_TIMES" default:"false"`
 }
 
 // check finds what the type of a variable cannot tell. It lists all problems.

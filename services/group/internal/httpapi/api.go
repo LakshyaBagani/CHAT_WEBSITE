@@ -16,14 +16,22 @@ import (
 
 const maxBody = 64 << 10 // 1,023 members need about 40 KB
 
+// Options add to the first version of the contract. The zero value is that
+// version, byte for byte.
+type Options struct {
+	// JoinTimes: the list of members says when each of them joined.
+	JoinTimes bool
+}
+
 type api struct {
-	groups *group.Service
-	log    *slog.Logger
+	groups  *group.Service
+	options Options
+	log     *slog.Logger
 }
 
 // New returns the router.
-func New(groups *group.Service, log *slog.Logger) *http.ServeMux {
-	a := &api{groups, log}
+func New(groups *group.Service, options Options, log *slog.Logger) *http.ServeMux {
+	a := &api{groups, options, log}
 	mux := http.NewServeMux()
 	handle := func(pattern string, h callerHandler) { mux.Handle(pattern, a.answer(identify(h))) }
 	inGroup := func(pattern string, h groupHandler) { handle(pattern, readGroup(h)) }

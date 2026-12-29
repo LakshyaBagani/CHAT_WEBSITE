@@ -42,6 +42,7 @@ func open(t *testing.T) (*Store, *proxy) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store.Hidden = true
 	t.Cleanup(store.Close)
 	if err := store.Ping(t.Context()); err != nil {
 		t.Fatal(err)

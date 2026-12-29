@@ -112,6 +112,9 @@ const (
 	AppendResult_APPEND_RESULT_DONE AppendResult = 1
 	// Not saved. Retry this item.
 	AppendResult_APPEND_RESULT_RETRY AppendResult = 2
+	// Not saved, because the log does not have after_message_id. Send the item
+	// without after_message_id when nothing earlier can come any more.
+	AppendResult_APPEND_RESULT_OUT_OF_ORDER AppendResult = 3
 )
 
 // Enum value maps for AppendResult.
@@ -120,11 +123,13 @@ var (
 		0: "APPEND_RESULT_UNSPECIFIED",
 		1: "APPEND_RESULT_DONE",
 		2: "APPEND_RESULT_RETRY",
+		3: "APPEND_RESULT_OUT_OF_ORDER",
 	}
 	AppendResult_value = map[string]int32{
-		"APPEND_RESULT_UNSPECIFIED": 0,
-		"APPEND_RESULT_DONE":        1,
-		"APPEND_RESULT_RETRY":       2,
+		"APPEND_RESULT_UNSPECIFIED":  0,
+		"APPEND_RESULT_DONE":         1,
+		"APPEND_RESULT_RETRY":        2,
+		"APPEND_RESULT_OUT_OF_ORDER": 3,
 	}
 )
 
@@ -1072,9 +1077,12 @@ type AppendItem struct {
 	UserId string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
 	// entry.seq is ignored. entry.entry_id is checked for duplicates, except
 	// for receipts, where a repeat is harmless.
-	Entry         *LogEntry `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Entry *LogEntry `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
+	// If it is set, the log must already have this message. Without it the entry
+	// is not saved, and the result is OUT_OF_ORDER.
+	AfterMessageId string `protobuf:"bytes,3,opt,name=after_message_id,json=afterMessageId,proto3" json:"after_message_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AppendItem) Reset() {
@@ -1119,6 +1127,13 @@ func (x *AppendItem) GetEntry() *LogEntry {
 		return x.Entry
 	}
 	return nil
+}
+
+func (x *AppendItem) GetAfterMessageId() string {
+	if x != nil {
+		return x.AfterMessageId
+	}
+	return ""
 }
 
 type AppendResponse struct {
@@ -1545,11 +1560,12 @@ const file_chat_v1_chat_proto_rawDesc = "" +
 	"\x16inherit_from_device_id\x18\x04 \x01(\tR\x13inheritFromDeviceId\"\x18\n" +
 	"\x16RegisterDeviceResponse\":\n" +
 	"\rAppendRequest\x12)\n" +
-	"\x05items\x18\x01 \x03(\v2\x13.chat.v1.AppendItemR\x05items\"N\n" +
+	"\x05items\x18\x01 \x03(\v2\x13.chat.v1.AppendItemR\x05items\"x\n" +
 	"\n" +
 	"AppendItem\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12'\n" +
-	"\x05entry\x18\x02 \x01(\v2\x11.chat.v1.LogEntryR\x05entry\"A\n" +
+	"\x05entry\x18\x02 \x01(\v2\x11.chat.v1.LogEntryR\x05entry\x12(\n" +
+	"\x10after_message_id\x18\x03 \x01(\tR\x0eafterMessageId\"A\n" +
 	"\x0eAppendResponse\x12/\n" +
 	"\aresults\x18\x01 \x03(\x0e2\x15.chat.v1.AppendResultR\aresults\"*\n" +
 	"\rFollowRequest\x12\x19\n" +
@@ -1590,11 +1606,12 @@ const file_chat_v1_chat_proto_rawDesc = "" +
 	"\x17SEND_RESULT_NOT_ALLOWED\x10\n" +
 	"\x12\x1b\n" +
 	"\x17SEND_RESULT_ID_CONFLICT\x10\v\x12\x17\n" +
-	"\x13SEND_RESULT_INVALID\x10\f*^\n" +
+	"\x13SEND_RESULT_INVALID\x10\f*~\n" +
 	"\fAppendResult\x12\x1d\n" +
 	"\x19APPEND_RESULT_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12APPEND_RESULT_DONE\x10\x01\x12\x17\n" +
-	"\x13APPEND_RESULT_RETRY\x10\x022\x89\x04\n" +
+	"\x13APPEND_RESULT_RETRY\x10\x02\x12\x1e\n" +
+	"\x1aAPPEND_RESULT_OUT_OF_ORDER\x10\x032\x89\x04\n" +
 	"\vChatService\x123\n" +
 	"\x04Send\x12\x14.chat.v1.SendRequest\x1a\x15.chat.v1.SendResponse\x129\n" +
 	"\x06AckLog\x12\x16.chat.v1.AckLogRequest\x1a\x17.chat.v1.AckLogResponse\x12?\n" +

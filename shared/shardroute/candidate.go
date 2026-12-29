@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,9 +35,18 @@ type Term struct {
 	expiries int64 // the session it belongs to, as status.expiries
 	id       int64 // the same session's id
 	own      string
+	shard    ShardID
 
 	grant   atomic.Pointer[heldGrant] // nil once the term is lost
 	changes chan struct{}
+
+	mu         sync.Mutex
+	next       *confirmation // for the calls of Confirm that wait; guarded by mu
+	confirming bool          // confirmAll runs; guarded by mu
+	// Only confirmAll uses these: the grant that was good at this version of the
+	// counter.
+	checked *heldGrant
+	counter int32
 }
 
 type heldGrant struct {
@@ -63,8 +73,8 @@ func (t *Term) Current() (Grant, bool) {
 // number, or work is allowed again after an interruption.
 func (t *Term) Changes() <-chan struct{} { return t.changes }
 
-func newTerm(s *Session, st status, id int64, own string, g Grant) *Term {
-	t := &Term{session: s, expiries: st.expiries, id: id, own: own, changes: make(chan struct{}, 1)}
+func newTerm(s *Session, st status, id int64, own string, shard ShardID, g Grant) *Term {
+	t := &Term{session: s, expiries: st.expiries, id: id, own: own, shard: shard, changes: make(chan struct{}, 1)}
 	t.grant.Store(&heldGrant{g, st.drops})
 	return t
 }
@@ -210,7 +220,7 @@ func (c *Candidate) try(ctx context.Context, st status, id int64) (*Term, <-chan
 	if err != nil {
 		return nil, nil, err
 	}
-	return newTerm(c.session, st, id, own, Grant{Epoch: epoch, Ring: ring}), nil, nil
+	return newTerm(c.session, st, id, own, c.shard, Grant{Epoch: epoch, Ring: ring}), nil, nil
 }
 
 // position finds this server's candidate node, or makes it. before is the

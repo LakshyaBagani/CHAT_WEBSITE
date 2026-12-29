@@ -56,6 +56,8 @@ func newUser(t *testing.T, id string) *user {
 	return &user{t: t, s: NewState(owner, Limits{MaxTasks: 1000, PushWait: 5 * time.Second}, Static{}, Loaded{}, start), now: start, rows: map[RowKey]proto.Message{}}
 }
 
+func (u *user) with(f Fixes) *user { u.s.limits.Fixes = f; return u }
+
 // do plans one request, and applies the batch if it is not empty.
 func (u *user) do(plan func(b *Batch) error) error {
 	u.t.Helper()
@@ -174,6 +176,15 @@ func toTeam(id, prev string, c *chatv1.Content) Send {
 	r := fromAlice(id, prev, c)
 	r.Chat, r.SendRequest.Chat = Group(team), Group(team)
 	return r
+}
+
+// sendNew saves a message of somebody in Bob's log.
+func (u *user) sendNew(sender, prev string) (id string) {
+	u.t.Helper()
+	r := fromAlice(newID(), prev, text("x"))
+	r.Chat, r.Sender = Direct(sender), &chatv1.Sender{UserId: sender, DeviceId: sender}
+	want(u.t, u.send(r), saved)
+	return r.MessageId
 }
 
 const (
@@ -453,6 +464,10 @@ func TestCursors(t *testing.T) {
 		seqs = append(seqs, u.s.LogSeq)
 	}
 	u.register(bobWeb, web, "")
+	u.ack(bobWeb, seqs[3]) // it gets the four that are waiting too
+	if u.last.DeleteMessagesUpTo != 0 || len(u.entries()) != 4 {
+		t.Error("the phone still needs all four")
+	}
 	id := newID()
 	u.send(fromAlice(id, prev, text("last")))
 
@@ -553,6 +568,44 @@ func TestTicks(t *testing.T) {
 	}
 	if len(u.entries()) != 0 {
 		t.Error("messages are left that every device has")
+	}
+}
+
+// A website is linked while messages are still on their way to the phone. What it
+// confirms must not tell a sender that one of those has arrived.
+func TestALinkedWebsiteConfirmsOnlyWhatItGets(t *testing.T) {
+	t.Parallel()
+	for _, onPhone := range []int{0, 1, 2} {
+		u := newUser(t, bob).with(Fixes{LinkedWebsite: true})
+		u.register(bobPhone, phone, "")
+		has := map[string]bool{} // some device of Bob has it
+		var ids []string
+		var seqs []int64
+		prev := ""
+		for range 2 {
+			prev = u.sendNew(alice, prev)
+			ids, seqs = append(ids, prev), append(seqs, u.s.LogSeq)
+		}
+		for i := range onPhone {
+			u.ack(bobPhone, seqs[i])
+			has[ids[i]] = true
+		}
+		u.register(bobWeb, web, "")
+		u.sendNew(carol, "")
+		for _, e := range u.s.Entries(u.s.Device(must(ParseID[DeviceID](bobWeb))).AckedSeq, 1000, 1<<30, u.now) {
+			has[e.EntryId] = true
+		}
+		u.ack(bobWeb, u.s.LogSeq)
+		for _, task := range u.s.Tasks() {
+			for _, r := range task.GetReceipts().GetReceipts() {
+				if !has[r.UpTo.MessageId] {
+					t.Errorf("the phone has %d of 2 messages: %s gets a tick for one that no device has", onPhone, task.GetReceipts().ToUserId[:4])
+				}
+			}
+		}
+		if len(has) != 3 {
+			t.Errorf("the phone has %d of 2 messages: Bob's devices together get %d of 3", onPhone, len(has))
+		}
 	}
 }
 

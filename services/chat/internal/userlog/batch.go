@@ -2,6 +2,7 @@ package userlog
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -25,22 +26,41 @@ type Batch struct {
 
 	s         *State
 	put       map[RowKey]proto.Message // the rows of Puts, for the plans that follow
+	lastSeq   int64                    // the highest that was given out
 	taskSeq   int64                    // seq that the last task got
 	taskCount int                      // tasks with this seq
 	deleted   map[string]bool          // tasks in Deletes
+	dropped   int                      // unfinished ones of them
+	needed    bool                     // also if it changes nothing
+	skips     int
 }
 
 // NewBatch starts an empty batch on top of the state. now is the time of
 // everything in it.
 func (s *State) NewBatch(now time.Time) *Batch {
-	b := &Batch{FromRev: s.Rev, ToRev: s.Rev + 1, Static: s.Static, At: now, s: s,
+	b := &Batch{FromRev: s.Rev, ToRev: s.Rev + 1, Static: s.Static, At: now, s: s, lastSeq: s.lastSeq,
 		put: map[RowKey]proto.Message{}, deleted: map[string]bool{}}
 	b.Static.Rev = b.ToRev
 	return b
 }
 
+// Need makes the batch worth saving although it changes nothing: once it is
+// saved, no earlier one can still arrive.
+func (b *Batch) Need() { b.needed = true }
+
+// skip notes that a plan has nothing to save because something is not there, for
+// example another device. An old master can be wrong about that, and without a
+// write the database does not tell it.
+func (b *Batch) skip() { b.skips++ }
+
+// Skips is how many plans had nothing to save because something is not there.
+func (b *Batch) Skips() int { return b.skips }
+
 // Empty reports whether there is nothing to save.
 func (b *Batch) Empty() bool {
+	if b.needed {
+		return false
+	}
 	unchanged := b.s.Static
 	unchanged.Rev = b.ToRev
 	return len(b.Puts) == 0 && len(b.Deletes) == 0 && b.DeleteMessagesUpTo == 0 && b.Static == unchanged
@@ -66,13 +86,16 @@ func (b *Batch) NewIDs() []string {
 func (b *Batch) gone() bool { return b.s.Deleted || b.Static.Deleted }
 
 // Seal completes the batch after the last plan: it deletes the messages that no
-// device waits for any more.
+// device waits for any more, and sets numbers aside for ticks.
 func (b *Batch) Seal() {
 	if b.Static.Deleted {
 		return
 	}
 	if lowest, ok := lowestCursor(b.devices()); ok && lowest > b.s.deletedTo {
 		b.DeleteMessagesUpTo = lowest
+	}
+	if b.s.limits.Split.Receipts && !b.Empty() && b.Static.LogSeq-b.lastSeq < reserve/2 {
+		b.Static.LogSeq = b.lastSeq + reserve
 	}
 }
 
@@ -145,9 +168,22 @@ func (b *Batch) otherDevice(than string, phoneOnly bool) bool {
 	return false
 }
 
+// phoneCursor is the lowest seq that a phone of the user has confirmed. Without a
+// phone it is the highest number there is.
+func (b *Batch) phoneCursor() int64 {
+	lowest := int64(math.MaxInt64)
+	for _, d := range b.devices() {
+		if d.State != removed && isPhone(d) {
+			lowest = min(lowest, d.AckedSeq)
+		}
+	}
+	return lowest
+}
+
 func (b *Batch) nextSeq() int64 {
-	b.Static.LogSeq++
-	return b.Static.LogSeq
+	b.lastSeq++
+	b.Static.LogSeq = max(b.Static.LogSeq, b.lastSeq)
+	return b.lastSeq
 }
 
 // nextSave gives out the save time. It always grows within this log.
@@ -169,7 +205,7 @@ func (b *Batch) putEntry(e *chatv1.LogEntry) int64 {
 
 // tasksWaiting counts the tasks as they will be after this batch.
 func (b *Batch) tasksWaiting() int {
-	n := len(b.s.taskKeys) - len(b.Deletes)
+	n := b.s.TaskCount() - b.dropped
 	for key := range b.put {
 		if key.Kind == KindTask {
 			n++
@@ -184,11 +220,11 @@ func (b *Batch) busy() bool { return b.tasksWaiting() >= b.s.limits.MaxTasks }
 // the same for one task.
 func (b *Batch) addTask(trace map[string]string, build func(*commonv1.EventMeta) *chatv1.TaskRow) {
 	const perSeq = 100 // the key has 2 digits
-	if b.taskCount == perSeq || b.Static.LogSeq == b.s.LogSeq {
+	if b.taskCount == perSeq || b.lastSeq == b.s.lastSeq {
 		b.nextSeq()
 	}
-	if b.taskSeq != b.Static.LogSeq {
-		b.taskSeq, b.taskCount = b.Static.LogSeq, 0
+	if b.taskSeq != b.lastSeq {
+		b.taskSeq, b.taskCount = b.lastSeq, 0
 	}
 	key := taskKey(b.taskSeq, b.taskCount)
 	b.taskCount++
@@ -203,7 +239,7 @@ func (b *Batch) addTask(trace map[string]string, build func(*commonv1.EventMeta)
 // tasks calls f for each unfinished task, also for those of this batch.
 func (b *Batch) tasks(f func(key string, t *chatv1.TaskRow)) {
 	for _, key := range b.s.taskKeys {
-		if !b.deleted[key] {
+		if !b.deleted[key] && !b.s.finished[key] {
 			f(key, b.s.tasks[key])
 		}
 	}
@@ -224,5 +260,8 @@ func (b *Batch) dropTask(key string) {
 	if b.s.tasks[key] != nil && !b.deleted[key] {
 		b.deleted[key] = true
 		b.Deletes = append(b.Deletes, row)
+		if !b.s.finished[key] {
+			b.dropped++
+		}
 	}
 }

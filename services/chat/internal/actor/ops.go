@@ -36,14 +36,19 @@ type Send struct {
 func (o Send) plan(a *Actor, b *userlog.Batch) (any, error) { return a.state.PlanSend(b, o.Send) }
 func (o Send) size() int                                    { return proto.Size(o.SendRequest) }
 
-// Append adds an entry from somewhere else.
+// Append adds an entry from somewhere else. One of its errors is
+// userlog.ErrOutOfOrder.
 type Append struct {
 	noEffect
 	Entry *chatv1.LogEntry
+	After string // a message that the log must have already, or empty
 	Trace map[string]string
 }
 
 func (o Append) plan(a *Actor, b *userlog.Batch) (any, error) {
+	if err := a.state.CheckOrder(b, o.Entry.EntryId, o.After); err != nil {
+		return nil, err
+	}
 	return nil, a.state.PlanAppend(b, o.Entry, o.Trace)
 }
 func (o Append) size() int { return proto.Size(o.Entry) }

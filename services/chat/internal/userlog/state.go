@@ -26,8 +26,15 @@ type State struct {
 	Static
 	owner  UserID
 	limits Limits
+	// lastSeq is the highest seq that was given out. LogSeq, the saved one, can
+	// be higher: the numbers in between are set aside for ticks.
+	lastSeq int64
+	// open is the seq of the first tick whose plain write has no result yet; 0:
+	// there is none.
+	open int64
 
 	devices map[string]*chatv1.DeviceRow
+	hidden  map[string]*chatv1.HiddenRow // by sender
 	// tail has every message with a seq above tailFrom.
 	tail      []tailItem
 	tailFrom  int64
@@ -37,6 +44,13 @@ type State struct {
 	tasks     map[string]*chatv1.TaskRow
 	taskKeys  []string // in order
 	taskBytes int
+	finished  map[string]bool // tasks that Kafka has; their rows go with the next batch
+
+	// What the tables of plain writes have.
+	finishedTo   map[Work]int64
+	confirmed    map[string]int64 // by device
+	ticksDeleted int64            // none is left up to here
+	ticksLeft    int64            // up to here there can be some that tail does not have
 
 	ids   *recent // *chatv1.IdRow, or nil: known not to exist
 	lasts *recent // *chatv1.LastRow, or nil
@@ -47,6 +61,11 @@ type tailItem struct {
 	size    int
 	expires time.Time
 	savedAt time.Time // zero when it was read from the database
+	plain   bool      // saved by a plain write, in a table of its own
+}
+
+func newTailItem(e *chatv1.LogEntry, expires, savedAt time.Time) tailItem {
+	return tailItem{entry: e, size: proto.Size(e) + rowOverhead, expires: expires, savedAt: savedAt}
 }
 
 // Limits are settings of the service.
@@ -55,12 +74,37 @@ type Limits struct {
 	// PushWait is how long a connected phone has to confirm a message before a
 	// push is sent.
 	PushWait time.Duration
+	Split    Split
+	Fixes    Fixes
+}
+
+// Fixes correct ticks that the first rules get wrong. The zero value is the
+// first rules, byte for byte.
+type Fixes struct {
+	// TickIDs: an entry with ticks of several events gets an id made of all of them.
+	TickIDs bool
+	// LinkedWebsite: a new website starts at what some device has confirmed, and
+	// not at the end of the log.
+	LinkedWebsite bool
+	// CopyOrder: a member's log takes a group message only after the one that the
+	// sender had sent before it.
+	CopyOrder bool
+	// ConfirmSkips: an answer that saves nothing, because something is not there,
+	// waits until ZooKeeper has confirmed that this server is still the master.
+	ConfirmSkips bool
+	// BlockedTicks: a tick names the messages that its reader never gets because
+	// he had blocked the sender. All servers must know the kind of row first.
+	BlockedTicks bool
+	// ExpiredTicks: a tick also names the times of messages that have expired
+	// before any device had them. It uses the same rows as BlockedTicks.
+	ExpiredTicks bool
 }
 
 // Loaded is what was read for a State. Messages holds the newest ones in order,
 // and all of those above MessagesFrom.
 type Loaded struct {
 	Devices      map[string]*chatv1.DeviceRow
+	Hidden       map[string]*chatv1.HiddenRow // may be nil
 	Tasks        map[string]*chatv1.TaskRow
 	Messages     []Message
 	MessagesFrom int64
@@ -74,14 +118,17 @@ type Message struct {
 
 // NewState makes the state of a user. Loaded is empty for a new one.
 func NewState(owner UserID, limits Limits, st Static, l Loaded, now time.Time) *State {
-	s := &State{Static: st, owner: owner, limits: limits}
+	s := &State{Static: st, owner: owner, limits: limits, lastSeq: st.LogSeq}
 	s.clear()
 	for id, d := range l.Devices {
 		s.devices[id] = d
 	}
+	for sender, h := range l.Hidden {
+		s.hidden[sender] = h
+	}
 	s.tailFrom = l.MessagesFrom
 	for _, m := range l.Messages {
-		s.appendTail(m.Entry, now.Add(m.TTL), time.Time{})
+		s.appendTail(newTailItem(m.Entry, now.Add(m.TTL), time.Time{}))
 	}
 	for key, t := range l.Tasks {
 		s.putTask(key, t)
@@ -95,21 +142,23 @@ func NewState(owner UserID, limits Limits, st Static, l Loaded, now time.Time) *
 }
 
 func (s *State) clear() {
-	s.devices = map[string]*chatv1.DeviceRow{}
+	s.devices, s.hidden = map[string]*chatv1.DeviceRow{}, map[string]*chatv1.HiddenRow{}
 	s.tail, s.tailBytes = nil, 0
 	s.tasks, s.taskKeys, s.taskBytes = map[string]*chatv1.TaskRow{}, nil, 0
+	s.finished, s.finishedTo, s.confirmed = map[string]bool{}, map[Work]int64{}, map[string]int64{}
+	s.ticksDeleted, s.ticksLeft, s.open = 0, 0, 0
 	s.ids, s.lasts = newRecent(maxIDs), newRecent(maxLasts)
 }
 
 // Bytes is roughly the memory that the state takes.
 func (s *State) Bytes() int {
-	return 1024 + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + len(s.devices)*rowOverhead
+	return 1024 + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
 }
 
 // Apply changes the state after the batch was saved. It must be given each batch
 // exactly once, in the order of the revisions.
 func (s *State) Apply(b *Batch) {
-	s.Static = b.Static
+	s.Static, s.lastSeq = b.Static, b.lastSeq
 	if b.Static.Deleted {
 		s.clear()
 		s.tailFrom, s.deletedTo = b.Static.LogSeq, b.Static.LogSeq
@@ -119,12 +168,14 @@ func (s *State) Apply(b *Batch) {
 		switch body := r.Body.(type) {
 		case *chatv1.DeviceRow:
 			s.devices[r.Sort] = body
+		case *chatv1.HiddenRow:
+			s.hidden[r.Sort] = body
 		case *chatv1.IdRow:
 			s.ids.put(r.Sort, body)
 		case *chatv1.LastRow:
 			s.lasts.put(r.Sort, body)
 		case *chatv1.LogEntry:
-			s.appendTail(body, b.At.Add(messageTTL), b.At)
+			s.appendTail(newTailItem(body, b.At.Add(messageTTL), b.At))
 		case *chatv1.TaskRow:
 			s.putTask(r.Sort, body)
 		}
@@ -152,10 +203,16 @@ func (s *State) find(seq int64) (int, bool) {
 	})
 }
 
-func (s *State) appendTail(e *chatv1.LogEntry, expires, savedAt time.Time) {
-	it := tailItem{e, proto.Size(e) + rowOverhead, expires, savedAt}
-	s.tail = append(s.tail, it)
+func (s *State) appendTail(it tailItem) { s.insertTail(len(s.tail), it) }
+
+func (s *State) insertTail(at int, it tailItem) {
+	s.tail = slices.Insert(s.tail, at, it)
 	s.tailBytes += it.size
+	s.limitTail()
+}
+
+// limitTail forgets the oldest messages if there are too many.
+func (s *State) limitTail() {
 	n, bytes := 0, s.tailBytes
 	for len(s.tail)-n > maxTail || bytes > maxTailBytes && len(s.tail)-n > 1 {
 		bytes -= s.tail[n].size
@@ -170,6 +227,9 @@ func (s *State) appendTail(e *chatv1.LogEntry, expires, savedAt time.Time) {
 func (s *State) dropTail(n int, upTo int64) {
 	for _, it := range s.tail[:n] {
 		s.tailBytes -= it.size
+		if it.plain {
+			s.ticksLeft = max(s.ticksLeft, it.entry.Seq)
+		}
 	}
 	s.tail = slices.Delete(s.tail, 0, n)
 	s.tailFrom = max(s.tailFrom, upTo)
@@ -191,6 +251,7 @@ func (s *State) deleteTask(key string) {
 		s.taskBytes -= proto.Size(s.tasks[key]) + rowOverhead
 		s.taskKeys = slices.Delete(s.taskKeys, i, i+1)
 		delete(s.tasks, key)
+		delete(s.finished, key)
 	}
 }
 
@@ -242,13 +303,14 @@ type Entry struct {
 	SavedAt time.Time // zero if another server saved it, or this one long ago
 }
 
-// Entries returns messages after a seq, from memory. The caller must first read
-// those up to TailFrom from the database.
+// Entries returns messages after a seq and up to Settled, from memory. The caller
+// must first read those up to TailFrom from the database.
 func (s *State) Entries(after int64, limit, bytes int, now time.Time) []Entry {
 	first, _ := s.find(after + 1)
+	settled := s.Settled()
 	var list []Entry
 	for _, it := range s.tail[first:] {
-		if len(list) == limit || len(list) > 0 && bytes < it.size {
+		if it.entry.Seq > settled || len(list) == limit || len(list) > 0 && bytes < it.size {
 			break
 		}
 		if it.expires.After(now) {
@@ -267,18 +329,23 @@ type Task struct {
 
 // Tasks returns the unfinished tasks in order.
 func (s *State) Tasks() []Task {
-	list := make([]Task, len(s.taskKeys))
-	for i, key := range s.taskKeys {
-		list[i] = Task{key, s.tasks[key]}
+	list := make([]Task, 0, s.TaskCount())
+	for _, key := range s.taskKeys {
+		if !s.finished[key] {
+			list = append(list, Task{key, s.tasks[key]})
+		}
 	}
 	return list
 }
 
 // TaskCount is the number of unfinished tasks.
-func (s *State) TaskCount() int { return len(s.taskKeys) }
+func (s *State) TaskCount() int { return len(s.taskKeys) - len(s.finished) }
 
-// HasTask reports whether a task is still there.
-func (s *State) HasTask(key string) bool { return s.tasks[key] != nil }
+// FinishedRows is the number of finished tasks that still have a row.
+func (s *State) FinishedRows() int { return len(s.finished) }
+
+// HasTask reports whether a task is still unfinished.
+func (s *State) HasTask(key string) bool { return s.tasks[key] != nil && !s.finished[key] }
 
 // lowestCursor is the seq that all devices have confirmed. Without a device it
 // is false: then messages wait for the next one.
@@ -348,19 +415,25 @@ func (r *recent) rows(kind Kind) []Row {
 	return rows
 }
 
-// Snapshot returns the whole state as one batch from revision 0.
+// Snapshot returns the whole state as one batch from revision 0. What plain
+// writes have saved is not in it: a new master reads that itself.
 func (s *State) Snapshot(now time.Time) *Batch {
-	b := &Batch{ToRev: s.Rev, Static: s.Static, At: now, DeleteMessagesUpTo: s.tailFrom}
+	b := &Batch{ToRev: s.Rev, Static: s.Static, At: now, DeleteMessagesUpTo: s.tailFrom, lastSeq: s.LogSeq}
 	for _, id := range sortedKeys(s.devices) {
 		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindDevice, id}, Body: s.devices[id]})
+	}
+	for _, sender := range sortedKeys(s.hidden) {
+		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindHidden, sender}, Body: s.hidden[sender]})
 	}
 	b.Puts = append(b.Puts, s.ids.rows(KindID)...)
 	b.Puts = append(b.Puts, s.lasts.rows(KindLast)...)
 	for _, it := range s.tail {
-		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindMessage, SeqKey(it.entry.Seq)}, Body: it.entry})
+		if !it.plain {
+			b.Puts = append(b.Puts, Row{RowKey: RowKey{KindMessage, SeqKey(it.entry.Seq)}, Body: it.entry})
+		}
 	}
-	for _, t := range s.Tasks() {
-		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindTask, t.Key}, Body: t.TaskRow})
+	for _, key := range s.taskKeys {
+		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindTask, key}, Body: s.tasks[key]})
 	}
 	return b
 }

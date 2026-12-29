@@ -1,0 +1,181 @@
+package simulation
+
+import (
+	"flag"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+)
+
+var (
+	rounds    = flag.Uint64("rounds", 12, "random worlds for each setting")
+	firstSeed = flag.Uint64("seed", 1, "seed of the first of them")
+)
+
+var settings = []struct {
+	name string
+	setting
+}{
+	{"today", today},
+	{"split", split},
+	{"receipts only", setting{Split: userlog.Split{Read: true, Receipts: true}}},
+	{"tasks only", setting{Split: userlog.Split{Read: true, Tasks: true}}},
+	{"progress only", setting{Split: userlog.Split{Read: true, Progress: true}}},
+	{"read only", setting{Split: userlog.Split{Read: true}}},
+	{"receipts and tasks", setting{Split: userlog.Split{Read: true, Receipts: true, Tasks: true}}},
+	{"receipts and progress", setting{Split: userlog.Split{Read: true, Receipts: true, Progress: true}}},
+	{"tasks and progress", setting{Split: userlog.Split{Read: true, Tasks: true, Progress: true}}},
+}
+
+// TestWhateverFails lets people write in chats and groups while masters are
+// killed, paused and replaced, consumers start again, connections break, and
+// calls to Cassandra, Kafka and ZooKeeper are lost, late, slow or not answered. In
+// the end everybody must have every message, and every tick must be true and there.
+func TestWhateverFails(t *testing.T) {
+	t.Parallel()
+	for _, s := range settings {
+		for seed := *firstSeed; seed < *firstSeed+*rounds; seed++ {
+			t.Run(fmt.Sprintf("%s/%d", s.name, seed), func(t *testing.T) {
+				t.Parallel()
+				tel()
+				synctest.Test(t, func(t *testing.T) { whateverFails(t, seed, s.setting) })
+			})
+		}
+	}
+}
+
+func whateverFails(t *testing.T, seed uint64, s setting) {
+	w := newWorld(t, seed, s, 25)
+	w.reads = .3
+	const people, each = 8, 5
+	var users []string
+	var persons []*person
+	ack := delay{10 * time.Millisecond, 400 * time.Millisecond}
+	for i := range people {
+		p := w.person(true, i%3 == 0, ack)
+		persons, users = append(persons, p), append(users, p.user)
+	}
+	small, all := w.group(users[:3]...), w.group(users...)
+	for i, p := range persons {
+		for _, chat := range []*commonv1.ChatRef{
+			userlog.Direct(users[(i+1)%people]), userlog.Direct(users[(i+2)%people]), userlog.Group(all), userlog.Group(small),
+		} {
+			if chat.Id == small && i >= 3 {
+				continue
+			}
+			var ids []string
+			for range each {
+				ids = append(ids, w.newID())
+			}
+			w.calls.Go(func() {
+				w.sleep(0, 10*time.Second)
+				w.outbox(p.phone, chat, ids, func() time.Duration { return w.between(0, 12*time.Second) })
+			})
+		}
+	}
+	// Two people link a website in between, and one of them removes it again.
+	for i, p := range persons[1:3] {
+		w.calls.Go(func() {
+			w.sleep(5*time.Second, 40*time.Second)
+			d := w.addDevice(p.user, true, w.delays(ack))
+			w.connect(d)
+			if i == 1 {
+				w.sleep(5*time.Second, 30*time.Second)
+				w.remove(d)
+			}
+		})
+	}
+	over := make(chan struct{})
+	w.calls.Go(func() { w.trouble(); close(over) })
+	time.Sleep(70 * time.Second)
+	w.heal()
+	<-over
+	time.Sleep(30 * time.Second) // paused masters go on, late writes arrive
+	for _, d := range w.usable() {
+		w.connectIfOffline(d)
+	}
+	time.Sleep(5 * time.Minute)
+	if !w.settled() {
+		t.Error("Kafka still has work")
+	}
+	w.check()
+	time.Sleep(2 * idleOut)
+	w.checkRows()
+	w.report()
+	w.end()
+	if t.Failed() {
+		t.Logf("again: go test ./internal/simulation -run 'TestWhateverFails' -seed %d -rounds 1", seed)
+	}
+}
+
+// checkRows is called when all devices have everything and all actors are gone.
+func (w *world) checkRows() {
+	w.t.Helper()
+	w.mu.Lock()
+	users := slices.Collect(maps.Keys(w.owned))
+	confirmed := map[string]int64{} // by all devices of a user
+	for _, d := range w.devices {
+		if at, known := confirmed[d.user]; !d.removed && (!known || d.saved < at) {
+			confirmed[d.user] = d.saved
+		}
+	}
+	w.mu.Unlock()
+	unfinished, hints, ticks, messages, late := 0, 0, 0, 0, 0
+	for _, u := range users {
+		if n := w.store.Rows(u, userlog.KindTask); n > 0 { // they have the text of messages
+			w.t.Errorf("%d task rows are left, %d hints", n, w.store.Hints(u))
+		}
+		unfinished += w.store.Unfinished(u)
+		hints += w.store.Hints(u)
+		for _, e := range w.store.Ticking(u) {
+			if e.Seq <= confirmed[u.String()] {
+				late++
+			} else {
+				ticks++
+			}
+		}
+		for _, e := range w.store.Entries(u) {
+			if e.GetReceipts() == nil {
+				messages++
+			}
+		}
+	}
+	split := w.config.Limits.Split
+	if split.Progress && !split.Receipts {
+		ticks = 0 // confirmed ticks go with the next batch
+	} else if late > 0 {
+		// The first tick at a new master is in a batch, and stays until the next one.
+		// Or an old master has written it after the new one loaded the log. No device
+		// gets it any more, and a later delete or its TTL removes it.
+		w.add("late ticks left", late)
+		if !split.Receipts {
+			w.t.Errorf("%d confirmed ticks are left", late)
+		}
+	}
+	if unfinished+hints+ticks+messages > 0 {
+		w.t.Errorf("left in the end: %d unfinished tasks, %d hints, %d ticks, %d messages", unfinished, hints, ticks, messages)
+	}
+}
+
+// report logs what went wrong in this world, so that nobody takes a quiet run for
+// a proof.
+func (w *world) report() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var parts []string
+	for _, what := range slices.Sorted(maps.Keys(w.n)) {
+		for _, prefix := range []string{"cassandra ", "kafka ", "zookeeper ", "found out", "master ", "consumer ", "tick for", "waited", "known fault", "late ticks"} {
+			if strings.HasPrefix(what, prefix) && !strings.HasPrefix(what, "kafka chat.") && !strings.HasPrefix(what, "kafka notify.") {
+				parts = append(parts, fmt.Sprintf("%s %d", what, w.n[what]))
+			}
+		}
+	}
+	w.t.Logf("%d messages; %s", len(w.sent), strings.Join(parts, ", "))
+}

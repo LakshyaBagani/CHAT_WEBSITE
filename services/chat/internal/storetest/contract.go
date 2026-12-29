@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
@@ -20,6 +22,7 @@ import (
 // Store is what both stores offer.
 type Store interface {
 	actor.LogStore
+	actor.PlainStore
 	actor.HintStore
 	Hinted(ctx context.Context, slot shardroute.Slot, f func(userlog.UserID)) error
 }
@@ -221,6 +224,28 @@ func Run(t *testing.T, store Store) {
 		}
 	})
 
+	t.Run("when a sender was blocked", func(t *testing.T) {
+		u := fresh(t)
+		device, sender := uuid.NewString(), uuid.NewString()
+		row := &chatv1.HiddenRow{Ranges: []*chatv1.TimeRange{{FirstMs: 5, LastMs: 9}}, Open: true}
+		b := u.batch(uuid.NewString())
+		if err := u.state.PlanRegister(b, device, commonv1.DeviceKind_DEVICE_KIND_PHONE, ""); err != nil {
+			t.Fatal(err)
+		}
+		b.Puts = append(b.Puts, userlog.Row{RowKey: userlog.RowKey{Kind: userlog.KindHidden, Sort: sender}, Body: row})
+		u.save(b)
+		l, err := store.Load(t.Context(), u.id)
+		if err != nil || len(l.Hidden) != 1 || !proto.Equal(l.Hidden[sender], row) || len(l.Devices) != 1 || l.Devices[device] == nil {
+			t.Errorf("loaded %v and %v, %v", l.Hidden, l.Devices, err)
+		}
+		b = u.state.NewBatch(time.Now())
+		b.Static.Deleted = true
+		u.save(b)
+		if l, err := store.Load(t.Context(), u.id); err != nil || len(l.Hidden)+len(l.Devices) != 0 {
+			t.Errorf("left after the account was deleted: %v and %v, %v", l.Hidden, l.Devices, err)
+		}
+	})
+
 	t.Run("messages in parts", func(t *testing.T) {
 		u := fresh(t)
 		var want []int64
@@ -269,6 +294,8 @@ func Run(t *testing.T, store Store) {
 			t.Errorf("%d messages", n)
 		}
 	})
+
+	runPlain(t, store, fresh)
 
 	t.Run("hints", func(t *testing.T) {
 		u := fresh(t)

@@ -44,6 +44,9 @@ type world struct {
 	listed  func() ([]userlog.Listed, error)
 	delay   time.Duration // of a look into Redis
 	actors  *actor.Registry
+	config  actor.Config
+	newest  int64                                        // the number that a master took last
+	confirm func(ctx context.Context, epoch int64) error // instead of ZooKeeper's answer
 }
 
 func (w *world) Push(_ context.Context, to actor.Route, _ userlog.DeviceID, entries []*chatv1.LogEntry) (actor.PushOutcome, error) {
@@ -127,23 +130,71 @@ func (w *world) sent(kind string) (n int) {
 	return n
 }
 
-func newWorld(t testing.TB) *world {
-	return &world{t: t, store: storetest.NewMemory(time.Now), owner: userlog.UserID(uuid.New()), phone: userlog.DeviceID(uuid.New()),
-		routes: map[userlog.DeviceID]actor.Route{}, alive: map[string]bool{}, got: map[string][]*chatv1.LogEntry{}}
+// modes are the settings that every test here runs with.
+var modes = map[string]userlog.Split{
+	"off":      {},
+	"read":     {Read: true},
+	"receipts": {Read: true, Receipts: true},
+	"tasks":    {Read: true, Tasks: true},
+	"progress": {Read: true, Progress: true},
+	"all":      {Read: true, Receipts: true, Tasks: true, Progress: true},
 }
 
-var config = actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
-	Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second}}
+func newWorld(t testing.TB, split userlog.Split) *world {
+	return &world{t: t, store: storetest.NewMemory(time.Now), owner: userlog.UserID(uuid.New()), phone: userlog.DeviceID(uuid.New()),
+		routes: map[userlog.DeviceID]actor.Route{}, alive: map[string]bool{}, got: map[string][]*chatv1.LogEntry{},
+		config: actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
+			Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: split}}}
+}
 
-func (w *world) master(epoch int64, c actor.Config) *actor.Registry {
-	m := metrics.New(prometheus.NewRegistry())
-	return actor.NewRegistry(c, actor.Deps{
-		Log: w.store, Hints: w.store, Devices: w, Routes: w, Tasks: w, Users: w, Slaves: w, Metrics: m,
-		Logger: slog.New(slog.NewJSONHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-	}, actor.Mastership{
+// tasksLeft is the number of tasks that are not finished. Without the switch,
+// finished ones have no row any more.
+func (w *world) tasksLeft() int {
+	if w.config.Limits.Split.Tasks {
+		return w.store.Unfinished(w.owner)
+	}
+	return w.store.Rows(w.owner, userlog.KindTask)
+}
+
+// askZooKeeper is Mastership.Confirm. Around can interfere with it.
+func (w *world) askZooKeeper(ctx context.Context, epoch int64) error {
+	if w.confirm != nil {
+		return w.confirm(ctx, epoch)
+	}
+	look := func() error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if epoch != w.newest {
+			return errors.New("replaced")
+		}
+		return nil
+	}
+	if w.store.Around != nil {
+		return w.store.Around("confirm", look)
+	}
+	return look()
+}
+
+// mastership is the term of a server that has just taken this number.
+func (w *world) mastership(epoch int64) actor.Mastership {
+	w.set(func() { w.newest = max(w.newest, epoch) })
+	return actor.Mastership{
 		Current: func() (int64, bool) { return epoch, true },
 		Warm:    func(userlog.UserID) *userlog.State { return nil },
-	}, actor.NewBudget(64<<20, m))
+		Confirm: w.askZooKeeper,
+		Owns:    func(userlog.UserID, int64) bool { return true },
+	}
+}
+
+// master makes the actors of such a server.
+func (w *world) master(epoch int64) *actor.Registry { return w.serve(w.mastership(epoch)) }
+
+func (w *world) serve(term actor.Mastership) *actor.Registry {
+	m := metrics.New(prometheus.NewRegistry())
+	return actor.NewRegistry(w.config, actor.Deps{
+		Log: w.store, Plain: w.store, Hints: w.store, Devices: w, Routes: w, Tasks: w, Users: w, Slaves: w, Metrics: m,
+		Logger: slog.New(slog.NewJSONHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}, term, actor.NewBudget(64<<20, m))
 }
 
 type lockedBuffer struct {
@@ -163,17 +214,24 @@ func (l *lockedBuffer) String() string {
 	return l.text.String()
 }
 
-// run starts a master in a bubble with its own time, with one phone.
+// run starts a master in a bubble with its own time, with one phone. It does so
+// for each mode.
 func run(t *testing.T, test func(t *testing.T, w *world)) {
 	t.Helper()
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		w := newWorld(t)
-		w.actors = w.master(1, config)
-		defer func() { w.actors.Close() }()
-		w.must(actor.RegisterDevice{Device: w.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
-		test(t, w)
-	})
+	for name, split := range modes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t, split)
+				w.actors = w.master(1)
+				defer func() { w.actors.Close() }()
+				w.must(actor.RegisterDevice{Device: w.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
+				synctest.Wait() // the first look into Redis is over, or it could find what a test attaches
+				test(t, w)
+			})
+		})
+	}
 }
 
 func (w *world) must(op actor.Op) any {
@@ -377,13 +435,13 @@ func TestKafkaDown(t *testing.T) {
 		if got := w.received("c1"); len(got) == 0 || got[0] != id {
 			t.Error("the message was not delivered")
 		}
-		if w.store.Rows(w.owner, userlog.KindTask) == 0 || w.store.Hints(w.owner) != 1 {
+		if w.tasksLeft() == 0 || w.store.Hints(w.owner) != 1 {
 			t.Error("the work is not in the database")
 		}
 		w.set(func() { w.down = false })
 		time.Sleep(time.Minute)
-		if w.sent("Copy") != 1 || w.store.Rows(w.owner, userlog.KindTask) != 0 {
-			t.Errorf("%d copies sent, %d tasks left", w.sent("Copy"), w.store.Rows(w.owner, userlog.KindTask))
+		if w.sent("Copy") != 1 || w.tasksLeft() != 0 {
+			t.Errorf("%d copies sent, %d tasks left", w.sent("Copy"), w.tasksLeft())
 		}
 		w.must(actor.Ack{Device: w.phone, Seq: 9})
 		time.Sleep(10 * time.Minute)
@@ -457,7 +515,7 @@ func TestDeviceIsFoundWithoutAttach(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		w.actors.Close() // a new master
 		w.connect("c1")
-		w.actors = w.master(2, config)
+		w.actors = w.master(2)
 		id := w.send(newSender())
 		time.Sleep(time.Second)
 		if got := w.received("c1"); !slices.Equal(got, []string{id}) {
@@ -493,7 +551,7 @@ func TestInboxIsFull(t *testing.T) {
 		s := newSender()
 		var waits []func() (any, error)
 		full := false
-		for range config.Inbox + 100 {
+		for range w.config.Inbox + 100 {
 			wait, err := w.actors.Start(t.Context(), w.owner, s.message(uuid.NewString()))
 			if errors.Is(err, actor.ErrBusy) {
 				full = true
@@ -554,16 +612,18 @@ func TestLateWrites(t *testing.T) {
 // each call, and masters replace each other without the old one noticing.
 func TestNothingIsLostWhateverFails(t *testing.T) {
 	t.Parallel()
-	for seed := range uint64(60) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) { chaos(t, seed) })
-		})
+	for name, split := range modes {
+		for seed := range uint64(60) {
+			t.Run(fmt.Sprintf("%s/%d", name, seed), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) { chaos(t, seed, split) })
+			})
+		}
 	}
 }
 
-func chaos(t *testing.T, seed uint64) {
-	w := newWorld(t)
+func chaos(t *testing.T, seed uint64, split userlog.Split) {
+	w := newWorld(t, split)
 	var mu sync.Mutex // guards rnd
 	rnd := rand.New(rand.NewPCG(seed, 2))
 	random := func(n int) int { mu.Lock(); defer mu.Unlock(); return rnd.IntN(n) }
@@ -584,7 +644,7 @@ func chaos(t *testing.T, seed uint64) {
 			_ = do()
 			return actor.ErrUnknown
 		case 2:
-			if operation != "write" && operation != "claim" {
+			if operation != "write" && operation != "claim" && operation != "write_plain" {
 				return actor.ErrUnknown
 			}
 			late.Go(func() { time.Sleep(time.Duration(random(3000)) * time.Millisecond); _ = do() })
@@ -592,7 +652,7 @@ func chaos(t *testing.T, seed uint64) {
 		}
 		return do()
 	}
-	masters := []*actor.Registry{w.master(1, config)}
+	masters := []*actor.Registry{w.master(1)}
 	newest := func() *actor.Registry { mu.Lock(); defer mu.Unlock(); return masters[len(masters)-1] }
 	do := func(op actor.Op) any {
 		for {
@@ -645,7 +705,7 @@ func chaos(t *testing.T, seed uint64) {
 	wg.Go(func() {
 		for epoch := int64(2); epoch < 6; epoch++ {
 			time.Sleep(time.Duration(random(1500)) * time.Millisecond)
-			r := w.master(epoch, config)
+			r := w.master(epoch)
 			mu.Lock()
 			masters = append(masters, r)
 			mu.Unlock()
@@ -683,7 +743,7 @@ func chaos(t *testing.T, seed uint64) {
 		}
 	}
 	w.mu.Unlock()
-	if len(copies) != senders*each || w.store.Rows(w.owner, userlog.KindTask) != 0 {
+	if len(copies) != senders*each || w.tasksLeft() != 0 {
 		t.Errorf("seed %d: %d copies were sent, want %d", seed, len(copies), senders*each)
 	}
 	for _, r := range masters {

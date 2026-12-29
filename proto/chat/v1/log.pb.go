@@ -1149,11 +1149,15 @@ func (x *Reply) GetSnippet() string {
 // Receipt says that from_user_id has all of the log owner's messages in this
 // chat up to a position. A lower position than one already known is ignored.
 type Receipt struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Chat          *v11.ChatRef           `protobuf:"bytes,1,opt,name=chat,proto3" json:"chat,omitempty"`
-	FromUserId    string                 `protobuf:"bytes,2,opt,name=from_user_id,json=fromUserId,proto3" json:"from_user_id,omitempty"`
-	Kind          ReceiptKind            `protobuf:"varint,3,opt,name=kind,proto3,enum=chat.v1.ReceiptKind" json:"kind,omitempty"`
-	UpTo          *v11.Position          `protobuf:"bytes,4,opt,name=up_to,json=upTo,proto3" json:"up_to,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Chat       *v11.ChatRef           `protobuf:"bytes,1,opt,name=chat,proto3" json:"chat,omitempty"`
+	FromUserId string                 `protobuf:"bytes,2,opt,name=from_user_id,json=fromUserId,proto3" json:"from_user_id,omitempty"`
+	Kind       ReceiptKind            `protobuf:"varint,3,opt,name=kind,proto3,enum=chat.v1.ReceiptKind" json:"kind,omitempty"`
+	UpTo       *v11.Position          `protobuf:"bytes,4,opt,name=up_to,json=upTo,proto3" json:"up_to,omitempty"`
+	// The receipt says nothing about messages that were saved at these times:
+	// from_user_id never got them. In order, and apart from each other. A receipt
+	// of before 'except' existed has none.
+	Except        []*TimeRange `protobuf:"bytes,5,rep,name=except,proto3" json:"except,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1216,6 +1220,66 @@ func (x *Receipt) GetUpTo() *v11.Position {
 	return nil
 }
 
+func (x *Receipt) GetExcept() []*TimeRange {
+	if x != nil {
+		return x.Except
+	}
+	return nil
+}
+
+// TimeRange has both ends in it.
+type TimeRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FirstMs       int64                  `protobuf:"varint,1,opt,name=first_ms,json=firstMs,proto3" json:"first_ms,omitempty"`
+	LastMs        int64                  `protobuf:"varint,2,opt,name=last_ms,json=lastMs,proto3" json:"last_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TimeRange) Reset() {
+	*x = TimeRange{}
+	mi := &file_chat_v1_log_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TimeRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TimeRange) ProtoMessage() {}
+
+func (x *TimeRange) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_log_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TimeRange.ProtoReflect.Descriptor instead.
+func (*TimeRange) Descriptor() ([]byte, []int) {
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TimeRange) GetFirstMs() int64 {
+	if x != nil {
+		return x.FirstMs
+	}
+	return 0
+}
+
+func (x *TimeRange) GetLastMs() int64 {
+	if x != nil {
+		return x.LastMs
+	}
+	return 0
+}
+
 type Receipts struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Receipts      []*Receipt             `protobuf:"bytes,1,rep,name=receipts,proto3" json:"receipts,omitempty"`
@@ -1225,7 +1289,7 @@ type Receipts struct {
 
 func (x *Receipts) Reset() {
 	*x = Receipts{}
-	mi := &file_chat_v1_log_proto_msgTypes[11]
+	mi := &file_chat_v1_log_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1237,7 +1301,7 @@ func (x *Receipts) String() string {
 func (*Receipts) ProtoMessage() {}
 
 func (x *Receipts) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[11]
+	mi := &file_chat_v1_log_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1250,7 +1314,7 @@ func (x *Receipts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Receipts.ProtoReflect.Descriptor instead.
 func (*Receipts) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{11}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Receipts) GetReceipts() []*Receipt {
@@ -1270,7 +1334,7 @@ type ReadUpTo struct {
 
 func (x *ReadUpTo) Reset() {
 	*x = ReadUpTo{}
-	mi := &file_chat_v1_log_proto_msgTypes[12]
+	mi := &file_chat_v1_log_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1282,7 +1346,7 @@ func (x *ReadUpTo) String() string {
 func (*ReadUpTo) ProtoMessage() {}
 
 func (x *ReadUpTo) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[12]
+	mi := &file_chat_v1_log_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1295,7 +1359,7 @@ func (x *ReadUpTo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadUpTo.ProtoReflect.Descriptor instead.
 func (*ReadUpTo) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{12}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ReadUpTo) GetSenderId() string {
@@ -1323,7 +1387,7 @@ type ReadSync struct {
 
 func (x *ReadSync) Reset() {
 	*x = ReadSync{}
-	mi := &file_chat_v1_log_proto_msgTypes[13]
+	mi := &file_chat_v1_log_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1335,7 +1399,7 @@ func (x *ReadSync) String() string {
 func (*ReadSync) ProtoMessage() {}
 
 func (x *ReadSync) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[13]
+	mi := &file_chat_v1_log_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1348,7 +1412,7 @@ func (x *ReadSync) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadSync.ProtoReflect.Descriptor instead.
 func (*ReadSync) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{13}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ReadSync) GetChat() *v11.ChatRef {
@@ -1377,7 +1441,7 @@ type ChatDeleted struct {
 
 func (x *ChatDeleted) Reset() {
 	*x = ChatDeleted{}
-	mi := &file_chat_v1_log_proto_msgTypes[14]
+	mi := &file_chat_v1_log_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1389,7 +1453,7 @@ func (x *ChatDeleted) String() string {
 func (*ChatDeleted) ProtoMessage() {}
 
 func (x *ChatDeleted) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[14]
+	mi := &file_chat_v1_log_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1402,7 +1466,7 @@ func (x *ChatDeleted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatDeleted.ProtoReflect.Descriptor instead.
 func (*ChatDeleted) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{14}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ChatDeleted) GetChat() *v11.ChatRef {
@@ -1429,7 +1493,7 @@ type AccountChanged struct {
 
 func (x *AccountChanged) Reset() {
 	*x = AccountChanged{}
-	mi := &file_chat_v1_log_proto_msgTypes[15]
+	mi := &file_chat_v1_log_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1441,7 +1505,7 @@ func (x *AccountChanged) String() string {
 func (*AccountChanged) ProtoMessage() {}
 
 func (x *AccountChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[15]
+	mi := &file_chat_v1_log_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1454,7 +1518,7 @@ func (x *AccountChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AccountChanged.ProtoReflect.Descriptor instead.
 func (*AccountChanged) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{15}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *AccountChanged) GetArea() AccountArea {
@@ -1477,7 +1541,7 @@ type MissedCall struct {
 
 func (x *MissedCall) Reset() {
 	*x = MissedCall{}
-	mi := &file_chat_v1_log_proto_msgTypes[16]
+	mi := &file_chat_v1_log_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1489,7 +1553,7 @@ func (x *MissedCall) String() string {
 func (*MissedCall) ProtoMessage() {}
 
 func (x *MissedCall) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[16]
+	mi := &file_chat_v1_log_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1502,7 +1566,7 @@ func (x *MissedCall) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MissedCall.ProtoReflect.Descriptor instead.
 func (*MissedCall) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{16}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *MissedCall) GetCallId() string {
@@ -1552,7 +1616,7 @@ type ChatSettings struct {
 
 func (x *ChatSettings) Reset() {
 	*x = ChatSettings{}
-	mi := &file_chat_v1_log_proto_msgTypes[17]
+	mi := &file_chat_v1_log_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1564,7 +1628,7 @@ func (x *ChatSettings) String() string {
 func (*ChatSettings) ProtoMessage() {}
 
 func (x *ChatSettings) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_log_proto_msgTypes[17]
+	mi := &file_chat_v1_log_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1577,7 +1641,7 @@ func (x *ChatSettings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChatSettings.ProtoReflect.Descriptor instead.
 func (*ChatSettings) Descriptor() ([]byte, []int) {
-	return file_chat_v1_log_proto_rawDescGZIP(), []int{17}
+	return file_chat_v1_log_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ChatSettings) GetChat() *v11.ChatRef {
@@ -1674,13 +1738,17 @@ const file_chat_v1_log_proto_rawDesc = "" +
 	"\n" +
 	"message_id\x18\x01 \x01(\tR\tmessageId\x12\x1b\n" +
 	"\tsender_id\x18\x02 \x01(\tR\bsenderId\x12\x18\n" +
-	"\asnippet\x18\x03 \x01(\tR\asnippet\"\xa7\x01\n" +
+	"\asnippet\x18\x03 \x01(\tR\asnippet\"\xd3\x01\n" +
 	"\aReceipt\x12&\n" +
 	"\x04chat\x18\x01 \x01(\v2\x12.common.v1.ChatRefR\x04chat\x12 \n" +
 	"\ffrom_user_id\x18\x02 \x01(\tR\n" +
 	"fromUserId\x12(\n" +
 	"\x04kind\x18\x03 \x01(\x0e2\x14.chat.v1.ReceiptKindR\x04kind\x12(\n" +
-	"\x05up_to\x18\x04 \x01(\v2\x13.common.v1.PositionR\x04upTo\"8\n" +
+	"\x05up_to\x18\x04 \x01(\v2\x13.common.v1.PositionR\x04upTo\x12*\n" +
+	"\x06except\x18\x05 \x03(\v2\x12.chat.v1.TimeRangeR\x06except\"?\n" +
+	"\tTimeRange\x12\x19\n" +
+	"\bfirst_ms\x18\x01 \x01(\x03R\afirstMs\x12\x17\n" +
+	"\alast_ms\x18\x02 \x01(\x03R\x06lastMs\"8\n" +
 	"\bReceipts\x12,\n" +
 	"\breceipts\x18\x01 \x03(\v2\x10.chat.v1.ReceiptR\breceipts\"Q\n" +
 	"\bReadUpTo\x12\x1b\n" +
@@ -1733,7 +1801,7 @@ func file_chat_v1_log_proto_rawDescGZIP() []byte {
 }
 
 var file_chat_v1_log_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_chat_v1_log_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_chat_v1_log_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_chat_v1_log_proto_goTypes = []any{
 	(MediaKind)(0),         // 0: chat.v1.MediaKind
 	(ReceiptKind)(0),       // 1: chat.v1.ReceiptKind
@@ -1749,27 +1817,28 @@ var file_chat_v1_log_proto_goTypes = []any{
 	(*Reaction)(nil),       // 11: chat.v1.Reaction
 	(*Reply)(nil),          // 12: chat.v1.Reply
 	(*Receipt)(nil),        // 13: chat.v1.Receipt
-	(*Receipts)(nil),       // 14: chat.v1.Receipts
-	(*ReadUpTo)(nil),       // 15: chat.v1.ReadUpTo
-	(*ReadSync)(nil),       // 16: chat.v1.ReadSync
-	(*ChatDeleted)(nil),    // 17: chat.v1.ChatDeleted
-	(*AccountChanged)(nil), // 18: chat.v1.AccountChanged
-	(*MissedCall)(nil),     // 19: chat.v1.MissedCall
-	(*ChatSettings)(nil),   // 20: chat.v1.ChatSettings
-	(*v1.GroupEvent)(nil),  // 21: group.v1.GroupEvent
-	(*v11.ChatRef)(nil),    // 22: common.v1.ChatRef
-	(*v11.Position)(nil),   // 23: common.v1.Position
+	(*TimeRange)(nil),      // 14: chat.v1.TimeRange
+	(*Receipts)(nil),       // 15: chat.v1.Receipts
+	(*ReadUpTo)(nil),       // 16: chat.v1.ReadUpTo
+	(*ReadSync)(nil),       // 17: chat.v1.ReadSync
+	(*ChatDeleted)(nil),    // 18: chat.v1.ChatDeleted
+	(*AccountChanged)(nil), // 19: chat.v1.AccountChanged
+	(*MissedCall)(nil),     // 20: chat.v1.MissedCall
+	(*ChatSettings)(nil),   // 21: chat.v1.ChatSettings
+	(*v1.GroupEvent)(nil),  // 22: group.v1.GroupEvent
+	(*v11.ChatRef)(nil),    // 23: common.v1.ChatRef
+	(*v11.Position)(nil),   // 24: common.v1.Position
 }
 var file_chat_v1_log_proto_depIdxs = []int32{
 	4,  // 0: chat.v1.LogEntry.message:type_name -> chat.v1.Message
-	14, // 1: chat.v1.LogEntry.receipts:type_name -> chat.v1.Receipts
-	16, // 2: chat.v1.LogEntry.read_sync:type_name -> chat.v1.ReadSync
-	17, // 3: chat.v1.LogEntry.chat_deleted:type_name -> chat.v1.ChatDeleted
-	21, // 4: chat.v1.LogEntry.group_event:type_name -> group.v1.GroupEvent
-	18, // 5: chat.v1.LogEntry.account_changed:type_name -> chat.v1.AccountChanged
-	19, // 6: chat.v1.LogEntry.missed_call:type_name -> chat.v1.MissedCall
-	20, // 7: chat.v1.LogEntry.chat_settings:type_name -> chat.v1.ChatSettings
-	22, // 8: chat.v1.Message.chat:type_name -> common.v1.ChatRef
+	15, // 1: chat.v1.LogEntry.receipts:type_name -> chat.v1.Receipts
+	17, // 2: chat.v1.LogEntry.read_sync:type_name -> chat.v1.ReadSync
+	18, // 3: chat.v1.LogEntry.chat_deleted:type_name -> chat.v1.ChatDeleted
+	22, // 4: chat.v1.LogEntry.group_event:type_name -> group.v1.GroupEvent
+	19, // 5: chat.v1.LogEntry.account_changed:type_name -> chat.v1.AccountChanged
+	20, // 6: chat.v1.LogEntry.missed_call:type_name -> chat.v1.MissedCall
+	21, // 7: chat.v1.LogEntry.chat_settings:type_name -> chat.v1.ChatSettings
+	23, // 8: chat.v1.Message.chat:type_name -> common.v1.ChatRef
 	5,  // 9: chat.v1.Message.content:type_name -> chat.v1.Content
 	6,  // 10: chat.v1.Content.text:type_name -> chat.v1.Text
 	7,  // 11: chat.v1.Content.media:type_name -> chat.v1.Media
@@ -1779,22 +1848,23 @@ var file_chat_v1_log_proto_depIdxs = []int32{
 	11, // 15: chat.v1.Content.reaction:type_name -> chat.v1.Reaction
 	12, // 16: chat.v1.Content.reply_to:type_name -> chat.v1.Reply
 	0,  // 17: chat.v1.Media.kind:type_name -> chat.v1.MediaKind
-	22, // 18: chat.v1.Receipt.chat:type_name -> common.v1.ChatRef
+	23, // 18: chat.v1.Receipt.chat:type_name -> common.v1.ChatRef
 	1,  // 19: chat.v1.Receipt.kind:type_name -> chat.v1.ReceiptKind
-	23, // 20: chat.v1.Receipt.up_to:type_name -> common.v1.Position
-	13, // 21: chat.v1.Receipts.receipts:type_name -> chat.v1.Receipt
-	23, // 22: chat.v1.ReadUpTo.up_to:type_name -> common.v1.Position
-	22, // 23: chat.v1.ReadSync.chat:type_name -> common.v1.ChatRef
-	15, // 24: chat.v1.ReadSync.read:type_name -> chat.v1.ReadUpTo
-	22, // 25: chat.v1.ChatDeleted.chat:type_name -> common.v1.ChatRef
-	2,  // 26: chat.v1.AccountChanged.area:type_name -> chat.v1.AccountArea
-	22, // 27: chat.v1.MissedCall.chat:type_name -> common.v1.ChatRef
-	22, // 28: chat.v1.ChatSettings.chat:type_name -> common.v1.ChatRef
-	29, // [29:29] is the sub-list for method output_type
-	29, // [29:29] is the sub-list for method input_type
-	29, // [29:29] is the sub-list for extension type_name
-	29, // [29:29] is the sub-list for extension extendee
-	0,  // [0:29] is the sub-list for field type_name
+	24, // 20: chat.v1.Receipt.up_to:type_name -> common.v1.Position
+	14, // 21: chat.v1.Receipt.except:type_name -> chat.v1.TimeRange
+	13, // 22: chat.v1.Receipts.receipts:type_name -> chat.v1.Receipt
+	24, // 23: chat.v1.ReadUpTo.up_to:type_name -> common.v1.Position
+	23, // 24: chat.v1.ReadSync.chat:type_name -> common.v1.ChatRef
+	16, // 25: chat.v1.ReadSync.read:type_name -> chat.v1.ReadUpTo
+	23, // 26: chat.v1.ChatDeleted.chat:type_name -> common.v1.ChatRef
+	2,  // 27: chat.v1.AccountChanged.area:type_name -> chat.v1.AccountArea
+	23, // 28: chat.v1.MissedCall.chat:type_name -> common.v1.ChatRef
+	23, // 29: chat.v1.ChatSettings.chat:type_name -> common.v1.ChatRef
+	30, // [30:30] is the sub-list for method output_type
+	30, // [30:30] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_log_proto_init() }
@@ -1826,7 +1896,7 @@ func file_chat_v1_log_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_log_proto_rawDesc), len(file_chat_v1_log_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   18,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

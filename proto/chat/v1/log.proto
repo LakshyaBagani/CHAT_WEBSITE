@@ -137,6 +137,16 @@ message Receipt {
   string from_user_id = 2;
   ReceiptKind kind = 3;
   common.v1.Position up_to = 4;
+  // The receipt says nothing about messages that were saved at these times:
+  // from_user_id never got them. In order, and apart from each other. A receipt
+  // of before 'except' existed has none.
+  repeated TimeRange except = 5;
+}
+
+// TimeRange has both ends in it.
+message TimeRange {
+  int64 first_ms = 1;
+  int64 last_ms = 2;
 }
 
 message Receipts {

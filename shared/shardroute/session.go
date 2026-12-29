@@ -71,6 +71,16 @@ func Dial(servers []string, timeout time.Duration, log *slog.Logger) (*Session, 
 	return s, nil
 }
 
+// begin counts something that Close must wait for. It is false after Close.
+func (s *Session) begin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.calls.Add(1)
+	}
+	return !s.closed
+}
+
 // Close ends the session. ZooKeeper removes its master and candidate nodes at
 // once, so that another server can take over.
 func (s *Session) Close() {
@@ -158,13 +168,9 @@ func call[T any](ctx context.Context, s *Session, request func(*zk.Conn) (T, err
 		err   error
 	}
 	var none T
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if !s.begin() {
 		return none, zk.ErrClosing
 	}
-	s.calls.Add(1)
-	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()

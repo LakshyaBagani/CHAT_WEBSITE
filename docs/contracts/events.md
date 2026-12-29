@@ -24,7 +24,7 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 ## Producer rules
 
 - `acks=all`, idempotent producer, timeout 5 s.
-- User, Group and Media write the event to their outbox table in the same transaction as the change. Chat writes it as a `task` row in the same batch as the change. Both delete the row only after Kafka confirms it.
+- User, Group and Media write the event to their outbox table in the same transaction as the change. Chat writes it as a `task` row in the same batch as the change. Both delete the row only after Kafka confirms it. Only with `CHAT_SPLIT_TASKS`, Chat then first notes that the task is finished, and deletes the row up to 5 minutes later ([storage.md 1.3](storage.md#13-user_receipts-finished_tasks-receipt_progress)).
 - Call sends directly, because a late ring is useless. If Kafka does not answer in 2 seconds, the ring push is given up; connected devices still ring.
 - `meta.event_id` is created once and stored with the row, so a repeat has the same id. Chat uses a UUIDv5 of (log owner, task sort key).
 - The trace context goes into the record headers `traceparent` and `tracestate`.
@@ -52,5 +52,9 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 | Presence, `user.events` | `user_deleted`: delete its keys | Already gone |
 | Call, `group.events` | `members_removed`: take the person out of a running group call | Already gone |
 | User, `media.events` | `transfer_closed` to a phone: log out the old phone | Checks the device's state |
+
+**Ticks of several records in one entry.** Chat puts the ticks of all `chat.receipts` records that wait for one user into one log entry. Its `entry_id` is the `event_id` of the first record. After a crash Kafka can give the records again in other groups; then a known id can have a higher position, which the app skips. Only with `CHAT_FIX_TICK_IDS`, the id of such an entry is a UUIDv5 of the ids of all its records. One record alone keeps its id.
+
+**Order of group copies.** If a member's shard does not answer for a minute, this copy goes on in `chat.copies.retry`, and later messages of the sender can pass it. Only with `CHAT_FIX_COPY_ORDER`, `CopyTask.after_message_id` names the message that the same user had sent to the group before, from any device. A member's log takes the copy only after that one. If it does not have it, the copy for this member goes to `chat.copies.retry` at once. There the field is empty: the records of one sender are handled one after the other, each until everybody has it.
 
 Call keeps nothing about a user for longer than 12 hours, so it does not read `user.events`. In that time a deleted account cannot start a call, because its Redis state is `deleted`.

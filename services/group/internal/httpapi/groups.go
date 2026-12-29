@@ -153,12 +153,16 @@ func (a *api) members(w http.ResponseWriter, r *http.Request, caller group.UserI
 		return err
 	}
 	type member struct {
-		UserID string     `json:"user_id"`
-		Role   group.Role `json:"role"`
+		UserID   string     `json:"user_id"`
+		Role     group.Role `json:"role"`
+		JoinedAt int64      `json:"joined_at_ms,omitempty"` // the messages before that did not go to the member
 	}
 	members := make([]member, len(s.Members))
 	for i, m := range s.Members {
-		members[i] = member{m.User.String(), m.Role}
+		members[i] = member{UserID: m.User.String(), Role: m.Role}
+		if a.options.JoinTimes {
+			members[i].JoinedAt = m.JoinedAt.UnixMilli()
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": s.Version, "members": members})
 	return nil

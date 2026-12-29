@@ -159,6 +159,9 @@ message AppendItem {
   // entry.seq is ignored. entry.entry_id is checked for duplicates, except
   // for receipts, where a repeat is harmless.
   LogEntry entry = 2;
+  // If it is set, the log must already have this message. Without it the entry
+  // is not saved, and the result is OUT_OF_ORDER.
+  string after_message_id = 3;
 }
 
 enum AppendResult {
@@ -167,6 +170,9 @@ enum AppendResult {
   APPEND_RESULT_DONE = 1;
   // Not saved. Retry this item.
   APPEND_RESULT_RETRY = 2;
+  // Not saved, because the log does not have after_message_id. Send the item
+  // without after_message_id when nothing earlier can come any more.
+  APPEND_RESULT_OUT_OF_ORDER = 3;
 }
 
 message AppendResponse {

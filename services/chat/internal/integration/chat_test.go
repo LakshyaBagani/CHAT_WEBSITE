@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -40,8 +41,17 @@ const (
 	read      = chatv1.ReceiptKind_RECEIPT_KIND_READ
 )
 
-func TestChat(t *testing.T) {
-	c := startCluster(t)
+func TestChat(t *testing.T)                { testChat(t, installation{}) }
+func TestChatWithPlainWrites(t *testing.T) { testChat(t, installation{settings: plainWrites}) }
+
+// TestChatOnThreeNodes is what production has: three copies of everything, of
+// which one can be missing.
+func TestChatOnThreeNodes(t *testing.T) {
+	testChat(t, installation{settings: plainWrites, copies: 3})
+}
+
+func testChat(t *testing.T, in installation) {
+	c := startCluster(t, in)
 	// These disturb nobody.
 	t.Run("calm", func(t *testing.T) {
 		t.Run("direct messages", func(t *testing.T) { t.Parallel(); testDirect(t, c) })
@@ -59,8 +69,14 @@ func TestChat(t *testing.T) {
 		t.Run("bad records", func(t *testing.T) { t.Parallel(); testBadRecords(t, c) })
 	})
 	// These do, so they run one after the other.
+	t.Run("ticks of each device", func(t *testing.T) { testTicksOfEachDevice(t, c) })
+	t.Run("large groups", func(t *testing.T) { testLargeGroups(t, c) })
+	t.Run("cassandra down", func(t *testing.T) { testCassandraDown(t, c) })
 	t.Run("kafka down", func(t *testing.T) { testKafkaDown(t, c) })
 	t.Run("redis emptied", func(t *testing.T) { testRedisEmptied(t, c) })
+	if c.copies > 1 {
+		t.Run("one node away", func(t *testing.T) { testNodeAway(t, c) })
+	}
 	t.Run("paused master", func(t *testing.T) { testPausedMaster(t, c) })
 	t.Run("killed masters", func(t *testing.T) { testKilledMasters(t, c) })
 	t.Run("clean stop", func(t *testing.T) { testCleanStop(t, c) })
@@ -134,7 +150,7 @@ func testDirect(t *testing.T, c *cluster) {
 	eventually(t, "the copies on the website", func() bool { return slices.Equal(aliceWeb.messagesFrom(alice, bob.user), want) })
 	eventually(t, "the second tick", func() bool { return alice.ticked(bob.user, bob.user, delivered) == three })
 	eventually(t, "the messages to be deleted", func() bool {
-		return c.rows(bob.user, "msg") == 0 && c.rows(alice.user, "msg") == 0 && c.rows(bob.user, "task") == 0
+		return c.rows(bob.user, "msg") == 0 && c.rows(alice.user, "msg") == 0 && c.left(bob.user).waiting() == 0
 	})
 	if n := c.rows(bob.user, "id"); n != 3 {
 		t.Errorf("%d ids are kept, want 3", n)
@@ -464,7 +480,7 @@ func testDeletedAccount(t *testing.T, c *cluster) {
 	c.people.changeUser(t, bob.user, func(p *person) { p.deleted = true })
 	c.publish(t, "user.events", bob.user, userEvent(bob.user, &userv1.UserEvent{Change: &userv1.UserEvent_UserDeleted{UserDeleted: &userv1.UserDeleted{}}}))
 	testkit.Eventually(t, 40*time.Second, "all rows to be deleted", func() bool {
-		return c.rows(bob.user, "msg")+c.rows(bob.user, "id")+c.rows(bob.user, "last")+c.rows(bob.user, "dev")+c.rows(bob.user, "task") == 0
+		return c.rows(bob.user, "msg")+c.rows(bob.user, "id")+c.rows(bob.user, "last")+c.rows(bob.user, "dev")+c.rows(bob.user, "task")+c.left(bob.user).waiting() == 0
 	})
 	if _, result := alice.send(direct(bob), text()); result != chatv1.SendResult_SEND_RESULT_UNKNOWN_CHAT {
 		t.Errorf("a message to a deleted account: %v", result)
@@ -480,7 +496,7 @@ func testDeletedAccount(t *testing.T, c *cluster) {
 }
 
 func (c *cluster) reader(t *testing.T, topic string) *kgo.Client {
-	client := must[*kgo.Client](t)(kgo.NewClient(kgo.SeedBrokers(c.brokers), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart())))
+	client := must[*kgo.Client](t)(kgo.NewClient(kgo.SeedBrokers(strings.Split(c.brokers, ",")...), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart())))
 	t.Cleanup(client.Close)
 	return client
 }
@@ -511,11 +527,17 @@ func testKafkaDown(t *testing.T, c *cluster) {
 	alice, bob, carol := c.user(t), c.user(t), c.user(t)
 	carol.disconnect()
 	chat := c.team(t, alice, bob)
-	container(t, "pause", c.brokers)
+	brokers := strings.Split(c.brokers, ",")
+	all := func(action string) {
+		for _, addr := range brokers {
+			container(t, action, addr)
+		}
+	}
+	all("pause")
 	resumed := false
 	defer func() {
 		if !resumed {
-			container(t, "unpause", c.brokers)
+			all("unpause")
 		}
 	}()
 	one := alice.mustSend(direct(bob), text())
@@ -529,7 +551,7 @@ func testKafkaDown(t *testing.T, c *cluster) {
 	if len(bob.messagesFrom(alice, chat.Id)) != 0 || c.rows(alice.user, "task") == 0 {
 		t.Error("Kafka is not down")
 	}
-	container(t, "unpause", c.brokers)
+	all("unpause")
 	resumed = true
 	testkit.Eventually(t, 90*time.Second, "the group's messages", func() bool { return slices.Equal(bob.messagesFrom(alice, chat.Id), group) })
 	testkit.Eventually(t, 60*time.Second, "the ticks", func() bool {
@@ -672,15 +694,294 @@ func (l *load) finish(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	testkit.Eventually(t, 90*time.Second, "all rows to be cleaned up", func() bool {
+	l.checkTicks(t)
+	late := 0
+	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(time.Second) {
+		var waiting []string
+		late = 0
 		for _, d := range l.people {
-			if c := l.c; c.rows(d.user, "msg")+c.rows(d.user, "task") > 0 {
-				return false
+			now := l.c.left(d.user)
+			late += now.late
+			if now.waiting() > 0 {
+				waiting = append(waiting, fmt.Sprintf("%s has %+v", d.user, now))
 			}
 		}
-		return true
-	})
-	t.Logf("%d messages were confirmed, %d copies arrived, %d chats were wrong", l.sends.Load(), copies, wrong)
+		if len(waiting) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("after 90 s these rows still wait:\n%s", strings.Join(waiting, "\n"))
+			break
+		}
+	}
+	if late > 0 && !strings.Contains(strings.Join(l.c.env, " "), "CHAT_SPLIT_RECEIPTS=true") {
+		t.Errorf("%d ticks are left that every device has", late)
+	}
+	t.Logf("%d messages were confirmed, %d copies arrived, %d chats were wrong, %d confirmed ticks wait for a later delete", l.sends.Load(), copies, wrong, late)
+}
+
+// checkTicks wants that each device of a sender knows that everybody has its last
+// message of each chat.
+func (l *load) checkTicks(t *testing.T) {
+	t.Helper()
+	ticks, missing := 0, 0
+	deadline := time.Now().Add(90 * time.Second)
+	for _, from := range l.people {
+		mine := []*device{from}
+		for _, d := range l.webs {
+			if d.user == from.user {
+				mine = append(mine, d)
+			}
+		}
+		// The website has sent nothing, so it shows the ticks of the phone's messages.
+		for id, chain := range from.chains {
+			to := []string{id}
+			if chain.chat.Kind == commonv1.ChatKind_CHAT_KIND_GROUP {
+				to = nil
+				for _, d := range l.members[id] {
+					if d.user != from.user {
+						to = append(to, d.user)
+					}
+				}
+			}
+			last := chain.ids[len(chain.ids)-1]
+			for _, d := range mine {
+				for _, user := range to {
+					for d.ticked(user, id, delivered) != last && time.Now().Before(deadline) {
+						time.Sleep(50 * time.Millisecond)
+					}
+					if ticks++; d.ticked(user, id, delivered) != last {
+						missing++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d second ticks were checked, %d are missing", ticks, missing)
+	if missing > 0 {
+		t.Errorf("%d second ticks are missing", missing)
+	}
+}
+
+// testCassandraDown stops all of Cassandra while people write. Nobody gets a
+// single tick then, and nothing that was confirmed may be lost.
+func testCassandraDown(t *testing.T, c *cluster) {
+	l := startLoad(t, c, 12, 2)
+	time.Sleep(2 * time.Second)
+	nodes := []string{c.cassandraAddr}
+	if c.copies > 0 {
+		nodes = nil
+		for _, n := range c.cassandra {
+			nodes = append(nodes, n.Addr)
+		}
+	}
+	for _, addr := range nodes {
+		container(t, "pause", addr)
+	}
+	time.Sleep(3 * time.Second) // what was on its way is over
+	before := l.sends.Load()
+	time.Sleep(12 * time.Second)
+	during := l.sends.Load() - before
+	for _, addr := range nodes {
+		container(t, "unpause", addr)
+	}
+	c.connectCassandra()
+	if during > 0 {
+		t.Errorf("%d messages were confirmed without a database", during)
+	}
+	time.Sleep(3 * time.Second)
+	l.finish(t)
+}
+
+// testTicksOfEachDevice sends to somebody with two devices while different
+// devices of the sender are online. A device that comes back gets what it missed.
+func testTicksOfEachDevice(t *testing.T, c *cluster) {
+	for _, tt := range []struct {
+		name             string
+		phone, web       bool // online while the ticks come
+		receiverHasWeb   bool
+		kafkaRepeatsThem bool
+	}{
+		{name: "phone online, website offline", phone: true},
+		{name: "website online, phone offline", web: true},
+		{name: "both offline"},
+		{name: "both online", phone: true, web: true},
+		{name: "receiver has two devices, records come twice", phone: true, receiverHasWeb: true, kafkaRepeatsThem: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			alice, bob := c.user(t), c.user(t)
+			site := c.device(t, alice.user, web)
+			site.connect()
+			if tt.receiverHasWeb {
+				c.device(t, bob.user, web).connect()
+			}
+			bob.disconnect()
+			var last string
+			for range 5 {
+				last = alice.mustSend(direct(bob), text())
+			}
+			eventually(t, "the copies on the website", func() bool { return has(site, last) })
+			if !tt.phone {
+				alice.disconnect()
+			}
+			if !tt.web {
+				site.disconnect()
+			}
+			bob.connect()
+			eventually(t, "the messages", func() bool { return has(bob, last) })
+			_, err := call(c, bob.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.MarkReadResponse, error) {
+				at := bob.find(func(e *chatv1.LogEntry) bool { return e.EntryId == last }).GetMessage().SavedAtMs
+				return chat.MarkRead(ctx, &chatv1.MarkReadRequest{UserId: bob.user, DeviceId: bob.id, Chat: direct(alice),
+					Read: []*chatv1.ReadUpTo{{SenderId: alice.user, UpTo: &commonv1.Position{SavedAtMs: at, MessageId: last}}}})
+			})
+			check(t, err)
+			for _, d := range []*device{alice, site} {
+				online := d == alice && tt.phone || d == site && tt.web
+				if !online {
+					time.Sleep(2 * time.Second)
+					if d.ticked(bob.user, bob.user, delivered) == last {
+						t.Error("a device that is offline has a tick")
+					}
+					d.connect()
+				}
+				for _, kind := range []chatv1.ReceiptKind{delivered, read} {
+					eventually(t, "the ticks", func() bool { return d.ticked(bob.user, bob.user, kind) == last })
+				}
+			}
+			if tt.kafkaRepeatsThem {
+				c.repeat(t, alice.user, bob.user)
+				time.Sleep(3 * time.Second)
+			}
+			for _, d := range []*device{alice, site, bob} {
+				if err := d.healthy(); err != nil {
+					t.Error(err)
+				}
+				for _, kind := range []chatv1.ReceiptKind{delivered, read} {
+					if d != bob && d.ticked(bob.user, bob.user, kind) != last {
+						t.Error("a tick went back")
+					}
+				}
+			}
+		})
+	}
+}
+
+// repeat writes all records of Kafka that name one of the users again.
+func (c *cluster) repeat(t *testing.T, users ...string) {
+	var list []*kgo.Record
+	for _, topic := range []string{"chat.copies", "chat.receipts"} {
+		client, found := c.reader(t, topic), 0
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			records := client.PollFetches(ctx).Records()
+			cancel()
+			if len(records) == 0 && found > 0 {
+				break // this is the end
+			}
+			for _, r := range records {
+				if slices.ContainsFunc(users, func(u string) bool { return bytes.Contains(r.Value, []byte(u)) }) {
+					list = append(list, &kgo.Record{Topic: topic, Key: r.Key, Value: r.Value, Headers: r.Headers})
+					found++
+				}
+			}
+		}
+		if found == 0 {
+			t.Errorf("no record of %s was found", topic)
+		}
+	}
+	check(t, c.kafka.ProduceSync(t.Context(), list...).FirstErr())
+	t.Logf("%d records were repeated", len(list))
+}
+
+// testLargeGroups sends to groups in which one of ten is offline at first.
+func testLargeGroups(t *testing.T, c *cluster) {
+	alice := c.user(t)
+	others := make([]*device, 1000)
+	var wg sync.WaitGroup
+	places := make(chan struct{}, 32)
+	for i := range others {
+		wg.Go(func() {
+			places <- struct{}{}
+			defer func() { <-places }()
+			others[i] = c.device(t, uuid.NewString(), phone)
+			if i%10 != 9 {
+				others[i].connect()
+			}
+		})
+	}
+	wg.Wait()
+	for _, size := range []int{100, 500, 1000} {
+		some := others[:size]
+		chat := c.team(t, append([]*device{alice}, some...)...)
+		start := time.Now()
+		var ids []string
+		for range 3 {
+			ids = append(ids, alice.mustSend(chat, text()))
+		}
+		done := func(d *device) bool { return slices.Equal(d.messagesFrom(alice, chat.Id), ids) }
+		ticks := func(want int) func() bool {
+			return func() bool {
+				n := 0
+				for _, d := range some {
+					if alice.ticked(d.user, chat.Id, delivered) == ids[2] {
+						n++
+					}
+				}
+				return n == want
+			}
+		}
+		testkit.Eventually(t, 2*time.Minute, "the messages of a large group", func() bool {
+			for i, d := range some {
+				if i%10 != 9 && !done(d) {
+					return false
+				}
+			}
+			return true
+		})
+		all := time.Since(start)
+		testkit.Eventually(t, 2*time.Minute, "a tick from everybody who is online", ticks(size-size/10))
+		ticked := time.Since(start)
+		for i, d := range some {
+			if i%10 == 9 {
+				d.connect()
+			}
+		}
+		testkit.Eventually(t, 2*time.Minute, "a tick from everybody", ticks(size))
+		for i, d := range some {
+			if !done(d) {
+				t.Errorf("somebody has %d of 3 messages", len(d.messagesFrom(alice, chat.Id)))
+			}
+			if err := d.healthy(); err != nil {
+				t.Error(err)
+			}
+			if i%10 == 9 {
+				d.disconnect()
+			}
+		}
+		t.Logf("%d others: 3 messages were everywhere after %v, the ticks after %v", size, all.Round(time.Millisecond), ticked.Round(time.Millisecond))
+	}
+}
+
+// testNodeAway stops one Cassandra node and one Kafka broker while people write.
+// Two copies are left, and nobody may notice.
+func testNodeAway(t *testing.T, c *cluster) {
+	l := startLoad(t, c, 12, 2)
+	for i := 1; i < c.copies; i++ { // not the first Cassandra node: the servers talk to that one
+		time.Sleep(2 * time.Second)
+		container(t, "pause", c.cassandra[i].Addr)
+		container(t, "pause", c.kafkas[i].Addr)
+		before := l.sends.Load()
+		time.Sleep(15 * time.Second)
+		during := l.sends.Load() - before
+		container(t, "unpause", c.kafkas[i].Addr)
+		container(t, "unpause", c.cassandra[i].Addr)
+		t.Logf("node %d away: %d messages were confirmed in 15 s", i+1, during)
+		if during == 0 {
+			t.Error("nobody could write")
+		}
+	}
+	l.finish(t)
 }
 
 func testRedisEmptied(t *testing.T, c *cluster) {

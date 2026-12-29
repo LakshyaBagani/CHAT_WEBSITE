@@ -1,4 +1,4 @@
-// Package cassandra reads and writes the tables user_log and task_hints. See
+// Package cassandra reads and writes the tables of the Chat service. See
 // docs/contracts/storage.md, section 1.
 package cassandra
 
@@ -29,6 +29,10 @@ type Dependency func(ctx context.Context, dependency, operation string) (done fu
 
 // Store is the connection to one keyspace.
 type Store struct {
+	// Hidden makes the store read and delete rows of kind 'hid' too. Set it before
+	// the first call. Without it, each query is what it was before they existed.
+	Hidden bool
+
 	session *gocql.Session
 	measure Dependency
 	metrics *metrics.Metrics
@@ -169,7 +173,8 @@ func (s *Store) release() {
 	<-s.slots
 }
 
-// read runs a query that changes nothing, up to two times.
+// read runs a query that changes nothing, or nothing more when it is repeated,
+// up to two times.
 func (s *Store) read(ctx context.Context, operation string, query func(context.Context) error) error {
 	var err error
 	for range readTries {

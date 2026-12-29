@@ -77,6 +77,12 @@ func (s *State) PlanSend(b *Batch, r Send) (*chatv1.SendResponse, error) {
 	if b.busy() {
 		return nil, ErrBusy
 	}
+	after := ""
+	if s.limits.Fixes.CopyOrder && r.group() {
+		if after, err = s.lastInGroup(b, r.Chat, last); err != nil {
+			return nil, err
+		}
+	}
 
 	// Nothing can fail from here on.
 	savedAt := b.nextSave()
@@ -99,11 +105,15 @@ func (s *State) PlanSend(b *Batch, r Send) (*chatv1.SendResponse, error) {
 		SenderId: sender, SenderDeviceId: device, Chat: r.Chat, SavedAtMs: savedAt, Seq: seq, Hidden: hidden,
 	})
 	b.add(Row{RowKey: RowKey{KindLast, chainKey}, Body: &chatv1.LastRow{MessageId: r.MessageId, SavedAtMs: savedAt, Hidden: hidden}})
+	if !r.group() && ticked(content) {
+		b.noteHidden(sender, savedAt, hidden)
+	}
 
 	b.addTask(r.Trace, func(meta *commonv1.EventMeta) *chatv1.TaskRow {
 		task := &chatv1.CopyTask{Meta: meta, SourceUserId: s.owner.String(), SourceSeq: seq, Message: copied}
 		if r.group() {
 			task.Target = &chatv1.CopyTask_Group{Group: &chatv1.GroupCopy{GroupId: r.Chat.Id}}
+			task.AfterMessageId = after
 		} else {
 			task.Target = &chatv1.CopyTask_Direct{Direct: &chatv1.DirectCopy{ReceiverId: s.owner.String()}}
 		}
@@ -116,6 +126,22 @@ func (s *State) PlanSend(b *Batch, r Send) (*chatv1.SendResponse, error) {
 		}
 	}
 	return &chatv1.SendResponse{Result: chatv1.SendResult_SEND_RESULT_SAVED, SavedAtMs: savedAt}, nil
+}
+
+// lastInGroup returns the id of the last message that the owner of the log sent
+// to a group, from any device. last is that of the device that sends now. Its
+// error is NeedError.
+func (s *State) lastInGroup(b *Batch, chat *commonv1.ChatRef, last *chatv1.LastRow) (string, error) {
+	for _, device := range sortedKeys(b.devices()) {
+		row, err := b.last(lastKey(chat, device))
+		if err != nil {
+			return "", err
+		}
+		if row.GetSavedAtMs() > last.GetSavedAtMs() {
+			last = row
+		}
+	}
+	return last.GetMessageId(), nil
 }
 
 // checkTarget applies the rules about the message that an edit, delete or

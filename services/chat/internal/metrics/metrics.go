@@ -10,6 +10,7 @@ type Metrics struct {
 	DeliverySeconds prometheus.Histogram
 	BatchRequests   prometheus.Histogram
 	BatchResults    *prometheus.CounterVec
+	PlainWrites     *prometheus.CounterVec
 	Actors          prometheus.Gauge
 	CacheBytes      prometheus.Gauge
 	Cache           *prometheus.CounterVec
@@ -47,6 +48,8 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "chat_batch_requests", Help: "Requests in one batch.", Buckets: []float64{0, 1, 2, 4, 8, 16, 32}}),
 		BatchResults: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "chat_batch_result_total", Help: "Batches by result."}, []string{"result"}),
+		PlainWrites: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "chat_plain_write_total", Help: "Writes without a condition by result; only with CHAT_SPLIT_*."}, []string{"result"}),
 		Actors:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "chat_actors", Help: "Active users."}),
 		CacheBytes: prometheus.NewGauge(prometheus.GaugeOpts{Name: "chat_cache_bytes", Help: "Memory of cached logs, roughly."}),
 		Cache: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -72,7 +75,7 @@ func New(reg prometheus.Registerer) *Metrics {
 			Help:    "Time that a call for the entries of other users waited until it could start.",
 			Buckets: fast}, []string{"topic"}),
 	}
-	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.Actors,
+	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.PlainWrites, m.Actors,
 		m.CacheBytes, m.Cache, m.Master, m.Epoch, m.TakeoverSeconds, m.Fenced,
 		m.CassandraWait, m.CassandraCalls, m.CassandraLimit, m.FanoutWait)
 	return m

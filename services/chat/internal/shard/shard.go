@@ -74,6 +74,32 @@ type leadership struct {
 	hub    *Hub
 }
 
+// term is what the actors need of a *shardroute.Term.
+type term interface {
+	Current() (shardroute.Grant, bool)
+	Confirm(ctx context.Context, epoch int64) error
+}
+
+// mastership is what the actors of a shard know about a term.
+func mastership(id shardroute.ShardID, t term, warm func(userlog.UserID) *userlog.State) actor.Mastership {
+	return actor.Mastership{
+		Current: func() (int64, bool) {
+			grant, ok := t.Current()
+			return grant.Epoch, ok
+		},
+		Confirm: t.Confirm,
+		Owns: func(u userlog.UserID, epoch int64) bool {
+			grant, _ := t.Current()
+			return grant.Epoch == epoch && shardOf(grant.Ring, u) == id
+		},
+		Warm: warm,
+	}
+}
+
+func shardOf(ring *shardroute.Ring, u userlog.UserID) shardroute.ShardID {
+	return ring.Owner(shardroute.SlotOf(uuid.UUID(u)))
+}
+
 // New makes a shard. Run starts it.
 func New(id shardroute.ShardID, self shardroute.Server, d Deps) *Shard {
 	d.Metrics.Master.WithLabelValues(string(id)).Set(0)
@@ -91,7 +117,7 @@ func (s *Shard) Actors(u userlog.UserID) (*actor.Registry, bool) {
 		return nil, false
 	}
 	grant, ok := l.term.Current()
-	if !ok || grant.Ring.Owner(shardroute.SlotOf(uuid.UUID(u))) != s.id {
+	if !ok || shardOf(grant.Ring, u) != s.id {
 		return nil, false
 	}
 	return l.actors, true
@@ -144,13 +170,7 @@ func (s *Shard) lead(ctx context.Context, term *shardroute.Term) {
 	deps := s.deps.ActorDeps
 	deps.Slaves = hub
 	l := &leadership{term: term, hub: hub}
-	l.actors = actor.NewRegistry(s.deps.Actors, deps, actor.Mastership{
-		Current: func() (int64, bool) {
-			grant, ok := term.Current()
-			return grant.Epoch, ok
-		},
-		Warm: s.copies.take,
-	}, s.deps.Budget)
+	l.actors = actor.NewRegistry(s.deps.Actors, deps, mastership(s.id, term, s.copies.take), s.deps.Budget)
 	s.leader.Store(l)
 	master := s.deps.Metrics.Master.WithLabelValues(string(s.id))
 	master.Set(1)
@@ -175,7 +195,7 @@ func (s *Shard) work(ctx context.Context, l *leadership, start time.Time) {
 		if grant, ok := l.term.Current(); ok {
 			epoch.Set(float64(grant.Epoch))
 			if ring != nil && grant.Ring != ring {
-				l.actors.Drop(func(u userlog.UserID) bool { return grant.Ring.Owner(shardroute.SlotOf(uuid.UUID(u))) != s.id })
+				l.actors.Drop(func(u userlog.UserID) bool { return shardOf(grant.Ring, u) != s.id })
 				sweep.Reset(0) // for the slots that this shard has gained
 			}
 			ring = grant.Ring
