@@ -50,6 +50,29 @@ type settings struct {
 	SweepEvery time.Duration `env:"CHAT_SWEEP_EVERY" default:"60s"`
 
 	BalanceAfter time.Duration `env:"CHAT_BALANCE_AFTER" default:"30s"`
+
+	Split splitSettings
+	Fixes fixSettings
+}
+
+// fixSettings turn on rules that correct wrong ticks. docs/lld/chat.md says which
+// of them need a new version of Connection and of all Chat servers first.
+type fixSettings struct {
+	TickIDs       bool `env:"CHAT_FIX_TICK_IDS" default:"false"`
+	LinkedWebsite bool `env:"CHAT_FIX_LINKED_WEBSITE" default:"false"`
+	CopyOrder     bool `env:"CHAT_FIX_COPY_ORDER" default:"false"`
+	ConfirmSkips  bool `env:"CHAT_FIX_CONFIRM_SKIPS" default:"false"`
+	BlockedTicks  bool `env:"CHAT_FIX_BLOCKED_TICKS" default:"false"`
+	ExpiredTicks  bool `env:"CHAT_FIX_EXPIRED_TICKS" default:"false"`
+}
+
+// splitSettings say what is saved by plain writes. See
+// docs/contracts/storage.md, section 1.3, before changing them.
+type splitSettings struct {
+	Read     bool `env:"CHAT_SPLIT_READ" default:"false"`
+	Receipts bool `env:"CHAT_SPLIT_RECEIPTS" default:"false"`
+	Tasks    bool `env:"CHAT_SPLIT_TASKS" default:"false"`
+	Progress bool `env:"CHAT_SPLIT_PROGRESS" default:"false"`
 }
 
 func (s *settings) check() error {
@@ -77,6 +100,9 @@ func (s *settings) check() error {
 	if s.BalanceAfter < 0 {
 		problems = append(problems, errors.New("CHAT_BALANCE_AFTER: must not be negative"))
 	}
+	if s.Split != (splitSettings{}) && !s.Split.Read {
+		problems = append(problems, errors.New("CHAT_SPLIT_READ: must be on with any other CHAT_SPLIT setting"))
+	}
 	sorted := slices.Sorted(slices.Values(s.Shards))
 	if len(slices.Compact(sorted)) != len(s.Shards) || slices.Contains(s.Shards, "") {
 		problems = append(problems, errors.New("CHAT_SHARDS: a name is empty or there twice"))
@@ -96,5 +122,6 @@ func shardIDs(names []string) []shardroute.ShardID {
 
 func (s *settings) actors() actor.Config {
 	return actor.Config{Inbox: s.Inbox, Idle: s.Idle, FlushDelay: s.FlushDelay,
-		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait}}
+		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: userlog.Split(s.Split),
+			Fixes: userlog.Fixes(s.Fixes)}}
 }

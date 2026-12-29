@@ -1,7 +1,9 @@
 package actor
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -29,6 +31,14 @@ type route struct {
 	unconfirmed []int64 // seqs that were sent and not confirmed
 	oldest      time.Time
 	pushing     bool
+}
+
+// lastSent is the highest seq that was sent and not confirmed, or 0.
+func (r *route) lastSent() int64 {
+	if len(r.unconfirmed) == 0 {
+		return 0
+	}
+	return r.unconfirmed[len(r.unconfirmed)-1]
 }
 
 // resendAt is when the device gets its unconfirmed entries again.
@@ -73,26 +83,30 @@ func (a *Actor) startWork() {
 // push sends the next entries to a device.
 func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 	room := min(pushEntries, maxUnconfirmed-len(r.unconfirmed))
-	if r.pushing || room <= 0 || r.sent >= a.state.LogSeq {
+	settled := a.state.Settled()
+	if r.pushing || room <= 0 || r.sent >= settled {
 		return
 	}
 	var list []userlog.Entry
-	from, upTo := r.sent, a.state.TailFrom()
+	from, upTo := r.sent, min(a.state.TailFrom(), settled)
 	inMemory := from >= upTo
 	if inMemory {
 		if list = a.state.Entries(from, room, pushBytes, now); len(list) == 0 {
-			r.sent = a.state.LogSeq
+			r.sent = settled
 			return
 		}
 		upTo = list[len(list)-1].Seq
 	}
 	r.pushing = true
-	to, user, deps := r.Route, a.user, a.registry.deps
+	to, user, deps, both := r.Route, a.user, a.registry.deps, a.split().Read
 	a.help(func(ctx context.Context) func() {
 		ctx, cancel := context.WithTimeout(ctx, helperLimit)
 		defer cancel()
 		if !inMemory {
 			page, err := deps.Log.Messages(ctx, user, from, upTo, room)
+			if err == nil && both {
+				page, err = withTicks(ctx, deps.Plain, user, page, from, upTo, room)
+			}
 			if err != nil {
 				a.log.Warn("cannot read waiting messages", "err", err)
 				return func() { a.pushed(device, to, nil, from, PushFailed) }
@@ -130,6 +144,22 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 		}
 		return func() { a.pushed(device, to, entries, upTo, outcome) }
 	})
+}
+
+// withTicks adds the ticks that plain writes have saved to a page of messages.
+// Like the page, the result has all entries up to its last one, or all up to
+// upTo if there are fewer than limit.
+func withTicks(ctx context.Context, plain PlainStore, u userlog.UserID, page []*chatv1.LogEntry, after, upTo int64, limit int) ([]*chatv1.LogEntry, error) {
+	if len(page) == limit {
+		upTo = page[limit-1].Seq // the page says nothing about what comes later
+	}
+	ticks, err := plain.Ticks(ctx, u, after, upTo, limit)
+	if err != nil {
+		return nil, err
+	}
+	page = append(page, ticks...)
+	slices.SortFunc(page, func(a, b *chatv1.LogEntry) int { return cmp.Compare(a.Seq, b.Seq) })
+	return page[:min(limit, len(page))], nil
 }
 
 // forDevice leaves out the content for the device that sent it.
@@ -182,7 +212,7 @@ func (a *Actor) attach(device userlog.DeviceID, to Route, saved int64) {
 	if saved > d.AckedSeq {
 		a.confirmed(device, saved)
 	}
-	start := max(d.AckedSeq, min(a.acks[device], a.state.LogSeq))
+	start := max(d.AckedSeq, min(a.acks[device], a.state.Settled()))
 	a.routes[device] = &route{Route: to, acked: start, sent: start}
 }
 
@@ -199,9 +229,15 @@ func (a *Actor) connectionEnded(device userlog.DeviceID, conn string) {
 
 // confirmed notes an ack. It is saved together with others.
 func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
+	patient := a.split().Progress
+	if patient { // it may stay here for long, and must not confirm what comes later
+		seq = min(seq, a.state.Settled())
+	}
 	if seq > a.acks[device] {
 		a.acks[device] = seq
-		a.flushSoon()
+		if !patient || !a.state.OnlyTicks(device, seq) {
+			a.flushSoon()
+		}
 	}
 	r := a.routes[device]
 	if r == nil || seq <= r.acked {
@@ -382,7 +418,7 @@ func (a *Actor) sendTasks(now time.Time) {
 			a.sending = false
 			for _, key := range done {
 				a.done[key] = true
-				a.flushSoon()
+				a.markSoon()
 			}
 			if err == nil {
 				a.sendAt, a.sendWait = time.Time{}, 0

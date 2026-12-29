@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/config"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
@@ -49,6 +50,17 @@ func TestSettings(t *testing.T) {
 		if _, err := load(name, value); err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s=%s: %v", name, value, err)
 		}
+	}
+	if a.Limits.Split != (userlog.Split{}) {
+		t.Errorf("new storage paths are on by default: %+v", a.Limits.Split)
+	}
+	for _, name := range []string{"CHAT_SPLIT_RECEIPTS", "CHAT_SPLIT_TASKS", "CHAT_SPLIT_PROGRESS"} {
+		if _, err := load(name, "true"); err == nil || !strings.Contains(err.Error(), "CHAT_SPLIT_READ") {
+			t.Errorf("%s without CHAT_SPLIT_READ: %v", name, err)
+		}
+	}
+	if s, err := load("CHAT_SPLIT_READ", "true"); err != nil || s.actors().Limits.Split != (userlog.Split{Read: true}) {
+		t.Errorf("reading: %+v, %v", s.Split, err)
 	}
 	if s, err := load("CHAT_BALANCE_AFTER", "0s"); err != nil || s.BalanceAfter != 0 {
 		t.Errorf("no balancing: %v, %v", s.BalanceAfter, err)

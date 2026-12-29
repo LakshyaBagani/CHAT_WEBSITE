@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -91,7 +92,8 @@ func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
 		m.Chat = userlog.Direct(t.GetDirect().GetReceiverId())
 	}
 	entry := &chatv1.LogEntry{EntryId: m.MessageId, Body: &chatv1.LogEntry_Message{Message: m}}
-	left, err := c.fanout.give(ctx, entry, c.limit, func(ctx context.Context) ([]string, error) {
+	later := func(users []string) error { return c.later(ctx, t, users) }
+	left, err := c.fanout.giveInOrder(ctx, entry, t.AfterMessageId, c.limit, func(ctx context.Context) ([]string, error) {
 		if group == "" {
 			return []string{m.SenderId}, nil // for the sender's other devices
 		}
@@ -101,17 +103,25 @@ func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
 			users = slices.DeleteFunc(users, func(u string) bool { return !slices.Contains(t.OnlyUserIds, u) })
 		}
 		return users, err
-	})
+	}, later)
 	if err != nil || len(left) == 0 {
 		return err
 	}
+	c.fanout.log.WarnContext(ctx, "copies take too long and are done later", "users", len(left))
+	return later(left)
+}
+
+// later moves the copies of some users to the retry topic. There the records of
+// one sender are done one after the other, each until all its users have it. So
+// whoever misses a message must get all later ones of that sender this way too,
+// until nothing is left there: their logs refuse to take one directly.
+func (c *copies) later(ctx context.Context, t *chatv1.CopyTask, users []string) error {
 	rest := proto.CloneOf(t)
-	rest.OnlyUserIds = left
+	rest.OnlyUserIds, rest.AfterMessageId = users, ""
 	value, err := proto.Marshal(rest)
 	if err != nil {
 		return fmt.Errorf("encode the rest of a copy: %w", err)
 	}
-	c.fanout.log.WarnContext(ctx, "copies take too long and are done later", "users", len(left))
 	return produce(ctx, c.producer, c.tel, &kgo.Record{Topic: topicCopyRetry, Key: []byte(t.SourceUserId), Value: value})
 }
 
@@ -138,12 +148,30 @@ func Receipts(d FanoutDeps) Topic[*chatv1.ReceiptBatch] {
 			}
 			entry := &chatv1.LogEntry{EntryId: batches[0].Meta.GetEventId(),
 				Body: &chatv1.LogEntry_Receipts{Receipts: &chatv1.Receipts{Receipts: receipts}}}
+			if d.Fixes.TickIDs {
+				entry.EntryId = ticksID(batches)
+			}
 			_, err := f.give(ctx, entry, 0, func(context.Context) ([]string, error) {
 				return []string{batches[0].ToUserId}, nil
 			})
 			return err
 		},
 	}
+}
+
+// ticksID names an entry after all events in it. An app skips an entry whose id
+// it knows. After a crash Kafka repeats events, perhaps together with others:
+// then the entry holds more than before and must have another id.
+func ticksID(batches []*chatv1.ReceiptBatch) string {
+	ids := make([]string, len(batches))
+	for i, b := range batches {
+		ids[i] = b.Meta.GetEventId()
+	}
+	slices.Sort(ids)
+	if ids = slices.Compact(ids); len(ids) == 1 {
+		return ids[0]
+	}
+	return uuid.NewSHA1(uuid.Nil, []byte("ticks:"+strings.Join(ids, ","))).String()
 }
 
 // merge keeps the highest position of each person in each chat.

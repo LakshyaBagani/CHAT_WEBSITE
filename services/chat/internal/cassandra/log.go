@@ -99,9 +99,13 @@ func (s *Store) Claim(ctx context.Context, u userlog.UserID, epoch int64) (userl
 
 // Load implements actor.LogStore.
 func (s *Store) Load(ctx context.Context, u userlog.UserID) (userlog.Loaded, error) {
-	l := userlog.Loaded{Devices: map[string]*chatv1.DeviceRow{}, Tasks: map[string]*chatv1.TaskRow{}}
+	l := userlog.Loaded{Devices: map[string]*chatv1.DeviceRow{}, Hidden: map[string]*chatv1.HiddenRow{}, Tasks: map[string]*chatv1.TaskRow{}}
 	err := s.read(ctx, "load_devices", func(ctx context.Context) error {
 		clear(l.Devices)
+		clear(l.Hidden)
+		if s.Hidden {
+			return scanDevices(ctx, s, u, l)
+		}
 		return scanKind(ctx, s, u, userlog.KindDevice, l.Devices)
 	})
 	if err != nil {
@@ -176,6 +180,31 @@ func scanKind[M proto.Message](ctx context.Context, s *Store, u userlog.UserID, 
 	return iter.Close()
 }
 
+// scanDevices reads the devices, and in the same query when senders were blocked.
+func scanDevices(ctx context.Context, s *Store, u userlog.UserID, into userlog.Loaded) error {
+	iter := s.session.Query(`SELECT kind, sort_key, body FROM user_log WHERE user_id = ? AND kind IN ('dev', 'hid')`, gocql.UUID(u)).IterContext(ctx)
+	var kind, key string
+	var data []byte
+	for iter.Scan(&kind, &key, &data) {
+		body, err := userlog.NewBody(userlog.Kind(kind))
+		if err == nil {
+			err = proto.Unmarshal(data, body)
+		}
+		if err != nil {
+			_ = iter.Close()
+			return errBadRow
+		}
+		switch body := body.(type) {
+		case *chatv1.DeviceRow:
+			into.Devices[key] = body
+		case *chatv1.HiddenRow:
+			into.Hidden[key] = body
+		}
+		data = nil
+	}
+	return iter.Close()
+}
+
 // Row implements actor.LogStore.
 func (s *Store) Row(ctx context.Context, u userlog.UserID, key userlog.RowKey) (proto.Message, error) {
 	var row proto.Message
@@ -203,11 +232,16 @@ func (s *Store) Row(ctx context.Context, u userlog.UserID, key userlog.RowKey) (
 
 // Messages implements actor.LogStore.
 func (s *Store) Messages(ctx context.Context, u userlog.UserID, after, upTo int64, limit int) ([]*chatv1.LogEntry, error) {
+	return s.entries(ctx, "messages", `SELECT body FROM user_log WHERE user_id = ? AND kind = 'msg' AND sort_key > ? AND sort_key <= ? LIMIT ?`,
+		gocql.UUID(u), userlog.SeqKey(after), userlog.SeqKey(upTo), limit)
+}
+
+// entries reads the bodies that a query selects.
+func (s *Store) entries(ctx context.Context, operation, query string, values ...any) ([]*chatv1.LogEntry, error) {
 	var list []*chatv1.LogEntry
-	err := s.read(ctx, "messages", func(ctx context.Context) error {
+	err := s.read(ctx, operation, func(ctx context.Context) error {
 		list = nil
-		iter := s.session.Query(`SELECT body FROM user_log WHERE user_id = ? AND kind = 'msg' AND sort_key > ? AND sort_key <= ? LIMIT ?`,
-			gocql.UUID(u), userlog.SeqKey(after), userlog.SeqKey(upTo), limit).IterContext(ctx)
+		iter := s.session.Query(query, values...).IterContext(ctx)
 		var body []byte
 		for iter.Scan(&body) {
 			e := &chatv1.LogEntry{}
@@ -233,6 +267,9 @@ func (s *Store) Write(ctx context.Context, u userlog.UserID, epoch int64, b *use
 		b.ToRev, st.LogSeq, st.LastSavedAtMs, st.DeliveredSeq, st.Deleted, st.DevicesCheckedAtMs, id, epoch, b.FromRev)
 	if st.Deleted {
 		for _, kind := range userlog.Kinds {
+			if kind == userlog.KindHidden && !s.Hidden {
+				continue
+			}
 			batch.Query(`DELETE FROM user_log WHERE user_id = ? AND kind = ?`, id, string(kind))
 		}
 		return s.execute(ctx, batch)

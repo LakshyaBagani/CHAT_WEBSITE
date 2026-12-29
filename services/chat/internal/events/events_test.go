@@ -68,6 +68,13 @@ func (l *logs) Append(_ context.Context, items []*chatv1.AppendItem) []chatv1.Ap
 			results[i] = chatv1.AppendResult_APPEND_RESULT_RETRY
 			continue
 		}
+		has := func(id string) bool {
+			return slices.ContainsFunc(l.got[item.UserId], func(e *chatv1.LogEntry) bool { return e.EntryId == id })
+		}
+		if after := item.AfterMessageId; after != "" && !has(after) && !has(item.Entry.EntryId) {
+			results[i] = chatv1.AppendResult_APPEND_RESULT_OUT_OF_ORDER
+			continue
+		}
 		results[i] = chatv1.AppendResult_APPEND_RESULT_DONE
 		if !slices.ContainsFunc(l.got[item.UserId], func(e *chatv1.LogEntry) bool { return e.EntryId == item.Entry.EntryId }) {
 			l.got[item.UserId] = append(l.got[item.UserId], item.Entry)
@@ -260,6 +267,59 @@ func TestSlowCopiesAreDoneLater(t *testing.T) {
 	})
 }
 
+// Who misses a message of a sender gets the later ones through the retry topic
+// too, behind it. The others get them at once.
+func TestACopyWaitsForTheOneBefore(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		users := ids(5)
+		l, m, p := newLogs(users[3], users[4]), &members{version: 1, list: users}, &producer{}
+		first := groupCopy(users[0])
+		second := proto.CloneOf(first)
+		second.Message.MessageId, second.AfterMessageId = uuid.NewString(), first.Message.MessageId
+		topic := Copies(deps(l, m), p, tel())
+		if err := topic.Handle(t.Context(), []*chatv1.CopyTask{first}); err != nil {
+			t.Fatal(err)
+		}
+		delete(l.down, users[3]) // is back before the first message came from the retry topic
+		start := time.Now()
+		if err := topic.Handle(t.Context(), []*chatv1.CopyTask{second}); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took < moveOnAfter { // users[4] is still away
+			t.Errorf("moved on after %v", took)
+		}
+		if got := l.got[users[3]]; len(got) != 0 {
+			t.Errorf("a log took the second message without the first: %v", got)
+		}
+		clear(l.down)
+		var left []string
+		retries := CopyRetries(deps(l, m), tel())
+		for _, r := range p.got {
+			rest, err := decodeCopy(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Topic != topicCopyRetry || string(r.Key) != users[0] || rest.AfterMessageId != "" {
+				t.Errorf("record %v: %v", r, rest)
+			}
+			left = append(left, rest.Message.MessageId)
+			if err := retries.Handle(t.Context(), []*chatv1.CopyTask{rest}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The second message has one record for who refused it, and one for who was away.
+		same(t, "records", left, []string{first.Message.MessageId, second.Message.MessageId, second.Message.MessageId})
+		for _, u := range users[1:] {
+			var got []string
+			for _, e := range l.got[u] {
+				got = append(got, e.EntryId)
+			}
+			same(t, "the log of "+u, got, left[:2])
+		}
+	})
+}
+
 // One change of a group can cause two events with the same version.
 func TestTwoGroupEventsWithOneVersion(t *testing.T) {
 	t.Parallel()
@@ -339,6 +399,88 @@ func TestReceiptsAreMerged(t *testing.T) {
 	got := l.got[sender][0].GetReceipts().Receipts
 	if len(got) != 3 || got[0].UpTo.SavedAtMs != 9 || got[1].FromUserId != b || got[2].Kind != read {
 		t.Errorf("receipts %v", got)
+	}
+}
+
+// Kafka repeats records after a crash, and then others can be collected together
+// with them. An app skips an entry whose id it knows, so an id must never stand
+// for less than the entry holds.
+func TestTicksSurviveAReplay(t *testing.T) {
+	t.Parallel()
+	const delivered = chatv1.ReceiptKind_RECEIPT_KIND_DELIVERED
+	sender, readers := uuid.NewString(), ids(3)
+	var records []*chatv1.ReceiptBatch
+	for i, from := range slices.Concat(readers, readers) {
+		records = append(records, &chatv1.ReceiptBatch{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, ToUserId: sender,
+			Receipts: []*chatv1.Receipt{{Chat: userlog.Group("g"), FromUserId: from, Kind: delivered,
+				UpTo: &commonv1.Position{SavedAtMs: int64(i + 1), MessageId: "m"}}}})
+	}
+	for name, collected := range map[string][][2]int{ // from and to of the records that came together
+		"no replay":                  {{0, 3}, {3, 6}},
+		"one more than before":       {{0, 1}, {0, 2}, {2, 6}},
+		"many more than before":      {{0, 2}, {0, 6}},
+		"fewer than before":          {{0, 4}, {0, 1}, {1, 6}},
+		"the same again":             {{0, 6}, {0, 6}},
+		"from the middle":            {{0, 3}, {1, 4}, {3, 6}},
+		"twice, and each time other": {{0, 1}, {0, 2}, {0, 3}, {0, 6}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLogs() // knows each entry id once, as an app does
+			d := deps(l, nil)
+			d.Fixes.TickIDs = true
+			topic := Receipts(d)
+			for _, c := range collected {
+				if err := topic.Handle(t.Context(), records[c[0]:c[1]]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at := map[string]int64{}
+			for _, e := range l.got[sender] {
+				for _, r := range e.GetReceipts().Receipts {
+					at[r.FromUserId] = max(at[r.FromUserId], r.UpTo.SavedAtMs)
+				}
+			}
+			for i, from := range readers {
+				if want := int64(i + 4); at[from] != want {
+					t.Errorf("the tick of reader %d is at %d, want %d", i, at[from], want)
+				}
+			}
+		})
+	}
+	t.Run("a repeat alone has the same id", func(t *testing.T) {
+		l := newLogs()
+		d := deps(l, nil)
+		d.Fixes.TickIDs = true
+		topic := Receipts(d)
+		for range 2 {
+			if err := topic.Handle(t.Context(), records[:3]); err != nil {
+				t.Fatal(err)
+			}
+			if err := topic.Handle(t.Context(), records[3:4]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if list := l.got[sender]; len(list) != 2 || list[1].EntryId != records[3].Meta.EventId {
+			t.Errorf("entries %v", list)
+		}
+	})
+}
+
+// Without the fix the entry has the id of the first event, as it always did.
+func TestTicksHaveTheIDOfTheFirstEvent(t *testing.T) {
+	t.Parallel()
+	sender := uuid.NewString()
+	var batches []*chatv1.ReceiptBatch
+	for i, from := range ids(3) {
+		batches = append(batches, &chatv1.ReceiptBatch{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, ToUserId: sender,
+			Receipts: []*chatv1.Receipt{{Chat: userlog.Direct(from), FromUserId: from, UpTo: &commonv1.Position{SavedAtMs: int64(i + 1), MessageId: "m"}}}})
+	}
+	l := newLogs()
+	if err := Receipts(deps(l, nil)).Handle(t.Context(), batches); err != nil {
+		t.Fatal(err)
+	}
+	if list := l.got[sender]; len(list) != 1 || list[0].EntryId != batches[0].Meta.EventId {
+		t.Errorf("entries %v", list)
 	}
 }
 

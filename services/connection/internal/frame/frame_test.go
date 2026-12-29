@@ -546,3 +546,20 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+// A receipt that leaves out nothing looks as it always did: see the files in
+// testdata. This one leaves out two times.
+func TestExceptionsOfAReceipt(t *testing.T) {
+	t.Parallel()
+	out, err := frame.Event(event([]*chatv1.LogEntry{{Seq: 1, EntryId: second, Body: &chatv1.LogEntry_Receipts{Receipts: &chatv1.Receipts{Receipts: []*chatv1.Receipt{{
+		Chat: &commonv1.ChatRef{Kind: commonv1.ChatKind_CHAT_KIND_DIRECT, Id: friend}, FromUserId: friend, Kind: chatv1.ReceiptKind_RECEIPT_KIND_DELIVERED,
+		UpTo:   &commonv1.Position{SavedAtMs: 9, MessageId: first},
+		Except: []*chatv1.TimeRange{{FirstMs: 2, LastMs: 3}, {FirstMs: 5, LastMs: 5}},
+	}}}}}}))
+	if err != nil || len(out) != 1 {
+		t.Fatalf("%d frames, %v", len(out), err)
+	}
+	if want := `"up_to":{"saved_at_ms":9,"message_id":"` + first + `"},"except":[{"first_ms":2,"last_ms":3},{"first_ms":5,"last_ms":5}]}`; !strings.Contains(string(out[0].Body), want) {
+		t.Errorf("frame %s", out[0].Body)
+	}
+}

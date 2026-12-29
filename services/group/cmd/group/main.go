@@ -147,7 +147,7 @@ func serve(ctx context.Context) (err error) {
 
 	admin := t.NewAdmin(db.Ping)
 	web := &http.Server{
-		Handler:           t.WrapHTTP(httpapi.New(groups, log)),
+		Handler:           t.WrapHTTP(httpapi.New(groups, httpapi.Options{JoinTimes: s.JoinTimes}, log)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second, // the gateway waits 10 s

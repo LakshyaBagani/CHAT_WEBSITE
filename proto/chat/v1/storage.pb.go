@@ -225,19 +225,81 @@ func (x *LastRow) GetHidden() bool {
 	return false
 }
 
-// DeviceRow is the body of kind 'dev': what one device has confirmed.
-type DeviceRow struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kind          v1.DeviceKind          `protobuf:"varint,1,opt,name=kind,proto3,enum=common.v1.DeviceKind" json:"kind,omitempty"`
-	State         DeviceRowState         `protobuf:"varint,2,opt,name=state,proto3,enum=chat.v1.DeviceRowState" json:"state,omitempty"`
-	AckedSeq      int64                  `protobuf:"varint,3,opt,name=acked_seq,json=ackedSeq,proto3" json:"acked_seq,omitempty"`
+// HiddenRow is the body of kind 'hid', whose key is a sender: when the owner of
+// the log had blocked them, so that their messages were only accepted. With the
+// key '*' it is about all senders and chats: messages that came into the log at
+// these times have expired before any device had them.
+type HiddenRow struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// From the first to the last message of each time, in order.
+	Ranges []*TimeRange `protobuf:"bytes,1,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	// Nothing of this sender was delivered since the last range.
+	Open          bool `protobuf:"varint,2,opt,name=open,proto3" json:"open,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
+func (x *HiddenRow) Reset() {
+	*x = HiddenRow{}
+	mi := &file_chat_v1_storage_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HiddenRow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HiddenRow) ProtoMessage() {}
+
+func (x *HiddenRow) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_storage_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HiddenRow.ProtoReflect.Descriptor instead.
+func (*HiddenRow) Descriptor() ([]byte, []int) {
+	return file_chat_v1_storage_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *HiddenRow) GetRanges() []*TimeRange {
+	if x != nil {
+		return x.Ranges
+	}
+	return nil
+}
+
+func (x *HiddenRow) GetOpen() bool {
+	if x != nil {
+		return x.Open
+	}
+	return false
+}
+
+// DeviceRow is the body of kind 'dev': what one device has confirmed.
+type DeviceRow struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Kind     v1.DeviceKind          `protobuf:"varint,1,opt,name=kind,proto3,enum=common.v1.DeviceKind" json:"kind,omitempty"`
+	State    DeviceRowState         `protobuf:"varint,2,opt,name=state,proto3,enum=chat.v1.DeviceRowState" json:"state,omitempty"`
+	AckedSeq int64                  `protobuf:"varint,3,opt,name=acked_seq,json=ackedSeq,proto3" json:"acked_seq,omitempty"`
+	// Whatever came into the log until then was confirmed by some device, or is
+	// named in the row 'hid' of everybody. The highest one of all devices counts.
+	// 0: not known.
+	CompleteUntilMs int64 `protobuf:"varint,4,opt,name=complete_until_ms,json=completeUntilMs,proto3" json:"complete_until_ms,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
 func (x *DeviceRow) Reset() {
 	*x = DeviceRow{}
-	mi := &file_chat_v1_storage_proto_msgTypes[2]
+	mi := &file_chat_v1_storage_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -249,7 +311,7 @@ func (x *DeviceRow) String() string {
 func (*DeviceRow) ProtoMessage() {}
 
 func (x *DeviceRow) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_storage_proto_msgTypes[2]
+	mi := &file_chat_v1_storage_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -262,7 +324,7 @@ func (x *DeviceRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeviceRow.ProtoReflect.Descriptor instead.
 func (*DeviceRow) Descriptor() ([]byte, []int) {
-	return file_chat_v1_storage_proto_rawDescGZIP(), []int{2}
+	return file_chat_v1_storage_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *DeviceRow) GetKind() v1.DeviceKind {
@@ -282,6 +344,13 @@ func (x *DeviceRow) GetState() DeviceRowState {
 func (x *DeviceRow) GetAckedSeq() int64 {
 	if x != nil {
 		return x.AckedSeq
+	}
+	return 0
+}
+
+func (x *DeviceRow) GetCompleteUntilMs() int64 {
+	if x != nil {
+		return x.CompleteUntilMs
 	}
 	return 0
 }
@@ -306,7 +375,7 @@ type TaskRow struct {
 
 func (x *TaskRow) Reset() {
 	*x = TaskRow{}
-	mi := &file_chat_v1_storage_proto_msgTypes[3]
+	mi := &file_chat_v1_storage_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -318,7 +387,7 @@ func (x *TaskRow) String() string {
 func (*TaskRow) ProtoMessage() {}
 
 func (x *TaskRow) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_storage_proto_msgTypes[3]
+	mi := &file_chat_v1_storage_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -331,7 +400,7 @@ func (x *TaskRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskRow.ProtoReflect.Descriptor instead.
 func (*TaskRow) Descriptor() ([]byte, []int) {
-	return file_chat_v1_storage_proto_rawDescGZIP(), []int{3}
+	return file_chat_v1_storage_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *TaskRow) GetWork() isTaskRow_Work {
@@ -424,7 +493,7 @@ type PushTask struct {
 
 func (x *PushTask) Reset() {
 	*x = PushTask{}
-	mi := &file_chat_v1_storage_proto_msgTypes[4]
+	mi := &file_chat_v1_storage_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -436,7 +505,7 @@ func (x *PushTask) String() string {
 func (*PushTask) ProtoMessage() {}
 
 func (x *PushTask) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_storage_proto_msgTypes[4]
+	mi := &file_chat_v1_storage_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -449,7 +518,7 @@ func (x *PushTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushTask.ProtoReflect.Descriptor instead.
 func (*PushTask) Descriptor() ([]byte, []int) {
-	return file_chat_v1_storage_proto_rawDescGZIP(), []int{4}
+	return file_chat_v1_storage_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *PushTask) GetSeq() int64 {
@@ -477,7 +546,7 @@ var File_chat_v1_storage_proto protoreflect.FileDescriptor
 
 const file_chat_v1_storage_proto_rawDesc = "" +
 	"\n" +
-	"\x15chat/v1/storage.proto\x12\achat.v1\x1a\x16common/v1/common.proto\x1a\x14chat/v1/events.proto\x1a\x1cnotification/v1/events.proto\"\xc0\x01\n" +
+	"\x15chat/v1/storage.proto\x12\achat.v1\x1a\x16common/v1/common.proto\x1a\x14chat/v1/events.proto\x1a\x11chat/v1/log.proto\x1a\x1cnotification/v1/events.proto\"\xc0\x01\n" +
 	"\x05IdRow\x12\x1b\n" +
 	"\tsender_id\x18\x01 \x01(\tR\bsenderId\x12(\n" +
 	"\x10sender_device_id\x18\x02 \x01(\tR\x0esenderDeviceId\x12&\n" +
@@ -489,11 +558,15 @@ const file_chat_v1_storage_proto_rawDesc = "" +
 	"\n" +
 	"message_id\x18\x01 \x01(\tR\tmessageId\x12\x1e\n" +
 	"\vsaved_at_ms\x18\x02 \x01(\x03R\tsavedAtMs\x12\x16\n" +
-	"\x06hidden\x18\x03 \x01(\bR\x06hidden\"\x82\x01\n" +
+	"\x06hidden\x18\x03 \x01(\bR\x06hidden\"K\n" +
+	"\tHiddenRow\x12*\n" +
+	"\x06ranges\x18\x01 \x03(\v2\x12.chat.v1.TimeRangeR\x06ranges\x12\x12\n" +
+	"\x04open\x18\x02 \x01(\bR\x04open\"\xae\x01\n" +
 	"\tDeviceRow\x12)\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x15.common.v1.DeviceKindR\x04kind\x12-\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x17.chat.v1.DeviceRowStateR\x05state\x12\x1b\n" +
-	"\tacked_seq\x18\x03 \x01(\x03R\backedSeq\"\xc1\x02\n" +
+	"\tacked_seq\x18\x03 \x01(\x03R\backedSeq\x12*\n" +
+	"\x11complete_until_ms\x18\x04 \x01(\x03R\x0fcompleteUntilMs\"\xc1\x02\n" +
 	"\aTaskRow\x12'\n" +
 	"\x04copy\x18\x01 \x01(\v2\x11.chat.v1.CopyTaskH\x00R\x04copy\x123\n" +
 	"\breceipts\x18\x02 \x01(\v2\x15.chat.v1.ReceiptBatchH\x00R\breceipts\x12:\n" +
@@ -529,37 +602,40 @@ func file_chat_v1_storage_proto_rawDescGZIP() []byte {
 }
 
 var file_chat_v1_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chat_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_chat_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_chat_v1_storage_proto_goTypes = []any{
 	(DeviceRowState)(0),      // 0: chat.v1.DeviceRowState
 	(*IdRow)(nil),            // 1: chat.v1.IdRow
 	(*LastRow)(nil),          // 2: chat.v1.LastRow
-	(*DeviceRow)(nil),        // 3: chat.v1.DeviceRow
-	(*TaskRow)(nil),          // 4: chat.v1.TaskRow
-	(*PushTask)(nil),         // 5: chat.v1.PushTask
-	nil,                      // 6: chat.v1.TaskRow.TraceEntry
-	(*v1.ChatRef)(nil),       // 7: common.v1.ChatRef
-	(v1.DeviceKind)(0),       // 8: common.v1.DeviceKind
-	(*CopyTask)(nil),         // 9: chat.v1.CopyTask
-	(*ReceiptBatch)(nil),     // 10: chat.v1.ReceiptBatch
-	(*MediaLinkChanged)(nil), // 11: chat.v1.MediaLinkChanged
-	(*v11.PushCommand)(nil),  // 12: notification.v1.PushCommand
+	(*HiddenRow)(nil),        // 3: chat.v1.HiddenRow
+	(*DeviceRow)(nil),        // 4: chat.v1.DeviceRow
+	(*TaskRow)(nil),          // 5: chat.v1.TaskRow
+	(*PushTask)(nil),         // 6: chat.v1.PushTask
+	nil,                      // 7: chat.v1.TaskRow.TraceEntry
+	(*v1.ChatRef)(nil),       // 8: common.v1.ChatRef
+	(*TimeRange)(nil),        // 9: chat.v1.TimeRange
+	(v1.DeviceKind)(0),       // 10: common.v1.DeviceKind
+	(*CopyTask)(nil),         // 11: chat.v1.CopyTask
+	(*ReceiptBatch)(nil),     // 12: chat.v1.ReceiptBatch
+	(*MediaLinkChanged)(nil), // 13: chat.v1.MediaLinkChanged
+	(*v11.PushCommand)(nil),  // 14: notification.v1.PushCommand
 }
 var file_chat_v1_storage_proto_depIdxs = []int32{
-	7,  // 0: chat.v1.IdRow.chat:type_name -> common.v1.ChatRef
-	8,  // 1: chat.v1.DeviceRow.kind:type_name -> common.v1.DeviceKind
-	0,  // 2: chat.v1.DeviceRow.state:type_name -> chat.v1.DeviceRowState
-	9,  // 3: chat.v1.TaskRow.copy:type_name -> chat.v1.CopyTask
-	10, // 4: chat.v1.TaskRow.receipts:type_name -> chat.v1.ReceiptBatch
-	11, // 5: chat.v1.TaskRow.media_link:type_name -> chat.v1.MediaLinkChanged
-	5,  // 6: chat.v1.TaskRow.push:type_name -> chat.v1.PushTask
-	6,  // 7: chat.v1.TaskRow.trace:type_name -> chat.v1.TaskRow.TraceEntry
-	12, // 8: chat.v1.PushTask.command:type_name -> notification.v1.PushCommand
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	8,  // 0: chat.v1.IdRow.chat:type_name -> common.v1.ChatRef
+	9,  // 1: chat.v1.HiddenRow.ranges:type_name -> chat.v1.TimeRange
+	10, // 2: chat.v1.DeviceRow.kind:type_name -> common.v1.DeviceKind
+	0,  // 3: chat.v1.DeviceRow.state:type_name -> chat.v1.DeviceRowState
+	11, // 4: chat.v1.TaskRow.copy:type_name -> chat.v1.CopyTask
+	12, // 5: chat.v1.TaskRow.receipts:type_name -> chat.v1.ReceiptBatch
+	13, // 6: chat.v1.TaskRow.media_link:type_name -> chat.v1.MediaLinkChanged
+	6,  // 7: chat.v1.TaskRow.push:type_name -> chat.v1.PushTask
+	7,  // 8: chat.v1.TaskRow.trace:type_name -> chat.v1.TaskRow.TraceEntry
+	14, // 9: chat.v1.PushTask.command:type_name -> notification.v1.PushCommand
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_storage_proto_init() }
@@ -568,7 +644,8 @@ func file_chat_v1_storage_proto_init() {
 		return
 	}
 	file_chat_v1_events_proto_init()
-	file_chat_v1_storage_proto_msgTypes[3].OneofWrappers = []any{
+	file_chat_v1_log_proto_init()
+	file_chat_v1_storage_proto_msgTypes[4].OneofWrappers = []any{
 		(*TaskRow_Copy)(nil),
 		(*TaskRow_Receipts)(nil),
 		(*TaskRow_MediaLink)(nil),
@@ -580,7 +657,7 @@ func file_chat_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_storage_proto_rawDesc), len(file_chat_v1_storage_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   6,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

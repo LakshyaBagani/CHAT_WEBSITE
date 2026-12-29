@@ -15,6 +15,7 @@ import (
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
@@ -40,6 +41,7 @@ type FanoutDeps struct {
 	Logs    Logs
 	Members Members
 	Calls   int // calls to Chat servers at the same time, for each topic
+	Fixes   userlog.Fixes
 	Metrics *metrics.Metrics
 	Log     *slog.Logger
 }
@@ -63,6 +65,14 @@ func newFanout(d FanoutDeps, topic string) *fanout {
 func (f *fanout) give(ctx context.Context, entry *chatv1.LogEntry, limit time.Duration,
 	targets func(context.Context) ([]string, error),
 ) (left []string, err error) {
+	return f.giveInOrder(ctx, entry, "", limit, targets, nil)
+}
+
+// giveInOrder is give for an entry that a log takes only after another one. It
+// passes the users who do not have that one to putOff, once.
+func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after string, limit time.Duration,
+	targets func(context.Context) ([]string, error), putOff func([]string) error,
+) (left []string, err error) {
 	start := time.Now()
 	has := map[string]bool{}
 	for failed := 0; ; failed++ {
@@ -71,7 +81,16 @@ func (f *fanout) give(ctx context.Context, entry *chatv1.LogEntry, limit time.Du
 			return nil, err // nobody knows who is left; the caller starts again
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return has[u] })
-		left = f.once(ctx, entry, users, has)
+		var early []string
+		left, early = f.once(ctx, entry, after, users, has)
+		if len(early) > 0 {
+			if err := putOff(early); err != nil {
+				return nil, err
+			}
+			for _, u := range early {
+				has[u] = true
+			}
+		}
 		switch {
 		case len(left) == 0:
 			return nil, nil
@@ -90,8 +109,8 @@ func (f *fanout) give(ctx context.Context, entry *chatv1.LogEntry, limit time.Du
 }
 
 // once tries each user one time. It notes in has who has the entry, and returns
-// the others.
-func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, users []string, has map[string]bool) (left []string) {
+// the others. For those in early it comes before the one that they need first.
+func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, has map[string]bool) (left, early []string) {
 	byShard := map[shardroute.ShardID][]string{}
 	for _, u := range users {
 		shard, known := f.logs.ShardOf(u)
@@ -103,17 +122,20 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, users []strin
 	}
 	perCall := max(1, min(callItems, callBytes/(proto.Size(entry)+64)))
 	var wg sync.WaitGroup
-	var mu sync.Mutex // guards has and left
+	var mu sync.Mutex // guards has, left and early
 	for _, list := range byShard {
 		for part := range slices.Chunk(list, perCall) {
 			wg.Go(func() {
-				results := f.call(ctx, entry, part)
+				results := f.call(ctx, entry, after, part)
 				mu.Lock()
 				defer mu.Unlock()
 				for i, u := range part {
-					if results[i] == chatv1.AppendResult_APPEND_RESULT_DONE {
+					switch results[i] {
+					case chatv1.AppendResult_APPEND_RESULT_DONE:
 						has[u] = true
-					} else {
+					case chatv1.AppendResult_APPEND_RESULT_OUT_OF_ORDER:
+						early = append(early, u)
+					default:
 						left = append(left, u)
 					}
 				}
@@ -121,10 +143,10 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, users []strin
 		}
 	}
 	wg.Wait()
-	return left
+	return left, early
 }
 
-func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, users []string) []chatv1.AppendResult {
+func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, after string, users []string) []chatv1.AppendResult {
 	start := time.Now()
 	select {
 	case f.calls <- struct{}{}:
@@ -137,7 +159,7 @@ func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, users []strin
 	defer cancel()
 	items := make([]*chatv1.AppendItem, len(users))
 	for i, u := range users {
-		items[i] = &chatv1.AppendItem{UserId: u, Entry: entry}
+		items[i] = &chatv1.AppendItem{UserId: u, Entry: entry, AfterMessageId: after}
 	}
 	return f.logs.Append(ctx, items)
 }

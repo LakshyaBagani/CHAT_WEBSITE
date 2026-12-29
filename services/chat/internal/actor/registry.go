@@ -27,13 +27,14 @@ var (
 type Config struct {
 	Inbox      int           // requests that can wait for one user
 	Idle       time.Duration // an actor stops after this time without work
-	FlushDelay time.Duration // how long acks and finished tasks wait for a batch
+	FlushDelay time.Duration // how long acks and finished tasks wait for a write
 	Limits     userlog.Limits
 }
 
 // Deps are what the actors work with.
 type Deps struct {
 	Log     LogStore
+	Plain   PlainStore // used only with Limits.Split
 	Hints   HintStore
 	Devices Deliverer
 	Routes  RouteSource
@@ -66,6 +67,15 @@ type Mastership struct {
 	// Current returns this master's number. It is false when the server must
 	// not accept work.
 	Current func() (epoch int64, ok bool)
+	// Confirm returns nil if nobody had replaced this master, whose number was
+	// epoch, at some moment after the call. It is used only with Split.Receipts
+	// and Fixes.ConfirmSkips.
+	Confirm func(ctx context.Context, epoch int64) error
+	// Owns reports whether a user belongs to this shard in the ring that the
+	// number epoch was given under. When the ring changes, actors of users that
+	// move away still run for a moment. Whoever uses Confirm must not claim such a
+	// user with the new number: that is good, but another shard has the user.
+	Owns func(u userlog.UserID, epoch int64) bool
 	// Warm takes the copy that this server had of a user as a slave, or nil.
 	Warm func(userlog.UserID) *userlog.State
 }
@@ -82,17 +92,24 @@ type Registry struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-	actors map[userlog.UserID]*Actor
-	order  *list.List // of *Actor, the most recently used first
+	mu      sync.Mutex
+	closed  bool
+	actors  map[userlog.UserID]*Actor
+	order   *list.List // of *Actor, the most recently used first
+	numbers map[userlog.UserID]numbers
 }
+
+// numbers says where the last actor of a user stopped giving out seqs, and as
+// which master. Without it, all that were set aside count as used.
+type numbers struct{ epoch, last int64 }
+
+const maxNumbers = 1 << 17 // users, about 10 MB
 
 // NewRegistry makes an empty registry. Close must be called.
 func NewRegistry(c Config, d Deps, term Mastership, budget *Budget) *Registry {
 	ctx, stop := context.WithCancel(context.Background())
 	return &Registry{config: c, deps: d, term: term, budget: budget, ctx: ctx, stop: stop,
-		actors: map[userlog.UserID]*Actor{}, order: list.New()}
+		actors: map[userlog.UserID]*Actor{}, order: list.New(), numbers: map[userlog.UserID]numbers{}}
 }
 
 // Do gives an operation to the user's actor and waits for the answer. Its errors
@@ -106,7 +123,8 @@ func (r *Registry) Do(ctx context.Context, u userlog.UserID, op Op) (any, error)
 }
 
 // Start gives an operation to the user's actor. Operations of one user are
-// carried out in the order of the calls. wait must be called for the answer.
+// carried out in the order of the calls, but ticks can get a place after later
+// ones. wait must be called for the answer.
 func (r *Registry) Start(ctx context.Context, u userlog.UserID, op Op) (wait func() (any, error), err error) {
 	j := &job{op: op, gone: ctx.Done(), reply: make(chan reply, 1)}
 	if err := r.submit(u, j); err != nil {
@@ -135,6 +153,8 @@ func (r *Registry) submit(u userlog.UserID, j *job) error {
 	a := r.actors[u]
 	if a == nil {
 		a = newActor(r, u)
+		a.numbers = r.numbers[u]
+		delete(r.numbers, u)
 		r.actors[u] = a
 		a.place = r.order.PushFront(a)
 		r.deps.Metrics.Actors.Inc()
@@ -169,6 +189,12 @@ func (r *Registry) leave(a *Actor, force bool) bool {
 		delete(r.actors, a.user)
 		r.order.Remove(a.place)
 		r.deps.Metrics.Actors.Dec()
+		if a.state != nil && r.config.Limits.Split.Receipts {
+			if len(r.numbers) == maxNumbers {
+				clear(r.numbers) // their next ticks cost a batch
+			}
+			r.numbers[a.user] = numbers{a.epoch, a.state.LastSeq()}
+		}
 	}
 	return true
 }

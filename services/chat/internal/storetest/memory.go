@@ -33,6 +33,7 @@ type Memory struct {
 
 	mu    sync.Mutex
 	users map[userlog.UserID]*partition
+	plain map[userlog.UserID]*plain
 	hints map[hint]bool
 }
 
@@ -54,7 +55,7 @@ type hint struct {
 
 // NewMemory makes an empty store.
 func NewMemory(now func() time.Time) *Memory {
-	return &Memory{now: now, users: map[userlog.UserID]*partition{}, hints: map[hint]bool{}}
+	return &Memory{now: now, users: map[userlog.UserID]*partition{}, plain: map[userlog.UserID]*plain{}, hints: map[hint]bool{}}
 }
 
 func (m *Memory) call(operation string, do func(now time.Time) error) error {
@@ -108,42 +109,49 @@ func decode(key userlog.RowKey, r row) (proto.Message, error) {
 
 // Load implements actor.LogStore.
 func (m *Memory) Load(_ context.Context, u userlog.UserID) (l userlog.Loaded, err error) {
-	err = m.call("load", func(now time.Time) error {
-		l = userlog.Loaded{Devices: map[string]*chatv1.DeviceRow{}, Tasks: map[string]*chatv1.TaskRow{}}
-		p := m.user(u)
-		for key := range p.rows {
-			r, ok := p.get(key, now)
-			if !ok {
-				continue
-			}
-			body, err := decode(key, r)
-			if err != nil {
-				return err
-			}
-			switch body := body.(type) {
-			case *chatv1.DeviceRow:
-				l.Devices[key.Sort] = body
-			case *chatv1.TaskRow:
-				l.Tasks[key.Sort] = body
-			case *chatv1.LogEntry:
-				l.Messages = append(l.Messages, userlog.Message{Entry: body, TTL: r.expires.Sub(now)})
-			}
-		}
-		first := true
-		for _, d := range l.Devices {
-			if d.State != chatv1.DeviceRowState_DEVICE_ROW_STATE_REMOVED && (first || d.AckedSeq < l.MessagesFrom) {
-				l.MessagesFrom, first = d.AckedSeq, false
-			}
-		}
-		slices.SortFunc(l.Messages, func(a, b userlog.Message) int { return int(a.Entry.Seq - b.Entry.Seq) })
-		l.Messages = slices.DeleteFunc(l.Messages, func(x userlog.Message) bool { return x.Entry.Seq <= l.MessagesFrom })
-		if n := len(l.Messages); n > loadMessages {
-			l.Messages = l.Messages[n-loadMessages:]
-			l.MessagesFrom = l.Messages[0].Entry.Seq - 1
-		}
-		return nil
+	err = m.call("load", func(now time.Time) (err error) {
+		l, err = m.load(u, now)
+		return err
 	})
 	return l, err
+}
+
+func (m *Memory) load(u userlog.UserID, now time.Time) (userlog.Loaded, error) {
+	l := userlog.Loaded{Devices: map[string]*chatv1.DeviceRow{}, Hidden: map[string]*chatv1.HiddenRow{}, Tasks: map[string]*chatv1.TaskRow{}}
+	p := m.user(u)
+	for key := range p.rows {
+		r, ok := p.get(key, now)
+		if !ok {
+			continue
+		}
+		body, err := decode(key, r)
+		if err != nil {
+			return l, err
+		}
+		switch body := body.(type) {
+		case *chatv1.DeviceRow:
+			l.Devices[key.Sort] = body
+		case *chatv1.HiddenRow:
+			l.Hidden[key.Sort] = body
+		case *chatv1.TaskRow:
+			l.Tasks[key.Sort] = body
+		case *chatv1.LogEntry:
+			l.Messages = append(l.Messages, userlog.Message{Entry: body, TTL: r.expires.Sub(now)})
+		}
+	}
+	first := true
+	for _, d := range l.Devices {
+		if d.State != chatv1.DeviceRowState_DEVICE_ROW_STATE_REMOVED && (first || d.AckedSeq < l.MessagesFrom) {
+			l.MessagesFrom, first = d.AckedSeq, false
+		}
+	}
+	slices.SortFunc(l.Messages, func(a, b userlog.Message) int { return int(a.Entry.Seq - b.Entry.Seq) })
+	l.Messages = slices.DeleteFunc(l.Messages, func(x userlog.Message) bool { return x.Entry.Seq <= l.MessagesFrom })
+	if n := len(l.Messages); n > loadMessages {
+		l.Messages = l.Messages[n-loadMessages:]
+		l.MessagesFrom = l.Messages[0].Entry.Seq - 1
+	}
+	return l, nil
 }
 
 // Row implements actor.LogStore.

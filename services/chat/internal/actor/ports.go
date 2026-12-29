@@ -35,6 +35,19 @@ type LogStore interface {
 	Write(ctx context.Context, u userlog.UserID, epoch int64, b *userlog.Batch) error
 }
 
+// PlainStore has the tables that are written without a condition. A write that
+// comes late or twice changes nothing newer there.
+type PlainStore interface {
+	// LoadPlain reads what the user has in them. Call it after Claim.
+	LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainRows, error)
+	// Ticks reads ticks with after < seq <= upTo, in order.
+	Ticks(ctx context.Context, u userlog.UserID, after, upTo int64, limit int) ([]*chatv1.LogEntry, error)
+	// WritePlain saves w. After an error it can still be saved, now or later.
+	WritePlain(ctx context.Context, u userlog.UserID, w userlog.PlainWrite) error
+	// DropPlain deletes everything of a deleted account, also what comes later.
+	DropPlain(ctx context.Context, u userlog.UserID) error
+}
+
 // HintStore is the table task_hints: users that may have unfinished tasks.
 type HintStore interface {
 	PutHint(ctx context.Context, u userlog.UserID, epoch int64) error

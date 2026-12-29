@@ -3,7 +3,9 @@ package userlog_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,12 +23,32 @@ import (
 // is loaded from the store are the same.
 func TestApplyEqualsLoad(t *testing.T) {
 	t.Parallel()
+	for name, split := range map[string]userlog.Split{
+		"off":      {},
+		"read":     {Read: true},
+		"receipts": {Read: true, Receipts: true},
+		"tasks":    {Read: true, Tasks: true},
+		"progress": {Read: true, Progress: true},
+		"all":      {Read: true, Receipts: true, Tasks: true, Progress: true},
+	} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); applyEqualsLoad(t, split) })
+	}
+}
+
+func applyEqualsLoad(t *testing.T, split userlog.Split) {
 	for seed := range uint64(40) {
 		rnd := rand.New(rand.NewPCG(seed, 1))
 		now := time.UnixMilli(1_800_000_000_000)
 		store := storetest.NewMemory(func() time.Time { return now })
 		owner := userlog.UserID(uuid.New())
-		limits := userlog.Limits{MaxTasks: 60, PushWait: 5 * time.Second}
+		limits := userlog.Limits{MaxTasks: 60, PushWait: 5 * time.Second, Split: split}
+		addPlain := func(s *userlog.State) {
+			rows, err := store.LoadPlain(context.Background(), owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.AddPlain(rows, now)
+		}
 		load := func() *userlog.State {
 			st, err := store.Claim(context.Background(), owner, 1)
 			if err != nil {
@@ -36,7 +58,9 @@ func TestApplyEqualsLoad(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return userlog.NewState(owner, limits, st, l, now)
+			s := userlog.NewState(owner, limits, st, l, now)
+			addPlain(s)
+			return s
 		}
 		s := load()
 		copied := applyUpdate(t, nil, s.Snapshot(now), owner, limits, now)
@@ -73,15 +97,11 @@ func TestApplyEqualsLoad(t *testing.T) {
 				}
 			case 2, 3:
 				id, _ := userlog.ParseID[userlog.DeviceID](device)
-				s.PlanAcks(b, userlog.Acks{id: rnd.Int64N(s.LogSeq + 3)}, nil)
+				s.PlanAcks(b, userlog.Acks{id: rnd.Int64N(s.LastSeq() + 3)}, nil)
 			case 4:
-				done := map[string]bool{}
-				for _, task := range s.Tasks() {
-					if rnd.IntN(2) == 0 {
-						done[task.Key] = true
-					}
-				}
-				s.PlanDone(b, done)
+				s.PlanDone(b, someTasks(s, rnd))
+			case 7:
+				return s.PlanAppend(b, ticks(), nil)
 			case 5:
 				id := uuid.NewString()
 				return s.PlanAppend(b, &chatv1.LogEntry{EntryId: id, Body: &chatv1.LogEntry_Message{Message: &chatv1.Message{
@@ -107,8 +127,55 @@ func TestApplyEqualsLoad(t *testing.T) {
 			return nil
 		}
 
+		// plain makes a plain write of ticks, finished tasks and acks. finish, if it
+		// is not nil, brings its result.
+		var finish func()
+		plain := func() {
+			var list []*chatv1.LogEntry
+			if split.Receipts {
+				for range min(rnd.IntN(3), s.Room()) {
+					list = append(list, ticks())
+				}
+			}
+			id, _ := userlog.ParseID[userlog.DeviceID](devices[rnd.IntN(len(devices))])
+			w := s.PlanPlain(list, userlog.Acks{id: rnd.Int64N(s.LastSeq() + 3)}, someTasks(s, rnd))
+			if w.Empty() {
+				return
+			}
+			finish = func() {
+				if rnd.IntN(8) == 0 {
+					s.PlainFailed(w)
+					return
+				}
+				if err := store.WritePlain(context.Background(), owner, w); err != nil {
+					t.Fatal(err)
+				}
+				s.ApplyPlain(w, now)
+			}
+		}
+
 		for range 150 {
 			now = now.Add(time.Duration(rnd.IntN(120)) * time.Second)
+			if finish != nil && rnd.IntN(2) == 0 { // batches were saved while it was on its way
+				finish()
+				finish = nil
+				same(t, seed, "loaded", s, load(), now)
+			}
+			if finish == nil && rnd.IntN(3) == 0 {
+				plain()
+				if finish != nil {
+					if rnd.IntN(3) == 0 {
+						continue
+					}
+					finish()
+					finish = nil
+				}
+				same(t, seed, "loaded", s, load(), now)
+				taken := applyUpdate(t, nil, copied.Snapshot(now), owner, limits, now)
+				addPlain(taken) // the slave becomes master
+				same(t, seed, "new master's", s, taken, now)
+				continue
+			}
 			b := s.NewBatch(now)
 			for range 1 + rnd.IntN(4) {
 				for {
@@ -137,11 +204,32 @@ func TestApplyEqualsLoad(t *testing.T) {
 			}
 			s.Apply(b)
 			copied = applyUpdate(t, copied, b, owner, limits, now)
-			loaded := load()
-			same(t, seed, "loaded", s, loaded, now)
 			same(t, seed, "slave's", s, copied, now)
+			if finish == nil {
+				same(t, seed, "loaded", s, load(), now)
+			}
+			for _, e := range s.Entries(0, 10000, 1<<30, now) {
+				if e.Seq > s.Settled() {
+					t.Fatalf("seed %d: a device can get %d, but ticks above %d are on their way", seed, e.Seq, s.Settled())
+				}
+			}
 		}
 	}
+}
+
+func ticks() *chatv1.LogEntry {
+	return &chatv1.LogEntry{EntryId: uuid.NewString(), Body: &chatv1.LogEntry_Receipts{Receipts: &chatv1.Receipts{
+		Receipts: []*chatv1.Receipt{{FromUserId: uuid.NewString()}}}}}
+}
+
+func someTasks(s *userlog.State, rnd *rand.Rand) map[string]bool {
+	some := map[string]bool{}
+	for _, task := range s.Tasks() {
+		if rnd.IntN(2) == 0 {
+			some[task.Key] = true
+		}
+	}
+	return some
 }
 
 func applyUpdate(t *testing.T, old *userlog.State, b *userlog.Batch, owner userlog.UserID, limits userlog.Limits, now time.Time) *userlog.State {
@@ -180,5 +268,25 @@ func same(t *testing.T, seed uint64, name string, want, got *userlog.State, now 
 		if w[i].RowKey != g[i].RowKey || !proto.Equal(w[i].Body, g[i].Body) {
 			t.Fatalf("seed %d: %s row %v: %v, want %v", seed, name, g[i].RowKey, g[i].Body, w[i].Body)
 		}
+	}
+	if name == "slave's" {
+		return // it does not get what plain writes save
+	}
+	if want.TaskCount() != got.TaskCount() || !maps.Equal(want.Confirmed(), got.Confirmed()) {
+		t.Fatalf("seed %d: %s state has %d tasks, %v confirmed; want %d, %v", seed, name,
+			got.TaskCount(), got.Confirmed(), want.TaskCount(), want.Confirmed())
+	}
+	// Ticks that all devices have can be there still, but nobody gets them.
+	after, first := int64(0), true
+	for _, text := range want.DevicesNow() {
+		id, _ := userlog.ParseID[userlog.DeviceID](text)
+		if at := max(want.Device(id).AckedSeq, want.Confirmed()[id]); first || at < after {
+			after, first = at, false
+		}
+	}
+	after = max(after, want.TailFrom(), got.TailFrom())
+	we, ge := want.Entries(after, 10000, 1<<30, now), got.Entries(after, 10000, 1<<30, now)
+	if !slices.EqualFunc(we, ge, func(a, b userlog.Entry) bool { return proto.Equal(a.LogEntry, b.LogEntry) }) {
+		t.Fatalf("seed %d: %s state has %d entries, want %d", seed, name, len(ge), len(we))
 	}
 }

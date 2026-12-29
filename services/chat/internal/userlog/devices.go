@@ -23,7 +23,7 @@ const (
 
 // newID makes the id of an entry that nobody repeats.
 func (s *State) newID(b *Batch) string {
-	return uuid.NewSHA1(uuid.UUID(s.owner), []byte("entry:"+SeqKey(b.Static.LogSeq+1))).String()
+	return uuid.NewSHA1(uuid.UUID(s.owner), []byte("entry:"+SeqKey(b.lastSeq+1))).String()
 }
 
 // Ticks are the highest positions for each sender and chat.
@@ -41,6 +41,15 @@ func (t Ticks) raise(key tickKey, p *commonv1.Position) {
 	}
 }
 
+// ticked reports whether the sender of a message sees ticks for it.
+func ticked(c *chatv1.Content) bool {
+	switch c.GetKind().(type) {
+	case *chatv1.Content_Text, *chatv1.Content_Media, *chatv1.Content_Gif:
+		return true
+	}
+	return false
+}
+
 // Add notes that the owner of a log received an entry. Edits, deletes, reactions
 // and the owner's own messages cause no tick.
 func (t Ticks) Add(owner UserID, e *chatv1.LogEntry) {
@@ -48,8 +57,7 @@ func (t Ticks) Add(owner UserID, e *chatv1.LogEntry) {
 	if m == nil || m.SenderId == owner.String() {
 		return
 	}
-	switch m.Content.GetKind().(type) {
-	case *chatv1.Content_Text, *chatv1.Content_Media, *chatv1.Content_Gif:
+	if ticked(m.Content) {
 		t.raise(tickKey{m.SenderId, m.Chat.GetKind(), m.Chat.GetId()},
 			&commonv1.Position{SavedAtMs: m.SavedAtMs, MessageId: m.MessageId})
 	}
@@ -71,7 +79,7 @@ func (s *State) addTicks(b *Batch, ticks Ticks, kind chatv1.ReceiptKind, trace m
 			chat = Direct(s.owner.String()) // as the sender sees it
 		}
 		receipts[key.sender] = append(receipts[key.sender], &chatv1.Receipt{
-			Chat: chat, FromUserId: s.owner.String(), Kind: kind, UpTo: ticks[key],
+			Chat: chat, FromUserId: s.owner.String(), Kind: kind, UpTo: ticks[key], Except: b.exceptions(key, ticks[key]),
 		})
 	}
 	for _, sender := range sortedKeys(receipts) {
@@ -92,7 +100,7 @@ func (s *State) Unread(acks Acks) (from, to int64) {
 	highest := int64(0)
 	for id, seq := range acks {
 		if d := s.devices[id.String()]; d != nil && d.State != removed {
-			highest = max(highest, min(seq, s.LogSeq))
+			highest = max(highest, min(seq, s.Settled()))
 		}
 	}
 	return s.DeliveredSeq, min(highest, s.tailFrom)
@@ -104,18 +112,20 @@ func (s *State) PlanAcks(b *Batch, acks Acks, older Ticks) {
 	if b.gone() {
 		return
 	}
-	highest := s.DeliveredSeq
+	highest, first := s.DeliveredSeq, "" // and the device that has it
 	phoneHas := int64(0)
 	for id, seq := range acks {
 		d := b.device(id.String())
-		seq = min(seq, s.LogSeq) // nobody has more than that
+		seq = min(seq, s.Settled()) // nobody has more than that
 		if d == nil || d.State == removed || seq <= d.AckedSeq {
 			continue
 		}
 		d = proto.CloneOf(d)
 		d.AckedSeq = seq
 		b.putDevice(id.String(), d)
-		highest = max(highest, seq)
+		if seq > highest {
+			highest, first = seq, id.String()
+		}
 		if isPhone(d) {
 			phoneHas = max(phoneHas, seq)
 		}
@@ -125,14 +135,20 @@ func (s *State) PlanAcks(b *Batch, acks Acks, older Ticks) {
 		for key, p := range older {
 			ticks.raise(key, p)
 		}
-		first, _ := s.find(s.DeliveredSeq + 1)
-		for _, it := range s.tail[first:] {
+		from, _ := s.find(s.DeliveredSeq + 1)
+		for _, it := range s.tail[from:] {
 			if it.entry.Seq > highest {
 				break
+			}
+			if s.limits.Fixes.ExpiredTicks && !it.expires.After(b.At) {
+				continue // it was there for too long
 			}
 			ticks.Add(s.owner, it.entry)
 		}
 		b.Static.DeliveredSeq = highest
+		if s.limits.Fixes.ExpiredTicks {
+			b.noteComplete(first, highest)
+		}
 		s.addTicks(b, ticks, chatv1.ReceiptKind_RECEIPT_KIND_DELIVERED, nil)
 	}
 	if phoneHas > 0 {
@@ -144,10 +160,16 @@ func (s *State) PlanAcks(b *Batch, acks Acks, older Ticks) {
 	}
 }
 
-// PlanDone deletes tasks that Kafka has confirmed.
+// PlanDone deletes tasks that Kafka has confirmed. If the batch is written
+// anyway, it also deletes those that were noted as finished before.
 func (s *State) PlanDone(b *Batch, keys map[string]bool) {
 	for key := range keys {
 		b.dropTask(key)
+	}
+	if !b.Empty() {
+		for key := range s.finished {
+			b.dropTask(key)
+		}
 	}
 }
 
@@ -165,9 +187,18 @@ func (s *State) PlanRegister(b *Batch, id string, kind commonv1.DeviceKind, inhe
 	}
 	d := &chatv1.DeviceRow{Kind: kind, State: active}
 	if kind == commonv1.DeviceKind_DEVICE_KIND_WEB {
-		d.AckedSeq = b.Static.LogSeq // older chats come from the phone
+		d.AckedSeq = b.lastSeq // older chats come from the phone
+		if s.limits.Fixes.LinkedWebsite {
+			// It also gets what no device has yet: its first ack would otherwise count
+			// as an ack for that too. And it gets what only the phone does not have
+			// yet, because that can be missing in the copy of the chats.
+			d.AckedSeq = min(b.Static.DeliveredSeq, b.phoneCursor())
+		}
 	} else if inheritFrom != "" {
 		d.AckedSeq = b.device(inheritFrom).GetAckedSeq()
+	}
+	if s.limits.Fixes.ExpiredTicks {
+		d.CompleteUntilMs = b.completeUntil()
 	}
 	b.putDevice(id, d)
 	return nil
@@ -178,6 +209,7 @@ func (s *State) setDevice(b *Batch, id string, to chatv1.DeviceRowState) {
 	d := b.device(id)
 	if d == nil {
 		if to != removed {
+			b.skip()
 			return
 		}
 		d = &chatv1.DeviceRow{} // so that a late RegisterDevice cannot bring it back
@@ -226,8 +258,8 @@ func (s *State) PlanDeleteAccount(b *Batch) error {
 	if !b.Empty() {
 		return ErrBusy // it must be alone in its batch
 	}
-	for _, key := range s.taskKeys {
-		if s.tasks[key].GetPush() == nil {
+	for _, t := range s.Tasks() {
+		if t.GetPush() == nil {
 			return ErrBusy
 		}
 	}

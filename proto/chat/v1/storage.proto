@@ -6,6 +6,7 @@ option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1;chatv1"
 
 import "common/v1/common.proto";
 import "chat/v1/events.proto";
+import "chat/v1/log.proto";
 import "notification/v1/events.proto";
 
 // Bodies of the rows in Cassandra table user_log. Private to Chat.
@@ -32,6 +33,17 @@ message LastRow {
   bool hidden = 3;
 }
 
+// HiddenRow is the body of kind 'hid', whose key is a sender: when the owner of
+// the log had blocked them, so that their messages were only accepted. With the
+// key '*' it is about all senders and chats: messages that came into the log at
+// these times have expired before any device had them.
+message HiddenRow {
+  // From the first to the last message of each time, in order.
+  repeated TimeRange ranges = 1;
+  // Nothing of this sender was delivered since the last range.
+  bool open = 2;
+}
+
 enum DeviceRowState {
   DEVICE_ROW_STATE_UNSPECIFIED = 0;
   DEVICE_ROW_STATE_ACTIVE = 1;
@@ -44,6 +56,10 @@ message DeviceRow {
   common.v1.DeviceKind kind = 1;
   DeviceRowState state = 2;
   int64 acked_seq = 3;
+  // Whatever came into the log until then was confirmed by some device, or is
+  // named in the row 'hid' of everybody. The highest one of all devices counts.
+  // 0: not known.
+  int64 complete_until_ms = 4;
 }
 
 // TaskRow is the body of kind 'task': work saved in the same step as the

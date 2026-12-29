@@ -245,6 +245,8 @@ type device struct {
 	problems []string
 	silent   bool
 	wakeAck  chan struct{}
+	ackAfter time.Duration
+	seen     func(*chatv1.LogEntry) // called for each new entry
 
 	chains map[string]*chain
 }
@@ -303,6 +305,9 @@ func (d *device) receive(entries []*chatv1.LogEntry) {
 		}
 		d.seqs[e.EntryId], d.saved = e.Seq, e.Seq
 		d.log = append(d.log, e)
+		if d.seen != nil {
+			d.seen(e)
+		}
 	}
 	if !d.silent {
 		select {
@@ -319,6 +324,7 @@ func (d *device) acks(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
+		time.Sleep(d.ackAfter)
 		d.mu.Lock()
 		seq := d.saved
 		d.mu.Unlock()
