@@ -26,10 +26,11 @@ class Pages:
 class FakeEC2:
     """Ignores the filters on purpose: the code must look at the tags itself."""
 
-    def __init__(self, instances=(), volumes=(), addresses=(), stuck=()):
+    def __init__(self, instances=(), volumes=(), addresses=(), stuck=(), endpoints=()):
         self.instances = {i: {"InstanceId": i, "State": {"Name": s}, "Tags": t} for i, s, t in instances}
         self.volumes = {v: {"VolumeId": v, "State": s, "Tags": t} for v, s, t in volumes}
         self.addresses = {a: {"AllocationId": a, "Tags": t} for a, t in addresses}
+        self.endpoints = {e: {"VpcEndpointId": e, "VpcEndpointType": k, "State": "available", "Tags": t} for e, k, t in endpoints}
         self.stuck = set(stuck)
 
     def get_paginator(self, name):
@@ -37,6 +38,8 @@ class FakeEC2:
             return Pages(lambda i: {"Reservations": [{"Instances": [i]}]}, self.instances.values())
         if name == "describe_volumes":
             return Pages(lambda v: {"Volumes": [v]}, self.volumes.values())
+        if name == "describe_vpc_endpoints":
+            return Pages(lambda e: {"VpcEndpoints": [e]}, self.endpoints.values())
         raise AssertionError(name)
 
     def describe_addresses(self, Filters):
@@ -55,8 +58,17 @@ class FakeEC2:
         del self.addresses[AllocationId]
 
 
+    def delete_vpc_endpoints(self, VpcEndpointIds):
+        for e in VpcEndpointIds:
+            if e in self.stuck:
+                return {"Unsuccessful": [{"ResourceId": e, "Error": {"Message": "not now"}}]}
+            self.endpoints[e]["State"] = "deleting"
+        return {"Unsuccessful": []}
+
+
 class FakeRDS:
-    def __init__(self, databases=()):
+    def __init__(self, databases=(), refuses=()):
+        self.refuses = refuses  # values of DeleteAutomatedBackups
         self.databases = {
             d: {"DBInstanceIdentifier": d, "DBInstanceStatus": s, "TagList": t} for d, s, t in databases
         }
@@ -68,6 +80,8 @@ class FakeRDS:
 
     def delete_db_instance(self, **request):
         self.requests.append(request)
+        if request["DeleteAutomatedBackups"] in self.refuses:
+            raise RuntimeError("AccessDenied")
         self.databases[request["DBInstanceIdentifier"]]["DBInstanceStatus"] = "deleting"
 
 
@@ -101,6 +115,7 @@ def kinds(ec2=None, rds=None, cache=None):
         guard.Caches(cache or FakeElastiCache()),
         guard.Volumes(ec2),
         guard.Addresses(ec2),
+        guard.Endpoints(ec2),
     ]
 
 
@@ -158,16 +173,30 @@ class Sweep(unittest.TestCase):
                 "caches": ["kv"],
                 "volumes": ["vol-free"],
                 "addresses": ["eip-ours"],
+                "endpoints": [],
             },
         )
         self.assertEqual(
             rds.requests,
-            [{"DBInstanceIdentifier": "db", "SkipFinalSnapshot": True, "DeleteAutomatedBackups": True}],
+            [{"DBInstanceIdentifier": "db", "SkipFinalSnapshot": True, "DeleteAutomatedBackups": False}],
         )
         self.assertEqual(cache.requests, [{"ReplicationGroupId": "kv", "RetainPrimaryCluster": False}])
         self.assertEqual(ec2.instances["i-old-run"]["State"]["Name"], "running")
         self.assertEqual(set(ec2.volumes), {"vol-used", "vol-other"})
         self.assertEqual(set(ec2.addresses), {"eip-other"})
+
+    def test_a_database_goes_with_or_without_the_right_to_delete_backups(self):
+        for refuses, deleted, tries in (((True,), ["db"], 1), ((False,), ["db"], 2), ((False, True), [], 2)):
+            rds = FakeRDS([("db", "available", tags())], refuses)
+            report = guard.sweep(kinds(FakeEC2(), rds), PROJECT, RUN, delete=True)
+            self.assertEqual((report["deleted"]["databases"], len(rds.requests)), (deleted, tries))
+            self.assertEqual(len(report["errors"]), 0 if deleted else 1)
+
+    def test_deletes_the_largest_fleet_in_one_round(self):
+        ec2 = FakeEC2(instances=[(f"i-{n}", "running", tags()) for n in range(46)])
+        report = guard.sweep(kinds(ec2), PROJECT, RUN, delete=True)
+        self.assertEqual((len(report["deleted"]["instances"]), report["errors"]), (46, []))
+        self.assertFalse(any(guard.sweep(kinds(ec2), PROJECT, RUN, delete=True)["found"].values()))
 
     def test_listing_deletes_nothing(self):
         ec2 = FakeEC2(instances=[("i-app", "running", tags())], volumes=[("vol", "available", tags())])
@@ -205,6 +234,17 @@ class Sweep(unittest.TestCase):
 
         third = guard.sweep(kinds(ec2, rds, cache), PROJECT, RUN, delete=True)
         self.assertFalse(any(third["found"].values()), third)
+
+    def test_deletes_the_endpoints_that_cost_money(self):
+        ec2 = FakeEC2(
+            endpoints=[("ssm", "Interface", tags()), ("s3", "Gateway", tags()), ("other", "Interface", tags(run="r01010000"))], stuck=["ssm"]
+        )
+        first = guard.sweep(kinds(ec2), PROJECT, RUN, delete=True)
+        self.assertEqual((first["found"]["endpoints"], first["errors"]), (["ssm"], ["endpoints ssm: not now"]))
+        ec2.stuck.clear()
+        self.assertEqual(guard.sweep(kinds(ec2), PROJECT, RUN, delete=True)["deleted"]["endpoints"], ["ssm"])
+        self.assertEqual(guard.sweep(kinds(ec2), PROJECT, RUN, delete=True)["found"]["endpoints"], [])
+        self.assertEqual([e["State"] for e in ec2.endpoints.values()], ["deleting", "available", "available"])
 
     def test_does_not_need_the_control_host(self):
         for state in ("running", "stopping", "stopped", "shutting-down", "terminated"):

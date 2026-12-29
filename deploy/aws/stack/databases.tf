@@ -39,7 +39,7 @@ resource "aws_db_parameter_group" "postgres" {
 resource "aws_db_instance" "postgres" {
   identifier     = "${local.project}-${var.run_id}"
   engine         = "postgres"
-  engine_version = "18.7" # as in deploy/compose.yaml
+  engine_version = var.postgres_version
   instance_class = "db.r7g.large"
   multi_az       = true
 
@@ -76,7 +76,7 @@ resource "aws_elasticache_replication_group" "redis" {
   engine               = "valkey"
   engine_version       = "9.1"
   parameter_group_name = "default.valkey9" # evicts only keys with an end (volatile-lru), as locally
-  node_type            = "cache.r7g.large"
+  node_type            = local.redis_type
   port                 = 6379
 
   num_cache_clusters          = 2

@@ -4,7 +4,7 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
   }
   mock_resource "aws_lambda_function" {
-    defaults = { arn = "arn:aws:lambda:ap-southeast-2:123456789012:function:mock" }
+    defaults = { arn = "arn:aws:lambda:ap-south-1:123456789012:function:mock" }
   }
   mock_resource "aws_s3_bucket" {
     defaults = { arn = "arn:aws:s3:::mock" }
@@ -61,6 +61,23 @@ run "may_delete_only_with_both_tags" {
       ]) : can(regex(":(Describe|List)|^logs:", action))
     ])
     error_message = "A statement without a tag condition may do more than look."
+  }
+}
+
+run "deletes_after_the_approved_time_also_if_it_is_long" {
+  command = apply
+  variables {
+    expires_at = timeadd("2030-01-01T10:00:00Z", "28800s")
+  }
+
+  assert {
+    condition     = aws_scheduler_schedule.expiry.start_date == "2030-01-01T18:00:00Z" && aws_scheduler_schedule.expiry.state != "DISABLED"
+    error_message = "The clock has another time than the approval."
+  }
+  assert {
+    # Nothing in it knows the control host or the load tool.
+    condition     = join(" ", keys(aws_lambda_function.guard.environment[0].variables)) == "EXPIRES_AT PROJECT RUN_ID"
+    error_message = "The switch depends on something else."
   }
 }
 

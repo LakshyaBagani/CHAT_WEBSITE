@@ -13,22 +13,34 @@ here=/opt/load-test
 cd "$here"
 chmod 755 . && chmod -R u=rwX,go=rX hosts
 
-# fetch <key in the bucket> <file>
-fetch() {
+# again <command>...: up to 5 times, because one lost connection must not leave
+# the fleet without a machine
+again() {
   local try
-  mkdir -p "$(dirname "$2")"
   for try in 1 2 3 4 5; do
-    aws s3 cp --only-show-errors "$1" "$2" && return
+    "$@" && return
     sleep $((try * 3))
   done
-  echo "could not fetch $1" >&2
+  echo "failed 5 times: $*" >&2
   return 1
 }
+# fetch <key in the bucket> <file>
+fetch() {
+  mkdir -p "$(dirname "$2")"
+  again aws s3 cp --only-show-errors "$1" "$2"
+}
+load_images() { aws s3 cp --only-show-errors "s3://$bucket/images/$role.tar.gz" - | docker load; }
 
 fetch "$run/fleet.json" fleet.json
 me() { jq -r --arg name "$name" ".hosts[] | select(.name == \$name) | $1" fleet.json; }
 role=$(me .role)
 echo "== $name is a machine for: $role"
+if [ "$role" = control ]; then # early, so that ready.sh can say what is missing
+  install -m 755 hosts/ready.sh hosts/test.sh hosts/live.sh /usr/local/bin/
+fi
+# The programs that the control host may start again here, if there are any.
+jq -r --arg role "$role" '.repair.services[$role] // [] | .[]' fleet.json >repair.services
+[ ! -s repair.services ] || install -m 755 hosts/repair.sh /usr/local/bin/
 
 # ---- Limits of the system ----
 
@@ -57,7 +69,7 @@ done < <(me '.disks[] | "\(.gb) \(.mount)"')
 
 (
   umask 077
-  aws s3 cp --only-show-errors --recursive "$run/secrets/$role/" secrets
+  again aws s3 cp --only-show-errors --recursive "$run/secrets/$role/" secrets
   [ -s secrets/load.env ]
 )
 if [ -d secrets/keys ]; then
@@ -68,7 +80,7 @@ fi
 # ---- Docker ----
 
 if [ "$role" != worker ]; then
-  dnf install --assumeyes --quiet docker
+  again dnf install --assumeyes --quiet docker
   mkdir -p /etc/docker
   cp hosts/docker.json /etc/docker/daemon.json
   plugin=/usr/local/lib/docker/cli-plugins/docker-compose
@@ -113,7 +125,7 @@ if [ "$role" = worker ]; then
 fi
 
 fetch "s3://$bucket/images/images.env" images.env
-aws s3 cp --only-show-errors "s3://$bucket/images/$role.tar.gz" - | docker load
+again load_images
 if [ "$role" = cassandra ] || [ "$role" = kafka ]; then
   fetch "s3://$bucket/images/bin/jmx-exporter.jar" bin/jmx-exporter.jar
 fi
@@ -142,10 +154,11 @@ case $role in
   control)
     chown load:load /var/lib/load
     install -o load -g load -m 644 rendered/run.json /var/lib/load/run.json
+    # Only a profile that counts its money while it runs has this one.
+    [ ! -f rendered/budget.json ] || install -o load -g load -m 644 rendered/budget.json /var/lib/load/budget.json
     install -d -o 65534 -g 65534 /var/lib/load/prometheus # the user of its image
     echo "UPLOAD_TO=$run/evidence" >upload.env
     systemctl enable --now load-upload.timer
-    install -m 755 hosts/ready.sh hosts/test.sh /usr/local/bin/
     stack up --detach prometheus grafana
     bash hosts/jobs.sh "$run"
     ;;

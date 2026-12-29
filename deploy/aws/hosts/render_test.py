@@ -1,10 +1,12 @@
 """Run with: python3 -m unittest discover -s hosts -p '*_test.py'"""
 
+import collections
 import itertools
 import json
 import os
 import random
 import re
+import subprocess
 import unittest
 
 import render
@@ -18,6 +20,7 @@ LOCAL = {
     "kafka-init.sh": "kafka/init.sh",
     "keyspace.cql": "cassandra/keyspace.cql",
     "postgres-init.sh": "postgres/init.sh",
+    "prices.json": "aws/prices.json",
 }
 
 
@@ -55,7 +58,9 @@ def fleet(servers=6, shards=6, cassandra=3, media=2, chat_workers=2, media_worke
     return {
         "run_id": "r12261530",
         "profile": "pilot",
-        "region": "ap-southeast-2",
+        "region": "ap-south-1",
+        "storage_mode": "journal",
+        "cassandra": {"concurrent_writes": 128, "request_threads": 256, "heap_gb": 12},
         "test_range": "10.0.2.0/24",
         "shards": [f"s{i}" for i in range(shards)],
         "hosts": machines,
@@ -111,6 +116,31 @@ class Shards(unittest.TestCase):
                 render.candidates(servers, shards)
 
 
+class StorageMode(unittest.TestCase):
+    def chat(self, mode):
+        f = fleet()
+        f["storage_mode"] = mode
+        self.assertEqual(json.loads(files(f, "control")["run.json"])["storage_mode"], mode)
+        return {k: v for k, v in settings(files(f, "app-1")["host.env"]).items() if k.startswith("CHAT_") and k != "CHAT_SHARDS"}
+
+    def test_modes(self):
+        for mode, on, calls in [("today", 0, "128"), ("split", 8, "128"), ("journal", 9, "256")]:
+            with self.subTest(mode):
+                got = self.chat(mode)
+                self.assertEqual(got.pop("CHAT_FANOUT_CALLS"), calls)
+                self.assertEqual(len(got), 9)
+                self.assertEqual(sorted(got.values()), ["false"] * (9 - on) + ["true"] * on)
+                self.assertEqual(got["CHAT_JOURNAL"], "true" if mode == "journal" else "false")
+        with self.assertRaises(KeyError):
+            self.chat("yesterday")
+
+    def test_the_container_gets_all_of_them(self):
+        with open(os.path.join(HERE, "app.compose.yaml"), encoding="utf-8") as f:
+            text = f.read()
+        for name in self.chat("journal"):
+            self.assertIn(f"      {name}: ${{{name}:?}}\n", text)
+
+
 class Gateway(unittest.TestCase):
     def test_raises_the_login_limit_for_the_workers_only(self):
         workers = ["10.0.2.50", "10.0.2.51"]
@@ -137,8 +167,14 @@ class Gateway(unittest.TestCase):
 
 
 class Cassandra(unittest.TestCase):
+    def test_settings(self):
+        got = settings(files(fleet(), "cassandra-2")["host.env"])
+        self.assertEqual(
+            (got["CASSANDRA_HEAP"], got["CASSANDRA_CONCURRENT_WRITES"], got["CASSANDRA_REQUEST_THREADS"]), ("12G", "128", "256")
+        )
+
     def test_places_are_even_and_different(self):
-        for nodes in (3, 6, 15):
+        for nodes in (3, 6, 15, 18):
             with self.subTest(nodes=nodes):
                 owner = {}
                 for at in range(nodes):
@@ -160,7 +196,7 @@ class Control(unittest.TestCase):
         got = json.loads(files(fleet(), "control")["run.json"])
         self.assertEqual(
             list(got),
-            ["run_id", "profile", "gateways", "otp", "admin", "workers", "agents", "monitor", "prometheus", "calls",
+            ["run_id", "profile", "storage_mode", "gateways", "otp", "admin", "workers", "agents", "monitor", "prometheus", "calls",
              "accounts_per_second", "catch_up_per_second"],
         )  # fmt: skip
         self.assertEqual(got["gateways"], [f"http://10.0.1.{i}:8080" for i in range(11, 17)])
@@ -236,6 +272,152 @@ class Control(unittest.TestCase):
                 self.assertIn("CREATE DATABASE", got["postgres-init.sh"])
 
 
+class Axes250(unittest.TestCase):
+    """The fleet of axes250 is fixed, and its load tool knows its limits and prices."""
+
+    vcpus = {"large": 2, "xlarge": 4, "2xlarge": 8}
+
+    def setUp(self):
+        self.prices = json.loads(local("prices.json"))
+        # What Terraform makes: stack.tftest.hcl compares the two.
+        self.bill = {
+            line["id"]: line["quantity"]["axes250"]
+            for line in self.prices["lines"]
+            if line["counted"] == "fleet" and line["quantity"]["axes250"]
+        }
+        count = {line.split("/")[0]: n for line, n in self.bill.items() if "7g" in line}
+        self.fleet = fleet(count["app"], 12, count["cassandra"], count["media"], count["chat-worker"], count["media-worker"])
+        self.fleet["profile"] = "axes250"
+        self.approval = {
+            **self.prices["axes250"]["approval"],
+            "approved_max_cost_usd": 150, "approved_max_runtime_seconds": 28800, "cleanup_cost_reserve_usd": 10,
+        }  # fmt: skip
+        self.fleet["budget"] = {"began": "2026-12-30T10:00:00Z", "spent": 0, "bill": self.bill, "approval": self.approval}
+        self.fleet["repair"] = {
+            "documents": {name: {"name": f"chat-load-r12261530-{name}", "version": "1"} for name in ("diagnose", "restart")},
+            "services": {"cassandra": ["cassandra"], "kafka": ["kafka", "zookeeper"]},
+        }
+
+    def budget(self):
+        return json.loads(files(self.fleet, "control")["budget.json"])
+
+    def test_the_machines(self):
+        machines = {line: n for line, n in self.bill.items() if line.split("/")[0] not in ("control", "redis", "postgres", "disk", "logs", "repair")}
+        self.assertEqual(machines, {
+            "app/c7g.xlarge": 12, "cassandra/r7g.xlarge": 12, "kafka/m7g.xlarge": 3, "media/c7g.large": 2,
+            "chat-worker/c7g.xlarge": 15, "media-worker/c7g.2xlarge": 3,
+        })  # fmt: skip
+        machines["control/m7g.xlarge"] = self.bill["control/m7g.xlarge"]
+        self.assertEqual(sum(machines.values()), 48)
+        self.assertEqual(sum(n * self.vcpus[line.split(".")[1]] for line, n in machines.items()), 200)
+        self.assertEqual((self.bill["redis/cache.r7g.large"], self.bill["postgres/db.r7g.large-2zones"]), (2, 1))
+
+    def test_run_json(self):
+        got = json.loads(files(self.fleet, "control")["run.json"])
+        self.assertEqual(got["profile"], "axes250")
+        self.assertEqual(got["gateways"], [f"http://10.0.1.{i}:8080" for i in range(11, 23)])
+        self.assertEqual(
+            got["workers"],
+            [{"id": f"worker-{i}", "url": f"http://10.0.2.{50 + i}:7070", "role": "chat" if i < 15 else "media"} for i in range(18)],
+        )
+        self.assertEqual({name: len(got["admin"][name]) for name in ("chat", "gateway", "cassandra", "kafka", "livekit", "coturn")},
+                         {"chat": 12, "gateway": 12, "cassandra": 12, "kafka": 3, "livekit": 2, "coturn": 2})  # fmt: skip
+        self.assertEqual((len(got["agents"]), len({a["url"] for a in got["agents"]})), (48, 48))
+        self.assertEqual(
+            got["caps"],
+            {"server_users": 30000, "worker_users": 24000, "worker_sends": 4100, "worker_calls": 1000, "budget": "/var/lib/load/budget.json"},
+        )
+
+    def test_how_to_repair(self):
+        got = json.loads(files(self.fleet, "control")["run.json"])["repair"]
+        self.assertEqual(got, {"region": "ap-south-1", "tag": "r12261530", **self.fleet["repair"]})
+        self.fleet["repair"] = None
+        self.assertNotIn("repair", json.loads(files(self.fleet, "control")["run.json"]))
+
+    def test_the_repo_approves_nothing(self):
+        self.assertEqual(self.prices["axes250"]["approval"],
+                         {"soft_budget_usd": 100, "nominal_runtime_seconds": 21600, "guaranteed_cleanup_reserve_seconds": 3600})  # fmt: skip
+
+    def test_the_limit_of_a_server_is_that_of_the_service(self):
+        with open(os.path.join(HERE, "app.compose.yaml"), encoding="utf-8") as f:
+            limit = int(re.search(r'CONN_MAX: "(\d+)"', f.read())[1])
+        self.assertEqual(render.CAPS["axes250"]["server_users"], limit)
+
+    def test_shards(self):
+        lists = [settings(files(self.fleet, f"app-{i}")["host.env"])["CHAT_SHARDS"].split(",") for i in range(1, 13)]
+        self.assertEqual(collections.Counter(itertools.chain(*lists)), {f"s{i}": 3 for i in range(12)})
+        self.assertTrue(all(len(mine) == 3 for mine in lists), lists)
+
+    def test_the_other_profiles_have_no_limits(self):
+        got = files(fleet(), "control")
+        self.assertNotIn("caps", json.loads(got["run.json"]))
+        self.assertNotIn("budget.json", got)
+
+    def test_budget(self):
+        self.prices.update(tax={"percent": 10}, checked="2026-12-28", lines=[
+            {"id": "a", "counted": "fleet", "price": 0.5, "per": "hour"},
+            {"id": "b", "counted": "fleet", "price": 0.2, "per": "started-hour"},
+            {"id": "c", "counted": "fleet", "price": 0.72, "per": "month"},
+            {"id": "not here", "counted": "fleet", "price": 100, "per": "hour"},
+            {"id": "d", "counted": "estimate", "price": 2, "per": "run", "quantity": {"axes250": 3}},
+            {"id": "e", "counted": "estimate", "price": 0.01, "per": "run", "by": "messages", "quantity": {"axes250": 400}},
+            {"id": "f", "counted": "estimate", "price": 0.1, "per": "run", "by": "files", "quantity": {"axes250": 5}},
+            {"id": "g", "counted": "estimate", "price": 0.1, "per": "run", "by": "evidence", "quantity": {"axes250": 40}},
+        ])  # fmt: skip
+        self.prices["axes250"]["use"] = {"messages": 200_000_000, "files_gb": 50, "evidence_gb": 20}
+        given = {"began": "2026-12-30T10:00:00Z", "spent": 7, "bill": {"a": 10, "b": 2, "c": 100}, "approval": self.approval}
+        self.assertEqual(render.budget({"profile": "axes250", "budget": given}, self.prices), {
+            "currency": "USD", "taken": "2026-12-28T00:00:00Z", "began": "2026-12-30T10:00:00Z",
+            "hourly": 6.05,  # (5 + 0.4 + 0.1) x 1.1
+            "once": 14.04,  # 7 + (0.4 + 6) x 1.1
+            "per_million_messages": 0.022,  # 4 x 1.1 / 200
+            "per_million_copies": 0,
+            "per_gb": 0.22,  # 4 x 1.1 / 20
+            "per_gb_files": 0.011,  # 0.5 x 1.1 / 50
+            "after": 5400 * 10**9, "approval": self.approval,
+        })  # fmt: skip
+        given["bill"]["x"] = 1
+        with self.assertRaisesRegex(ValueError, "no price for"):
+            render.budget({"profile": "axes250", "budget": given}, self.prices)
+        with self.assertRaisesRegex(ValueError, "when the run began"):
+            render.budget({"profile": "axes250", "budget": None}, self.prices)
+        with self.assertRaisesRegex(ValueError, "what is approved"):
+            render.budget({"profile": "axes250", "budget": {**given, "approval": None}}, self.prices)
+
+    def forecast(self, load, messages, files_gb, evidence_gb):
+        """What the load tool calculates, if the load ends so many hours after the start."""
+        b = self.budget()
+        return (b["once"] + b["hourly"] * (load + b["after"] / 3600e9) + messages / 1e6 * b["per_million_messages"]
+                + files_gb * b["per_gb_files"] + evidence_gb * b["per_gb"])  # fmt: skip
+
+    def test_the_forecast_is_that_of_cost_sh(self):
+        cost = float(subprocess.run([os.path.join(HERE, "..", "cost.sh"), "axes250", "--total"], capture_output=True, text=True, check=True).stdout)
+        # cost.sh rounds 6.5 started hours up to 7; the load tool always counts one hour more.
+        self.assertAlmostEqual(self.forecast(5, 220_914_120, 575, 22), cost + 0.5 * (2 * 0.1792 + 3 * 0.013) * 1.18, delta=0.02)
+
+    def test_the_readme_has_the_costs(self):
+        """6.5 and 8.5 hours, with the deletion: at the expected limit, and if all passes."""
+        with open(os.path.join(HERE, "..", "README.md"), encoding="utf-8") as f:
+            text = f.read()
+        for name, load, messages, files_gb, evidence_gb in [
+            ("Expected: about 20 million messages", 5, 20e6, 144, 3),
+            ("Expected, with two hours more at the limit: 30 million", 7, 30e6, 200, 4.5),
+            ("Everything passes: 221 million messages", 5, 220_914_120, 575, 22),
+            ("Everything passes, and it takes two hours more", 7, 220_914_120, 575, 22),
+        ]:
+            with self.subTest(name):
+                self.assertIn(f"| {name} | {load + 1.5} | {self.forecast(load, messages, files_gb, evidence_gb):.0f} |", text)
+
+    def test_an_hour_stays_after_the_load(self):
+        # test.sh gives the load tool the time of the deletion; it ends the load saveIn before.
+        with open(os.path.join(HERE, "../../../test/load/cmd/load/runs.go"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("const saveIn = time.Hour\n", text)
+        self.assertIn("o.End = at.Add(-saveIn)", text)
+        self.assertEqual(self.prices["hours"]["axes250"] * 3600, self.approval["nominal_runtime_seconds"])
+        self.assertEqual(self.budget()["after"], (1 + self.prices["hours_to_delete"]) * 3600e9)
+
+
 class Media(unittest.TestCase):
     def test_livekit_and_coturn(self):
         got = files(fleet(), "media-2")
@@ -250,6 +432,16 @@ class Settings(unittest.TestCase):
         for value in ("", "a\nb", 'a"b', "a$b", "a#b"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 render.env(NAME=value)
+
+    def test_the_memory_of_an_app_server_is_enough_for_all_limits(self):
+        with open(os.path.join(HERE, "app.compose.yaml"), encoding="utf-8") as f:
+            text = f.read()
+        limits = [int(m) for m in re.findall(r"mem_limit: (\d+)m\n", text)]
+        self.assertEqual(len(limits), 1 + len(render.PORTS))
+        self.assertLessEqual(sum(limits), 7.6 * 1024)
+        # Go must notice its limit before the container is killed.
+        for go, container in re.findall(r"GOMEMLIMIT: (\d+)MiB\n(?:    volumes: .*\n)?    mem_limit: (\d+)m\n", text):
+            self.assertLess(int(go), int(container))
 
     def test_ports_are_those_of_the_compose_file(self):
         with open(os.path.join(HERE, "app.compose.yaml"), encoding="utf-8") as f:

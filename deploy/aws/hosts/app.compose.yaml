@@ -7,7 +7,7 @@
 # each other at 127.0.0.1. Only Chat and Connection are also called by the other
 # servers, at the address that they announce.
 #
-# The memory limits add up to 7.1 GB of the 7.6 GB that the machine has. The
+# The memory limits add up to 7.5 GB of the 7.6 GB that the machine has. The
 # container names are the names of the services in the collected logs.
 name: load-test
 
@@ -37,7 +37,9 @@ services:
     image: ${ENVOY_IMAGE:?}
     command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, warn, --component-log-level, "jwt:error", --concurrency, "4"]
     volumes: [/opt/load-test/rendered/envoy.yaml:/etc/envoy/envoy.yaml:ro]
-    mem_limit: 1800m
+    # 86 KB for each of 29,000 users, who have two connections here. A first
+    # guess: Envoy has no limit of its own, and its memory was not measured.
+    mem_limit: 2400m
 
   connection:
     <<: *service
@@ -79,10 +81,18 @@ services:
       GROUP_ADDR: dns:///127.0.0.1:9007
       CHAT_SHARDS: ${CHAT_SHARDS:?} # see candidates in render.py
       CHAT_CACHE_BYTES: "402653184"
-      # A call to another server takes longer than on one machine, so more of them
-      # run at the same time.
-      CHAT_FANOUT_CALLS: "128"
+      CHAT_FANOUT_CALLS: ${CHAT_FANOUT_CALLS:?}
       CHAT_EVENT_LANES: "256"
+      # The storage mode: see storage in render.py.
+      CHAT_SPLIT_READ: ${CHAT_SPLIT_READ:?}
+      CHAT_SPLIT_RECEIPTS: ${CHAT_SPLIT_RECEIPTS:?}
+      CHAT_SPLIT_TASKS: ${CHAT_SPLIT_TASKS:?}
+      CHAT_SPLIT_PROGRESS: ${CHAT_SPLIT_PROGRESS:?}
+      CHAT_FIX_TICK_IDS: ${CHAT_FIX_TICK_IDS:?}
+      CHAT_FIX_LINKED_WEBSITE: ${CHAT_FIX_LINKED_WEBSITE:?}
+      CHAT_FIX_CONFIRM_SKIPS: ${CHAT_FIX_CONFIRM_SKIPS:?}
+      CHAT_FIX_COPY_ORDER: ${CHAT_FIX_COPY_ORDER:?}
+      CHAT_JOURNAL: ${CHAT_JOURNAL:?}
       GOMEMLIMIT: 1300MiB
     mem_limit: 1500m
 

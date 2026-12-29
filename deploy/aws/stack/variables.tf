@@ -9,19 +9,19 @@ variable "account_id" {
 
 variable "region" {
   type    = string
-  default = "ap-southeast-2"
+  default = "ap-south-1"
 }
 
 variable "zone" {
   description = "Everything that talks a lot is in this zone, because traffic between zones costs money."
   type        = string
-  default     = "ap-southeast-2a"
+  default     = "ap-south-1a"
 }
 
 variable "standby_zone" {
   description = "Only for the second copies of PostgreSQL and Redis."
   type        = string
-  default     = "ap-southeast-2b"
+  default     = "ap-south-1b"
 }
 
 variable "run_id" {
@@ -68,12 +68,37 @@ variable "ssh_public_key" {
 # ---- The size of the fleet ----
 
 variable "profile" {
-  description = "Sets all sizes below: pilot, core, climb or break250. See fleet.tf."
+  description = "Sets all sizes below: pilot, core, climb, break250, break250x or axes250. See fleet.tf."
   type        = string
   validation {
-    condition     = contains(["pilot", "core", "climb", "break250"], var.profile)
-    error_message = "Use pilot, core, climb or break250."
+    condition     = contains(["pilot", "core", "climb", "break250", "break250x", "axes250"], var.profile)
+    error_message = "Use pilot, core, climb, break250, break250x or axes250."
   }
+}
+
+variable "began" {
+  description = "When the first machine of this run was started, in UTC. up.sh says it. Only axes250 needs it, to count its money."
+  type        = string
+  default     = null
+}
+
+variable "spent" {
+  description = "What earlier runs with this profile have cost, in USD with tax. up.sh says it."
+  type        = number
+  default     = 0
+}
+
+variable "approval" {
+  description = "What the owner of the account has approved. up.sh takes it from settings.env and prices.json; three of the six have no value in this repo."
+  type = object({
+    soft_budget_usd                    = number
+    approved_max_cost_usd              = number
+    nominal_runtime_seconds            = number
+    approved_max_runtime_seconds       = number
+    guaranteed_cleanup_reserve_seconds = number
+    cleanup_cost_reserve_usd           = number
+  })
+  default = null
 }
 
 variable "app_servers" {
@@ -101,7 +126,7 @@ variable "media_servers" {
 }
 
 variable "chat_workers" {
-  description = "Replaces the number of the profile. Each worker holds up to 16,667 connections."
+  description = "Replaces the number of the profile. With break250 each worker holds 19,444 connections, with break250x 43,750; 16,700 were tried on one computer."
   type        = number
   default     = null
 }
@@ -116,6 +141,53 @@ variable "media_worker_type" {
   description = "Replaces the machine type of the profile."
   type        = string
   default     = null
+}
+
+variable "generation" {
+  description = "Of all machines: 7g (Graviton3) or 8g (Graviton4). Null: 8g for break250x, 7g for the others. 7g is the way out if the zone has too few of the newer ones."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.generation == null ? true : contains(["7g", "8g"], var.generation)
+    error_message = "Use 7g or 8g."
+  }
+}
+
+variable "storage_mode" {
+  description = "How the Chat service writes to Cassandra, for the whole life of the cluster. today: each change is a conditional batch. split: ticks and finished tasks are plain writes. journal: only what a user sends is a conditional batch."
+  type        = string
+  default     = "journal"
+  validation {
+    condition     = contains(["today", "split", "journal"], var.storage_mode)
+    error_message = "Use today, split or journal."
+  }
+}
+
+# ---- Cassandra on an r7g.xlarge or r8g.xlarge: 4 processors, 32 GB. First guesses, which
+# only a run on such machines can confirm. ----
+
+variable "cassandra_concurrent_writes" {
+  description = "Threads that write, on each node. They do not work, they wait for the commit log: 32, the default of Cassandra, were all taken while processors and disk still had room."
+  type        = number
+  default     = 128
+}
+
+variable "cassandra_request_threads" {
+  description = "Requests that a node works on at the same time, its native_transport_max_threads. Each write keeps one until it is confirmed. Two Chat servers for each node, with up to 128 calls each, need 256; with break250x 86 are enough. The default is 128."
+  type        = number
+  default     = 256
+}
+
+variable "cassandra_heap_gb" {
+  description = "Memory of Java, of the 32 GB of a node. The rest is for the page cache and what is outside the heap."
+  type        = number
+  default     = 12
+}
+
+variable "postgres_version" {
+  description = "As in deploy/compose.yaml. Another 18.x, if RDS does not offer this one in the region."
+  type        = string
+  default     = "18.7"
 }
 
 variable "permissions_boundary" {

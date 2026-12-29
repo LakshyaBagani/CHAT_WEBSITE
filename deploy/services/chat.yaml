@@ -17,6 +17,8 @@ services:
       USER_ADDR: dns:///user:9090
       GROUP_ADDR: dns:///group:9090
       CHAT_SHARDS: s0,s1
+      CHAT_JOURNAL: ${CHAT_JOURNAL:-false} # set it before the first message, and do not change it
+      CHAT_ACK_BATCH: ${CHAT_ACK_BATCH:-false} # only with the journal
       CHAT_CACHE_BYTES: "67108864" # what fits into the memory limit
       GOMEMLIMIT: 220MiB
     ports: [127.0.0.1:19101:9100]

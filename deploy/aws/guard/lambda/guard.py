@@ -2,7 +2,7 @@
 
 From the expiry time on, EventBridge Scheduler starts this every 5 minutes. It
 deletes what is billed by the hour: EC2 instances, volumes that nobody uses,
-elastic addresses, RDS instances and ElastiCache groups. What cannot be deleted
+elastic addresses, endpoints, RDS instances and ElastiCache groups. What cannot be deleted
 yet is tried again 5 minutes later.
 
 It touches a thing only if the thing has BOTH tags, the project and the exact
@@ -73,6 +73,28 @@ class Addresses:
         self.ec2.release_address(AllocationId=address)
 
 
+class Endpoints:
+    """Only those with a network card. The one for S3 is free, and the machines
+    need it until they are gone."""
+
+    kind = "endpoints"
+
+    def __init__(self, ec2):
+        self.ec2 = ec2
+
+    def find(self, ours, filters):
+        for page in self.ec2.get_paginator("describe_vpc_endpoints").paginate(Filters=filters):
+            for e in page["VpcEndpoints"]:
+                if ours(e.get("Tags")) and e["VpcEndpointType"] == "Interface" and e["State"].lower() not in ("deleting", "deleted"):
+                    yield e["VpcEndpointId"]
+
+    def delete(self, endpoint):
+        # A refusal is in the answer, and not an exception.
+        failed = self.ec2.delete_vpc_endpoints(VpcEndpointIds=[endpoint]).get("Unsuccessful")
+        if failed:
+            raise RuntimeError(failed[0]["Error"]["Message"])
+
+
 class Databases:
     kind = "databases"
 
@@ -86,9 +108,16 @@ class Databases:
                     yield d["DBInstanceIdentifier"]
 
     def delete(self, database):
-        self.rds.delete_db_instance(
-            DBInstanceIdentifier=database, SkipFinalSnapshot=True, DeleteAutomatedBackups=True
-        )
+        # Our database has no backups. To delete them too can need a right of its own,
+        # and without a backup there is nothing whose tags could give it.
+        for backups in (False, True):
+            try:
+                return self.rds.delete_db_instance(
+                    DBInstanceIdentifier=database, SkipFinalSnapshot=True, DeleteAutomatedBackups=backups
+                )
+            except Exception:
+                if backups:
+                    raise
 
 
 class Caches:
@@ -156,6 +185,7 @@ def handler(event, _):
         Caches(boto3.client("elasticache")),
         Volumes(ec2),
         Addresses(ec2),
+        Endpoints(ec2),
     ]
     delete = isinstance(event, dict) and event.get("mode") == "delete"
     report = sweep(kinds, os.environ["PROJECT"], os.environ["RUN_ID"], delete)
