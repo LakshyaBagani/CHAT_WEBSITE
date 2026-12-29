@@ -17,9 +17,13 @@ services:
       - |
         yaml=/etc/cassandra/cassandra.yaml
         sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' \
-          -e 's|^\(# \)\{0,1\}commitlog_directory: .*|commitlog_directory: /var/lib/cassandra-commitlog|' $$yaml
+          -e 's|^\(# \)\{0,1\}commitlog_directory: .*|commitlog_directory: /var/lib/cassandra-commitlog|' \
+          -e "s/^concurrent_writes: .*/concurrent_writes: $$CONCURRENT_WRITES/" \
+          -e "s/^\(# \)\{0,1\}native_transport_max_threads: .*/native_transport_max_threads: $$REQUEST_THREADS/" $$yaml
         grep -qx 'commitlog_sync: batch' $$yaml
         grep -qx 'commitlog_directory: /var/lib/cassandra-commitlog' $$yaml
+        grep -qx "concurrent_writes: $$CONCURRENT_WRITES" $$yaml
+        grep -qx "native_transport_max_threads: $$REQUEST_THREADS" $$yaml
         # A copy: the image changes the owner of all files in that folder, and
         # stops if it may not.
         cp /logback.xml /etc/cassandra/logback.xml
@@ -30,8 +34,10 @@ services:
       CASSANDRA_SEEDS: ${CASSANDRA_SEEDS:?}
       CASSANDRA_LISTEN_ADDRESS: ${HOST_IP:?}
       CASSANDRA_BROADCAST_ADDRESS: ${HOST_IP:?}
-      # Of 32 GB. The rest is for the page cache and what is outside the heap.
-      MAX_HEAP_SIZE: ${CASSANDRA_HEAP:-12G}
+      # These three: see stack/variables.tf.
+      MAX_HEAP_SIZE: ${CASSANDRA_HEAP:?}
+      CONCURRENT_WRITES: ${CASSANDRA_CONCURRENT_WRITES:?}
+      REQUEST_THREADS: ${CASSANDRA_REQUEST_THREADS:?}
       # Each node is told its 16 places in the ring, evenly spread. Without this
       # the nodes would have to join one after the other, for minutes.
       JVM_EXTRA_OPTS: >-

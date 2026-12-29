@@ -19,6 +19,9 @@ terraform {
 provider "aws" {
   region              = var.region
   allowed_account_ids = [var.account_id]
+  # When a zone has no machines left, the provider only waits and asks again. With
+  # its 25 times that takes over an hour and no message says why. 9 are some minutes.
+  max_retries = 9
   default_tags {
     tags = local.tags
   }

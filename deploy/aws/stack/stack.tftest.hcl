@@ -7,10 +7,16 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:s3:::mock", id = "chat-load-test-media-mock" }
   }
   mock_resource "aws_db_instance" {
-    defaults = { address = "postgres.mock.ap-southeast-2.rds.amazonaws.com", port = 5432 }
+    defaults = { address = "postgres.mock.ap-south-1.rds.amazonaws.com", port = 5432 }
   }
   mock_resource "aws_elasticache_replication_group" {
-    defaults = { primary_endpoint_address = "master.redis.mock.apse2.cache.amazonaws.com" }
+    defaults = { primary_endpoint_address = "master.redis.mock.aps1.cache.amazonaws.com" }
+  }
+  mock_resource "aws_ssm_document" {
+    defaults = { arn = "arn:aws:ssm:ap-south-1:123456789012:document/mock", default_version = "1" }
+  }
+  mock_resource "aws_instance" {
+    defaults = { arn = "arn:aws:ec2:ap-south-1:123456789012:instance/i-mock" }
   }
   mock_resource "aws_iam_access_key" {
     defaults = { id = "MOCKACCESSKEY", secret = "mock-secret-key" }
@@ -31,9 +37,10 @@ variables {
   operator_cidr   = "203.0.113.7/32"
   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockMockMockMockMockMockMockMockMockMockMock"
   profile         = "pilot"
+  approval        = { soft_budget_usd = 100, approved_max_cost_usd = 150, nominal_runtime_seconds = 21600, approved_max_runtime_seconds = 28800, guaranteed_cleanup_reserve_seconds = 3600, cleanup_cost_reserve_usd = 10 }
 }
 
-# ---- The four profiles: each makes what prices.json counts. check.sh uses these
+# ---- The six profiles: each makes what prices.json counts. check.sh uses these
 # runs by their names. ----
 
 run "pilot" {
@@ -102,6 +109,304 @@ run "break250" {
   assert {
     condition     = length(output.fleet.shards) == 12
     error_message = "One shard for each app server."
+  }
+}
+
+run "break250x" {
+  command = apply
+  variables {
+    profile = "break250x"
+  }
+  assert {
+    condition = { for id, n in output.bill : id => n if n > 0 } == {
+      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.break250x if l.counted == "fleet" && l.quantity.break250x > 0
+    }
+    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
+  }
+  assert {
+    condition     = output.vcpus == 196 && length(output.fleet.hosts) == 47
+    error_message = "The README says 47 machines and 196 vCPUs."
+  }
+  assert {
+    condition     = length(output.fleet.shards) == 12 && length([for h in output.fleet.hosts : h if h.role == "cassandra"]) == 18
+    error_message = "12 shards and 18 Cassandra nodes."
+  }
+  assert {
+    condition     = output.fleet.profile == "break250"
+    error_message = "The load tool has no plan with the name ${output.fleet.profile}."
+  }
+  assert {
+    condition     = alltrue([for i in aws_instance.node : can(regex("^[cmr]8g[.]", i.instance_type))])
+    error_message = "All machines must be of the 8g generation."
+  }
+  assert {
+    condition     = length(distinct([for h in output.fleet.hosts : h.ip])) == 47
+    error_message = "Two machines have the same address."
+  }
+}
+
+run "break250x_with_the_older_machines" {
+  command = apply
+  variables {
+    profile    = "break250x"
+    generation = "7g"
+  }
+  assert {
+    condition     = alltrue([for i in aws_instance.node : can(regex("^[cmr]7g[.]", i.instance_type))]) && output.vcpus == 196
+    error_message = "All machines must be of the 7g generation."
+  }
+  assert {
+    condition     = length(setsubtract(keys(output.bill), [for l in jsondecode(file("../prices.json")).lines : l.id])) == 0
+    error_message = "prices.json does not have every line of ${jsonencode(output.bill)}"
+  }
+}
+
+run "axes250" {
+  command = apply
+  variables {
+    profile = "axes250"
+    began   = "2026-12-26T15:30:00Z"
+    spent   = 1.5
+  }
+  assert {
+    condition = { for id, n in output.bill : id => n if n > 0 } == {
+      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.axes250 if l.counted == "fleet" && l.quantity.axes250 > 0
+    }
+    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
+  }
+  assert {
+    condition = { for kind in distinct([for i in aws_instance.node : "${i.tags.role} ${i.instance_type}"]) :
+      kind => length([for i in aws_instance.node : i if "${i.tags.role} ${i.instance_type}" == kind]) } == {
+      "app c7g.xlarge"       = 12
+      "cassandra r7g.xlarge" = 12
+      "kafka m7g.xlarge"     = 3
+      "media c7g.large"      = 2
+      "worker c7g.xlarge"    = 15
+      "worker c7g.2xlarge"   = 3
+      "control m7g.xlarge"   = 1
+    }
+    error_message = "Not the planned machines: ${jsonencode(output.bill)}"
+  }
+  assert {
+    condition     = output.vcpus == 200 && length(output.fleet.hosts) == 48 && length(distinct([for h in output.fleet.hosts : h.ip])) == 48
+    error_message = "The README says 48 machines and 200 vCPUs, each with an address of its own."
+  }
+  assert {
+    condition     = output.fleet.shards == [for i in range(12) : "s${i}"]
+    error_message = "One shard for each app server."
+  }
+  assert {
+    condition = alltrue([
+      for name, i in aws_instance.node : toset([for d in i.ebs_block_device : d.volume_size]) == toset([320, 25]) if i.tags.role == "cassandra"
+    ])
+    error_message = "Each Cassandra node has a disk for data and one of 25 GB for the commit log."
+  }
+  assert {
+    condition     = output.fleet.profile == "axes250" && output.fleet.budget.began == "2026-12-26T15:30:00Z" && output.fleet.budget.spent == 1.5 && output.fleet.budget.bill == output.bill && output.fleet.budget.approval == var.approval
+    error_message = "The control host could not count the money."
+  }
+}
+
+run "axes250_refuses_other_app_servers" {
+  command = plan
+  variables {
+    profile     = "axes250"
+    began       = "2026-12-26T15:30:00Z"
+    app_servers = 11
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_chat_shards" {
+  command = plan
+  variables {
+    profile     = "axes250"
+    began       = "2026-12-26T15:30:00Z"
+    chat_shards = 11
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_cassandra_nodes" {
+  command = plan
+  variables {
+    profile         = "axes250"
+    began           = "2026-12-26T15:30:00Z"
+    cassandra_nodes = 11
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_media_servers" {
+  command = plan
+  variables {
+    profile       = "axes250"
+    began         = "2026-12-26T15:30:00Z"
+    media_servers = 1
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_chat_workers" {
+  command = plan
+  variables {
+    profile      = "axes250"
+    began        = "2026-12-26T15:30:00Z"
+    chat_workers = 14
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_media_workers" {
+  command = plan
+  variables {
+    profile       = "axes250"
+    began         = "2026-12-26T15:30:00Z"
+    media_workers = 2
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_media_worker_type" {
+  command = plan
+  variables {
+    profile           = "axes250"
+    began             = "2026-12-26T15:30:00Z"
+    media_worker_type = "c7g.xlarge"
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_other_generation" {
+  command = plan
+  variables {
+    profile    = "axes250"
+    began      = "2026-12-26T15:30:00Z"
+    generation = "8g"
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+
+run "axes250_refuses_to_count_without_a_beginning" {
+  command = plan
+  variables {
+    profile = "axes250"
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_refuses_to_start_without_an_approval" {
+  command = plan
+  variables {
+    profile  = "axes250"
+    began    = "2026-12-26T15:30:00Z"
+    approval = null
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "axes250_may_take_the_approved_time" {
+  command = plan
+  variables {
+    profile    = "axes250"
+    began      = "2026-12-26T15:30:00Z"
+    expires_at = timeadd(timestamp(), "479m")
+  }
+  assert {
+    condition     = output.vcpus == 200
+    error_message = "Not the fleet of axes250."
+  }
+}
+
+run "axes250_refuses_more_than_the_approved_time" {
+  command = plan
+  variables {
+    profile    = "axes250"
+    began      = "2026-12-26T15:30:00Z"
+    expires_at = timeadd(timestamp(), "482m")
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+# ---- Repairs: two orders, for the programs of the backend, and no other right ----
+
+run "axes250_can_repair" {
+  command = apply
+  variables {
+    profile = "axes250"
+    began   = "2026-12-26T15:30:00Z"
+  }
+  assert {
+    condition = output.fleet.repair == {
+      documents = {
+        diagnose = { name = "chat-load-r12261530-diagnose", version = "1" }
+        restart  = { name = "chat-load-r12261530-restart", version = "1" }
+      }
+      services = local.repairable
+    }
+    error_message = "Not what the control host needs: ${jsonencode(output.fleet.repair)}"
+  }
+  assert {
+    condition = alltrue([
+      for name, d in aws_ssm_document.repair : (
+        d.document_type == "Command" &&
+        length(jsondecode(d.content).mainSteps) == 1 &&
+        jsondecode(d.content).mainSteps[0].inputs.runCommand == ["/usr/local/bin/repair.sh ${name} '{{ service }}' '{{ token }}'"] &&
+        keys(jsondecode(d.content).parameters) == ["service", "token"] &&
+        jsondecode(d.content).parameters.token.allowedPattern == "^[a-z0-9-]{8,64}$" &&
+        toset(jsondecode(d.content).parameters.service.allowedValues) == toset(flatten(values(local.repairable)))
+      )
+    ]) && length(aws_ssm_document.repair) == 2
+    error_message = "A document can do more than call repair.sh with two checked words."
+  }
+  assert {
+    condition     = alltrue([for s in flatten(values(local.repairable)) : can(regex("^[a-z]+$", s))]) && length(setintersection(flatten(values(local.repairable)), ["postgres", "redis", "valkey", "worker", "prometheus"])) == 0
+    error_message = "A name that must never be started again."
+  }
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.order[0].policy).Statement : s.Sid => flatten([s.Action]) } == {
+      OnlyTheseOrders   = ["ssm:SendCommand"]
+      OnlyTheseMachines = ["ssm:SendCommand"]
+      Look              = ["ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation", "ssm:ListCommands"]
+    }
+    error_message = "The control host has another right."
+  }
+  assert {
+    condition = alltrue([
+      for s in jsondecode(aws_iam_role_policy.order[0].policy).Statement :
+      !strcontains(jsonencode(s.Resource), "*") && (s.Sid == "OnlyTheseOrders" ? length(s.Resource) == 2 :
+        length(s.Resource) == 29 && s.Condition.StringEquals["ssm:resourceTag/run_id"] == var.run_id && s.Condition.StringEquals["ssm:resourceTag/role"] == ["app", "cassandra", "kafka", "media"]
+      ) if contains(flatten([s.Action]), "ssm:SendCommand")
+    ])
+    error_message = "An order could go to a machine outside of the backend of this run, or be another one."
+  }
+  assert {
+    condition = keys(aws_iam_role_policy.answer) == ["app", "cassandra", "kafka", "media"] && alltrue(flatten([
+      for p in aws_iam_role_policy.answer : [
+        for s in jsondecode(p.policy).Statement : [
+          for a in s.Action : a == "ssm:UpdateInstanceInformation" || can(regex("^(ssmmessages:(Create|Open)ControlChannel|ec2messages:[A-Za-z]+)$", a))
+        ]
+      ]
+    ]))
+    error_message = "A machine may do more than answer, or a worker may be asked."
+  }
+  assert {
+    condition = (
+      keys(aws_vpc_endpoint.orders) == ["ec2messages", "ssm", "ssmmessages"] &&
+      alltrue([for e in aws_vpc_endpoint.orders : e.vpc_endpoint_type == "Interface" && e.private_dns_enabled && length(e.subnet_ids) == 1]) &&
+      keys(aws_vpc_security_group_ingress_rule.orders) == ["app", "cassandra", "control", "kafka", "media"] &&
+      alltrue([for r in aws_vpc_security_group_ingress_rule.orders : r.from_port == 443 && r.to_port == 443 && r.cidr_ipv4 == null])
+    )
+    error_message = "Not the way to Systems Manager, or one for more machines."
+  }
+}
+
+run "the_other_profiles_repair_nothing" {
+  command = apply
+  assert {
+    condition     = output.fleet.repair == null && length(aws_ssm_document.repair) + length(aws_iam_role_policy.answer) + length(aws_iam_role_policy.order) + length(aws_vpc_endpoint.orders) == 0
+    error_message = "Only axes250 repairs."
   }
 }
 
@@ -269,6 +574,31 @@ run "sizes_can_be_changed" {
   }
 }
 
+run "refuses_more_than_200_vcpus" {
+  command = plan
+  variables {
+    profile      = "break250"
+    chat_workers = 20
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "journal_is_the_default" {
+  command = apply
+  assert {
+    condition     = output.fleet.storage_mode == "journal" && output.fleet.cassandra == { concurrent_writes = 128, request_threads = 256, heap_gb = 12 }
+    error_message = "Not the settings of the README: ${jsonencode([output.fleet.storage_mode, output.fleet.cassandra])}"
+  }
+}
+
+run "refuses_an_unknown_storage_mode" {
+  command = plan
+  variables {
+    storage_mode = "yesterday"
+  }
+  expect_failures = [var.storage_mode]
+}
+
 run "refuses_more_shards_than_servers" {
   command = plan
   variables {
@@ -300,6 +630,22 @@ run "refuses_two_cassandra_nodes" {
     cassandra_nodes = 2
   }
   expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_more_cassandra_nodes_than_addresses" {
+  command = plan
+  variables {
+    cassandra_nodes = 21
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_an_unknown_generation" {
+  command = plan
+  variables {
+    generation = "9g"
+  }
+  expect_failures = [var.generation]
 }
 
 run "refuses_more_than_six_hours" {

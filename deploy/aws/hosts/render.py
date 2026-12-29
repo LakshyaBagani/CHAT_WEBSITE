@@ -24,6 +24,39 @@ WORKER_LOGINS = 1000  # a second, for each worker at each gateway
 PARTITIONS = 24  # of the topics that have 6 locally
 VNODES = 16
 
+# What each part can take at most, for the profiles whose load tool stops there.
+# server_users is CONN_MAX in app.compose.yaml. The others are for one worker of
+# the type in stack/fleet.tf. worker_sends and worker_users were measured on a
+# laptop, in a Linux container and with a stand-in for the backend: 4,000 messages a
+# second with 1 of 4 processors, and 24,000 phones. Nobody has measured them on a
+# c7g.xlarge.
+CAPS = {"axes250": {"server_users": 30000, "worker_users": 24000, "worker_sends": 4100, "worker_calls": 1000}}
+BUDGET_FILE = "/var/lib/load/budget.json"
+
+# What each storage mode turns on in the Chat service, besides what the mode
+# before it has. The settings are fixed for the whole life of a cluster.
+SPLIT = (
+    "CHAT_SPLIT_READ", "CHAT_SPLIT_RECEIPTS", "CHAT_SPLIT_TASKS", "CHAT_SPLIT_PROGRESS",
+    "CHAT_FIX_TICK_IDS", "CHAT_FIX_LINKED_WEBSITE", "CHAT_FIX_CONFIRM_SKIPS", "CHAT_FIX_COPY_ORDER",
+)  # fmt: skip
+MODES = {"today": (), "split": SPLIT, "journal": (*SPLIT, "CHAT_JOURNAL")}
+
+
+def storage(mode):
+    """The settings of the Chat service for a storage mode.
+
+    With the journal, Chat itself also turns on CHAT_FIX_BLOCKED_TICKS, as in the
+    benchmark on one computer: see loadSettings in services/chat/cmd/chat/config.go.
+    """
+    on = MODES[mode]
+    return {
+        **{name: "true" if name in on else "false" for name in MODES["journal"]},
+        # A call to another server takes longer than on one machine, so there are
+        # more at the same time than the 16 of the local setup. In the journal most
+        # of them are plain writes, which wait more than they work.
+        "CHAT_FANOUT_CALLS": 256 if mode == "journal" else 128,
+    }
+
 
 def change(text, old, new, times=1):
     found = text.count(old)
@@ -87,6 +120,7 @@ def app(fleet, host, local):
             MEDIA_IP=media_servers[at % len(media_servers)]["ip"],
             MEDIA_BUCKET_HOST=f"{fleet['media_bucket']}.s3.{fleet['region']}.amazonaws.com",
             AWS_REGION=fleet["region"],
+            **storage(fleet["storage_mode"]),
         ),
         "envoy.yaml": gateway(local("envoy.yaml"), [w["ip"] for w in of_role(fleet, "worker")]),
     }
@@ -119,6 +153,9 @@ def cassandra(fleet, host, _):
             HOST_IP=host["ip"],
             CASSANDRA_SEEDS=",".join(n["ip"] for n in nodes[:3]),
             CASSANDRA_TOKENS=",".join(map(str, tokens(len(nodes), nodes.index(host)))),
+            CASSANDRA_HEAP=f"{fleet['cassandra']['heap_gb']}G",
+            CASSANDRA_CONCURRENT_WRITES=fleet["cassandra"]["concurrent_writes"],
+            CASSANDRA_REQUEST_THREADS=fleet["cassandra"]["request_threads"],
         )
     }
 
@@ -166,7 +203,9 @@ def worker(fleet, host, _):
 def control(fleet, host, local):
     topics = local("topics.txt").splitlines()
     hot = [line.split() for line in topics if line and not line.startswith("#")]
+    money = {"budget.json": json.dumps(budget(fleet, json.loads(local("prices.json"))), indent=2) + "\n"} if fleet["profile"] in CAPS else {}
     return {
+        **money,
         "host.env": env(
             CASSANDRA_HOSTS=",".join(addresses(fleet, "cassandra", 9042)),
             CASSANDRA_FIRST=of_role(fleet, "cassandra")[0]["ip"],
@@ -207,9 +246,11 @@ def run(fleet):
     urls["livekit"] = [f"http://{a}" for a in addresses(fleet, "media", 6789)]
     urls["coturn"] = [f"http://{a}" for a in addresses(fleet, "media", 9641)]
     postgres, redis = fleet["postgres"], fleet["redis"]
+    caps = CAPS.get(fleet["profile"])
     return {
         "run_id": fleet["run_id"],
         "profile": fleet["profile"],
+        "storage_mode": fleet["storage_mode"],
         "gateways": [f"http://{a}" for a in addresses(fleet, "app", 8080)],
         "otp": urls["user"],
         "admin": {
@@ -236,6 +277,54 @@ def run(fleet):
         "calls": {"relay": "both", "video": True},
         "accounts_per_second": 200,
         "catch_up_per_second": 500,
+        **({"caps": {**caps, "budget": BUDGET_FILE}} if caps else {}),
+        **repair(fleet),
+    }
+
+
+def repair(fleet):
+    """How the load tool may start a program again, if Terraform has made a way."""
+    way = fleet.get("repair")
+    if not way:
+        return {}
+    return {"repair": {"region": fleet["region"], "tag": fleet["run_id"], "documents": way["documents"], "services": way["services"]}}
+
+
+def budget(fleet, prices):
+    """What the run costs, for test/load/budget: with tax, from prices.json and the
+    machines that Terraform has counted."""
+    known, given = prices[fleet["profile"]], fleet["budget"]
+    if not given or not given.get("approval"):
+        raise ValueError("fleet.json does not say when the run began, what it has and what is approved")
+    approval = given["approval"]
+    lines, tax = prices["lines"], 1 + prices["tax"]["percent"] / 100
+    unknown = set(given["bill"]) - {line["id"] for line in lines}
+    if unknown:
+        raise ValueError(f"prices.json has no price for {sorted(unknown)}")
+    hourly, started, estimates = 0, 0, {}
+    for line in lines:
+        if line["counted"] == "fleet":
+            usd = given["bill"].get(line["id"], 0) * line["price"]
+            hourly += usd / 720 if line["per"] == "month" else usd
+            started += usd if line["per"] == "started-hour" else 0
+        else:
+            what = line.get("by", "once")
+            estimates[what] = estimates.get(what, 0) + line["quantity"][fleet["profile"]] * line["price"]
+    use = known["use"]
+    return {
+        "currency": prices["currency"],
+        "taken": prices["checked"] + "T00:00:00Z",
+        "began": given["began"],
+        "hourly": round(hourly * tax, 6),
+        # The last started hour of the cache is billed as a whole one.
+        "once": round(given["spent"] + (started + estimates["once"]) * tax, 6),
+        "per_million_messages": round(estimates["messages"] * tax / use["messages"] * 1e6, 6),
+        "per_million_copies": 0,  # their traffic stays in one zone, and the evidence is counted in bytes
+        "per_gb": round(estimates["evidence"] * tax / use["evidence_gb"], 6),
+        "per_gb_files": round(estimates["files"] * tax / use["files_gb"], 6),
+        # What is reserved until the switch deletes everything, and the time that this takes.
+        "after": int(approval["guaranteed_cleanup_reserve_seconds"] + prices["hours_to_delete"] * 3600) * 10**9,
+        "approval": approval,
     }
 
 

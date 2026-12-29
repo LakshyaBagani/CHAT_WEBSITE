@@ -66,6 +66,11 @@ resource "aws_instance" "node" {
 
   tags = { Name = "${local.project}-${each.key}", role = each.value.role }
 
+  # A newer image must not replace the machines when up.sh is repeated.
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   depends_on = [
     terraform_data.sizes,
     aws_db_instance.postgres,
@@ -73,7 +78,10 @@ resource "aws_instance" "node" {
     aws_iam_role_policy.machine,
     aws_iam_user_policy.media,
     aws_route_table_association.all,
+    aws_iam_role_policy.answer,
     aws_vpc_endpoint.s3,
+    aws_vpc_endpoint.orders,
+    aws_vpc_security_group_ingress_rule.orders,
     aws_vpc_security_group_egress_rule.network,
     aws_vpc_security_group_egress_rule.s3,
     aws_vpc_security_group_ingress_rule.all,
@@ -100,6 +108,7 @@ locals {
       "local/postgres-init.sh"         = "${local.deploy}/postgres/init.sh"
       "local/alerts.yaml"              = "${local.deploy}/observability/alerts.yaml"
       "local/dashboards/files.yaml"    = "${local.deploy}/observability/provisioning/dashboards/dashboards.yaml"
+      "local/prices.json"              = "${path.module}/../prices.json"
       "local/dashboards/services.json" = "${local.deploy}/observability/dashboards/services.json"
     },
   )

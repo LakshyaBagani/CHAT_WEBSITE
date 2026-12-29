@@ -9,7 +9,7 @@ variable "account_id" {
 
 variable "region" {
   type    = string
-  default = "ap-southeast-2"
+  default = "ap-south-1"
 }
 
 variable "run_id" {

@@ -95,7 +95,7 @@ resource "aws_iam_role_policy" "guard" {
         Sid    = "Look"
         Effect = "Allow"
         Action = [
-          "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeAddresses",
+          "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:DescribeAddresses", "ec2:DescribeVpcEndpoints",
           "rds:DescribeDBInstances", "rds:ListTagsForResource",
           "elasticache:DescribeReplicationGroups", "elasticache:ListTagsForResource",
         ]
@@ -104,8 +104,8 @@ resource "aws_iam_role_policy" "guard" {
       {
         Sid       = "DeleteMachines"
         Effect    = "Allow"
-        Action    = ["ec2:TerminateInstances", "ec2:DeleteVolume", "ec2:ReleaseAddress"]
-        Resource  = [for kind in ["instance", "volume", "elastic-ip"] : "arn:aws:ec2:${var.region}:${var.account_id}:${kind}/*"]
+        Action    = ["ec2:TerminateInstances", "ec2:DeleteVolume", "ec2:ReleaseAddress", "ec2:DeleteVpcEndpoints"]
+        Resource  = [for kind in ["instance", "volume", "elastic-ip", "vpc-endpoint"] : "arn:aws:ec2:${var.region}:${var.account_id}:${kind}/*"]
         Condition = local.only_this_run
       },
       {

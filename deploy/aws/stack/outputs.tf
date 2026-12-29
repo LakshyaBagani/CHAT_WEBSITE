@@ -10,7 +10,7 @@ output "bill" {
 
 output "vcpus" {
   description = "For the quota \"Running On-Demand Standard instances\"."
-  value       = sum([for n in local.nodes : local.vcpus[split(".", n.type)[1]]])
+  value       = local.all_vcpus
 }
 
 output "control_address" {
@@ -27,6 +27,7 @@ output "redis_id" {
 
 locals {
   vcpus       = { large = 2, xlarge = 4, "2xlarge" = 8 }
+  all_vcpus   = sum([for n in local.nodes : local.vcpus[split(".", n.type)[1]]])
   postgres_gb = 50
 
   all_disks = flatten([for n in local.nodes : n.disks])
@@ -40,7 +41,8 @@ locals {
       "logs/gp3-gb"                  = local.logs_gb * length(local.nodes) + sum([for d in local.all_disks : d.gb if try(d.logs, false)])
       "postgres/db.r7g.large-2zones" = 1
       "postgres/gp3-gb-2zones"       = local.postgres_gb
-      "redis/cache.r7g.large"        = 2
+      "redis/${local.redis_type}"    = 2
+      "repair/endpoint"              = length(aws_vpc_endpoint.orders)
     },
   )
 }

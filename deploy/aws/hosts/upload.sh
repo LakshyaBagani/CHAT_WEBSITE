@@ -13,7 +13,8 @@ set -euo pipefail
 cd /var/lib/load
 : "${UPLOAD_TO:?}"
 
-skip=(--exclude 'prometheus*' --exclude 'lost+found/*' --exclude export.json)
+# The audit sorts the evidence into files of its own, up to 30 GB, and removes them.
+skip=(--exclude 'prometheus*' --exclude '*/audit-*' --exclude 'lost+found/*' --exclude export.json)
 if [ "${1:-}" != --final ]; then
   while IFS= read -r file; do
     skip+=(--exclude "${file#./}")

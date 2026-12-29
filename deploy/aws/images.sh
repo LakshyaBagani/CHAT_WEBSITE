@@ -68,9 +68,9 @@ ENV
 }
 
 build() {
-  # Without the first nothing would start: ElastiCache takes only TLS here. The
-  # last one stands for masters that even out by themselves.
-  for setting in REDIS_TLS LOG_SLOW_MS CHAT_BALANCE_AFTER CHAT_FANOUT_CALLS; do
+  # Without the first nothing would start: ElastiCache takes only TLS here.
+  # CHAT_BALANCE_AFTER stands for masters that even out by themselves.
+  for setting in REDIS_TLS LOG_SLOW_MS CHAT_BALANCE_AFTER CHAT_FANOUT_CALLS CHAT_SPLIT_READ CHAT_JOURNAL; do
     grep -rqF "\"$setting\"" --include='*.go' "$root/shared" "$root/services" ||
       die "The services do not know the setting $setting yet. Merge that change first."
   done
@@ -140,6 +140,15 @@ upload() {
 
 case ${1:-all} in
   versions | build | pull | save | upload) "$1" ;;
-  all) build && pull && save && upload ;;
+  all)
+    # Before the long part: are we logged in, and has arm.sh made the bucket?
+    (. "$here/session.sh"; prepared_run)
+    # One line each. With && between them a step would go on after an error in its
+    # middle, and an old load tool or half an archive could be uploaded.
+    build
+    pull
+    save
+    upload
+    ;;
   *) die "unknown step $1" ;;
 esac
