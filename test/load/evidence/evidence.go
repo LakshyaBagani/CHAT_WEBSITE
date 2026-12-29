@@ -27,11 +27,14 @@ type Kind uint8
 
 // The kinds of records.
 const (
-	Planned  Kind = iota + 1 // User wants to write to Other or Group, at Due
+	Planned  Kind = iota + 1 // User wants to write to Other or Group, at Due; Extra is what
 	Ack                      // the server has confirmed it; Extra is its time
 	Refused                  // the server will never take it
 	Received                 // User got message Seq of Other; Extra is saved_at
 	Unsent                   // still without an answer at the end
+	Ticked                   // at the end User knows that Other has got his messages up to Seq, and has read them up to Prev
+	LastSeen                 // when User, who has written something, was connected for the last time
+	Absent                   // at the end User could not connect, or did not get everything
 )
 
 // Flags of Received.
@@ -56,7 +59,9 @@ type Record struct {
 	Group uint32 // number of the group plus one, 0 for a direct chat
 	Due   int64  // microseconds: when it was planned, or first sent
 	At    int64  // microseconds: when it happened
-	Extra int64  // milliseconds of the server
+	// Milliseconds of the server. In Planned it is what the message holds, see
+	// talk.Mark, or 0 in a run that does not imitate a day.
+	Extra int64
 }
 
 const (

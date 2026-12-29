@@ -49,12 +49,17 @@ func TestTheSearchForTheLimitStaysWithinItsMachines(t *testing.T) {
 		line := must(t, Break250, Options{Seed: seed})
 		var users int
 		var sends float64
+		waves := map[int]bool{}
 		for _, s := range line {
 			if s.Level.Users > 350_000 || s.Level.PairCalls > 1500 {
 				t.Fatalf("seed %d, %s: %+v", seed, s.Name, s.Level)
 			}
-			if s.Wave > 0 || s.Descent {
+			if s.Descent {
 				break
+			}
+			if s.Wave > 0 {
+				waves[s.Wave] = true
+				continue
 			}
 			if s.Curve != Exponential || users >= 1000 && float64(s.Level.Users) > 2.5*float64(users) {
 				t.Errorf("%s does not go on with the exponential growth", s.Name)
@@ -67,7 +72,10 @@ func TestTheSearchForTheLimitStaysWithinItsMachines(t *testing.T) {
 		if users != 350_000 || sends != 30_000 {
 			t.Errorf("before the waves: %d users and %.0f messages a second", users, sends)
 		}
-		if line.Length() > 3*time.Hour+15*time.Minute {
+		if len(waves) < 10 {
+			t.Errorf("seed %d has %d waves", seed, len(waves))
+		}
+		if line.Length() > 2*time.Hour+40*time.Minute {
 			t.Errorf("seed %d takes %v", seed, line.Length())
 		}
 	}
@@ -181,5 +189,16 @@ func TestBadPlans(t *testing.T) {
 	}
 	if _, err := New(Pilot, Options{Skew: true}); err == nil {
 		t.Error("the pilot with a climb was accepted")
+	}
+}
+
+func TestNamed(t *testing.T) {
+	for name, want := range map[string]bool{
+		"throughput_600_recover": true, "throughput_600_recover_2": true, "waves_2500_recover_13": true, "_recover": true,
+		"throughput_600": false, "throughput_600_2": false, "throughput_600_recovery": false, "recover_ramp_2": false, "": false,
+	} {
+		if got := Named(name, "_recover"); got != want {
+			t.Errorf("%q: %v", name, got)
+		}
 	}
 }

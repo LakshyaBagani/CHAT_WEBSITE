@@ -19,6 +19,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/e2e/app"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/evidence"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 const (
@@ -53,6 +54,7 @@ type Phone struct {
 
 	life     sync.Mutex // held while opening and closing
 	renewing sync.Mutex // held during the request for new tokens
+	unsure   bool       // an answer to such a request was lost, so the tokens can be old; needs renewing
 
 	mu       sync.Mutex
 	session  *Session
@@ -63,10 +65,13 @@ type Phone struct {
 	sawAt    time.Time           // when it last read a message of somebody else
 	disputed int                 // answers of the server that did not fit together
 	savedSeq int64               // of the log
-	chains   map[chain]uint32    // the last message of each sender in each chat
+	chains   map[chain]reached   // of each sender in each chat
 	gaps     map[chain]gap
+	ticks    map[chain]ticks // of others for messages of this user
+	seenAt   time.Time       // the last sign of life of the last connection
 	link     *link
 	ups      []span // the last connections before link
+	day      day
 	ackDue   bool
 	looking  bool
 	stop     context.CancelCauseFunc // nil while the app is closed
@@ -76,15 +81,27 @@ type Phone struct {
 
 type written struct {
 	*app.Outgoing
-	seq   uint32
-	due   time.Time
-	first time.Time // sent for the first time
+	seq    uint32
+	due    time.Time
+	first  time.Time // sent for the first time
+	family talk.Family
+	then   func(id string, seq uint32, at time.Time) // at the single tick, or nil
 }
+
+// reached is the last message that has come, and the last one that was read. read
+// is only kept in a run that imitates a day.
+type reached struct{ seq, read uint32 }
 
 type chain struct {
 	from  fleet.User
 	group fleet.Group // -1 for a direct chat
 }
+
+// guest reports whether the user is mostly away, and comes online in turns.
+func (p *Phone) guest() bool { return p.w.Shape.Turn > 0 && p.w.Shape.Offline(p.User) }
+
+// ticks are the last own messages that somebody has got and read.
+type ticks struct{ delivered, read uint32 }
 
 type gap struct {
 	needs uint32
@@ -105,8 +122,10 @@ type link struct {
 	socket   *websocket.Conn
 	send     chan []byte
 	ready    bool                      // after "welcome"; guarded by Phone.mu
+	cut      bool                      // by the tool; guarded by Phone.mu
 	since    time.Time                 // dialled, and then welcomed
 	news     time.Time                 // the last entry of the log
+	fetched  time.Time                 // the last copy that has waited, or "welcome"
 	answers  map[string]chan app.Frame // guarded by Phone.mu; nil after the end
 	heard    atomic.Int64
 	welcomed func() // lets the next one dial
@@ -116,11 +135,14 @@ type link struct {
 func New(w *World, s *Session) *Phone {
 	return &Phone{
 		User: fleet.User(s.User), w: w, session: s, out: app.NewOutbox(),
-		waiting: map[string]*written{}, chains: map[chain]uint32{},
+		waiting: map[string]*written{}, chains: map[chain]reached{},
 	}
 }
 
-var errClosed = errors.New("the app was closed")
+var (
+	errClosed = errors.New("the app was closed")
+	errCut    = errors.New("the tool has cut the connection")
+)
 
 // Open opens the app: it connects, and connects again when the connection is
 // lost. It does nothing if the app is open, and waits if it is closing.
@@ -163,6 +185,9 @@ func (p *Phone) Close() {
 func (p *Phone) Cut() {
 	p.mu.Lock()
 	l := p.link
+	if l != nil {
+		l.cut = true
+	}
 	p.mu.Unlock()
 	if l != nil {
 		_ = l.socket.CloseNow()
@@ -201,7 +226,7 @@ func (p *Phone) Wrote(within time.Duration) bool {
 	return !p.wrote.IsZero() && time.Since(p.wrote) <= within
 }
 
-// Finish writes down which messages never got an answer. Call it at the very
+// Finish writes down which messages never got an answer, and the last ticks. Call it at the very
 // end, when the app is closed.
 func (p *Phone) Finish() {
 	p.mu.Lock()
@@ -210,6 +235,14 @@ func (p *Phone) Finish() {
 		p.record(evidence.Unsent, m, time.Now(), 0)
 	}
 	clear(p.waiting)
+	if p.seq == 0 || p.seenAt.IsZero() {
+		return
+	}
+	p.w.Log.Add(evidence.Record{Kind: evidence.LastSeen, User: uint32(p.User), At: microseconds(p.seenAt)})
+	for c, t := range p.ticks {
+		p.w.Log.Add(evidence.Record{Kind: evidence.Ticked, User: uint32(p.User), Other: uint32(c.from), Group: uint32(c.group + 1), Seq: t.delivered, Prev: t.read, At: microseconds(p.seenAt)})
+	}
+	clear(p.ticks)
 }
 
 // live follows the rules for connections of the contract.
@@ -249,18 +282,35 @@ func (p *Phone) live(ctx context.Context) {
 		case code == 4409:
 			p.w.problem("the server says that the device has connected twice")
 			return
+		case errors.Is(err, errLost):
+			p.w.Stats.Count(now, "logins_lost", 1)
+			return
+		case !welcomed: // the server does not wait long for a hello, and that can be slow
 		case code == websocket.StatusPolicyViolation, code == websocket.StatusMessageTooBig:
 			p.w.problem(fmt.Sprintf("the server closed with %d", code))
 			wait = longestWait
+		}
+		// Who waits after a cut is away on purpose. Who then still has no connection
+		// is not.
+		cut := errors.Is(err, errCut)
+		if cut {
+			p.w.resting.Add(1)
 		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
 		}
+		if cut {
+			p.w.resting.Add(-1)
+		}
 	}
 }
 
 var errEnded = errors.New("the login has ended")
+
+// errLost is not the fault of the backend: it has taken the refresh, and its answer
+// was lost with a connection or a server. The old token then looks stolen.
+var errLost = errors.New("the login has ended, because the answer to a refresh was lost")
 
 // Reason is a short name for an error, to count it.
 func Reason(err error) string {
@@ -360,13 +410,17 @@ func (p *Phone) connectOnce(ctx context.Context) (welcomed bool, err error) {
 	p.link = nil
 	if l.ready {
 		// Until the last sign of life: later the network may have been away.
-		p.ups = append(p.ups[max(len(p.ups)-keptUps+1, 0):], span{l.since.UnixMilli(), l.heard.Load() / int64(time.Millisecond)})
+		p.seenAt = time.Unix(0, l.heard.Load())
+		p.ups = append(p.ups[max(len(p.ups)-keptUps+1, 0):], span{l.since.UnixMilli(), p.seenAt.UnixMilli()})
 	}
 	p.out.Disconnected()
 	for _, answer := range l.answers {
 		close(answer)
 	}
 	l.answers = nil
+	if l.cut {
+		err = fmt.Errorf("%w: %w", errCut, err)
+	}
 	return l.ready, err
 }
 
@@ -524,6 +578,14 @@ func (p *Phone) do(ctx context.Context, method, path, key string, body, out any)
 	return p.w.Backend.callWith(ctx, int(p.User), method, path, token, body, out, key)
 }
 
+const renewTries = 4
+
+// unclear reports whether a request can have worked although it has failed.
+func unclear(err error) bool {
+	status, _ := app.Status(err)
+	return err != nil && (status == 0 || status >= http.StatusInternalServerError)
+}
+
 // renew gets new tokens if the old ones end soon, or always with force.
 func (p *Phone) renew(ctx context.Context, force bool) error {
 	p.mu.Lock()
@@ -544,13 +606,26 @@ func (p *Phone) renew(ctx context.Context, force bool) error {
 	// Not cut off when the app is closed: the backend may have made the new
 	// tokens already. The old one would then look stolen the next time.
 	next, err := p.w.Backend.renew(context.WithoutCancel(ctx), &old)
+	for try := 1; try < renewTries && unclear(err); try++ { // the server takes the old one for only a minute more
+		p.unsure = true
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(try) * time.Second):
+		}
+		next, err = p.w.Backend.renew(context.WithoutCancel(ctx), &old)
+	}
 	if err != nil {
 		p.w.Stats.Count(began, "refresh_failed", 1)
-		if _, code := app.Status(err); code == "session_ended" {
+		switch _, code := app.Status(err); {
+		case code == "session_ended" && p.unsure:
+			return errLost
+		case code == "session_ended":
 			return errEnded
 		}
 		return err
 	}
+	p.unsure = false
 	p.w.Stats.Time(Refresh, began, time.Now())
 	p.mu.Lock()
 	p.session = next

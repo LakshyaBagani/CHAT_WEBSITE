@@ -1,6 +1,7 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,10 +20,14 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/calls"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/gate"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/monitor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/phone"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/repair"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/search"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/site"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/stats"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/worker"
 )
 
@@ -34,24 +39,58 @@ type Watcher interface {
 	Alarm(ctx context.Context) (string, error)
 	// Backlog is how much work still waits in the backend.
 	Backlog(ctx context.Context) (float64, error)
+	// State is all of that and more, for a run that looks for limits.
+	State(ctx context.Context) (monitor.State, error)
 }
 
 // Options say how a run is done.
 type Options struct {
-	Site    *site.Site
-	Token   access.Token
-	Dir     string // for everything that the run writes
-	Limits  gate.Limits
-	GoOn    bool // to the next stage also after missed goals; for a laptop
+	Site   *site.Site
+	Token  access.Token
+	Dir    string // for everything that the run writes
+	Limits gate.Limits
+	// GoOn lets the load grow until the backend has failed for good, or End. All
+	// else that would end the run is only noted.
+	GoOn    bool
+	End     time.Time // then no more load; zero: the end of the plan
 	Seed    uint64
 	Version string // of the code
 	Watch   Watcher
 	Log     *slog.Logger
 	// Pause is called in the middle of the drill with a paused Chat master.
 	Pause func(ctx context.Context) error
+	Money Money // nil: nobody asks what the run costs
+	// Extra is how much longer than the plan the load may last. Only a search for
+	// limits uses it.
+	Extra time.Duration
+	// Operator repairs programs of the backend. nil: nothing is repaired. Only a
+	// search for limits uses it.
+	Operator     repair.Operator
+	OperatorName string // for the report: ssm or command
 
 	timeline plan.Timeline // for tests
+	searcher Searcher      // the same
+	pace     pace          // the same
+	mender   mender        // the same
+	watched  func(e entry, written bool)
 }
+
+// mender decides what to repair. *repair.State does it.
+type mender interface {
+	Next(in repair.Input) repair.Decision
+}
+
+// pace is how long the controller waits for others. Tests are less patient.
+type pace struct {
+	start  time.Duration // before the first message
+	stop   time.Duration // the last stage of a run that ends early
+	alarm  time.Duration // between two looks at the monitor
+	silent time.Duration // a worker that says nothing for so long is lost
+	mend   time.Duration // between two looks at what can be repaired
+	spend  time.Duration // between two looks at the money
+}
+
+var patient = pace{start: startIn, stop: stopFor, alarm: alarmEvery, silent: silentMost, mend: mendEvery, spend: spendEvery}
 
 const (
 	startIn     = 5 * time.Second
@@ -64,12 +103,21 @@ const (
 	pollLimit   = 5 * time.Second
 	drainMost   = 2 * time.Minute
 	backlogMost = 10 * time.Minute
+	mendEvery   = 10 * time.Second
 	catchUpMost = 20 * time.Minute
 	finishMost  = 10 * time.Minute
 	spare       = 2 * time.Minute // for a step that ends by itself
 	alarmEvery  = 5 * time.Second
 	healthyIn   = 5 * time.Minute                // a restart is forgotten after two
 	minute      = int(time.Minute / stats.Width) // windows
+	deadAfter   = 5                              // minutes in which less than half is confirmed
+	lostMost    = 0.25                           // of the workers; with fewer, the load is not the planned one
+)
+
+// Names of the last steps.
+const (
+	drained = "drain"
+	caught  = "catch up"
 )
 
 // Manifest says what was run.
@@ -78,6 +126,7 @@ type Manifest struct {
 	Run         uint16        `json:"run"`
 	Profile     string        `json:"profile"`
 	Options     plan.Options  `json:"options"`
+	StorageMode string        `json:"storage_mode,omitempty"`
 	Version     string        `json:"version"`
 	Go          string        `json:"go"`
 	Start       time.Time     `json:"start"`
@@ -88,6 +137,9 @@ type Manifest struct {
 	FirstNumber int           `json:"first_number"`
 	Workers     []site.Worker `json:"workers"`
 	Agents      []site.Agent  `json:"agents,omitempty"`
+	// Only for a run that looks for limits: another controller must know them.
+	Extra time.Duration `json:"extra_ns,omitempty"`
+	End   time.Time     `json:"end,omitzero"`
 }
 
 // Result is the end of a run.
@@ -97,11 +149,20 @@ type Result struct {
 	Why     []string      `json:"why,omitempty"`
 	Stopped string        `json:"stopped,omitempty"` // why it ended early
 	Best    *StageResult  `json:"best,omitempty"`    // the most messages with all goals met
-	Broke   *StageResult  `json:"broke,omitempty"`   // the wave that broke the backend
+	Broke   *StageResult  `json:"broke,omitempty"`   // the wave that broke the backend, or the stage in which it failed for good
 	Stages  []StageResult `json:"stages"`
+	Axes    []search.Axis `json:"axes,omitempty"`  // what a search for more than one limit has found
+	Signs   []Sign        `json:"signs,omitempty"` // what went wrong while the run went on, in order
 	Whole   []gate.Check  `json:"whole,omitempty"` // what no stage can show
 	Audit   *audit.Report `json:"audit,omitempty"`
 	Seconds float64       `json:"seconds"`
+}
+
+// Sign is something that ends a run, but not one with Options.GoOn.
+type Sign struct {
+	Elapsed float64 `json:"elapsed_s"`
+	Tool    bool    `json:"tool,omitempty"` // it is about the load tool, not the backend
+	What    string  `json:"what"`
 }
 
 type run struct {
@@ -120,6 +181,16 @@ type run struct {
 	urgent  string         // why the run must end now
 	undone  string         // what the plan has, but did not happen
 	trouble string         // a request of a worker that has just gone wrong
+	dead    string         // why the backend has failed for good
+	died    time.Duration  // since the start: when that began
+	signs   []Sign
+	borne   map[string]bool // the keys of signs
+	lost    map[int]bool    // workers without which the run goes on
+
+	// Only for a run that looks for limits.
+	quest   *quest
+	journal *journal
+	spot    spot // where another controller has stopped
 }
 
 // step is a stage that the workers know.
@@ -127,9 +198,10 @@ type step struct {
 	worker.Command
 
 	until time.Time // its end, or earlier if the run was stopped in it
+	held  string    // what is repaired while it is played
 }
 
-func newStep(c worker.Command) step { return step{c, c.Start.Add(c.Stage.Length())} }
+func newStep(c worker.Command) step { return step{Command: c, until: c.Start.Add(c.Stage.Length())} }
 
 // sent is how many messages it plans until a time.
 func (s step) sent(at time.Time) float64 {
@@ -160,6 +232,14 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if err := shape.Check(); err != nil {
 		return nil, err
 	}
+	looking := looks(t)
+	if looking {
+		if o.GoOn {
+			return nil, errors.New("a plan with phases decides by itself when to go on, so it cannot go on after everything")
+		}
+		shape.Daily = true // people behave as on a real day
+		o.Limits.TwoTicks = cmp.Or(o.Limits.TwoTicks, gate.TwoTicks)
+	}
 	if shape.Pairs+shape.Rooms > 0 && shape.Medias == 0 {
 		return nil, errors.New("the plan has calls, but there is no worker for media")
 	}
@@ -167,14 +247,51 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &run{Options: o, crew: newCrew(o.Site, o.Token), timeline: t, out: out}
+	r := newRun(o, t, out)
 	r.manifest = Manifest{
-		RunID: o.Site.RunID, Run: uint16(1 + rand.IntN(1<<12-1)), Profile: o.Site.Profile, Options: o.Site.Options, Version: o.Version, Go: runtime.Version(),
+		RunID: o.Site.RunID, Run: uint16(1 + rand.IntN(1<<12-1)), Profile: o.Site.Profile, Options: o.Site.Options, StorageMode: o.Site.StorageMode, Version: o.Version, Go: runtime.Version(),
 		Shape: shape, Timeline: t, Limits: o.Limits, Calls: o.Site.Calls, FirstNumber: rand.IntN(phone.Numbers/1000) * 1000,
 		Workers: o.Site.Ordered(), Agents: o.Site.Agents,
 	}
+	if looking {
+		r.quest = newQuest(o.searcher, r.menderFor(), shape, t.Peak())
+		r.manifest.End = o.End
+		if r.journal, _, _, err = openJournal(o.Dir); err != nil {
+			return nil, errors.Join(err, out.close())
+		}
+		r.journal.watch = o.watched
+		if err := r.lead(); err != nil {
+			return nil, errors.Join(err, r.journal.close(), out.close())
+		}
+	}
 	result, err := r.do(ctx)
-	return result, errors.Join(err, out.close())
+	return result, errors.Join(err, r.journal.close(), out.close())
+}
+
+func newRun(o Options, t plan.Timeline, out *output) *run {
+	if o.pace == (pace{}) {
+		o.pace = patient
+	}
+	r := &run{Options: o, crew: newCrew(o.Site, o.Token), timeline: t, out: out, borne: map[string]bool{}, lost: map[int]bool{}}
+	r.crew.silent = o.pace.silent
+	return r
+}
+
+// menderFor is the one that decides what to repair. The number of the run comes
+// first in the names of its orders: a machine does nothing for one that it knows.
+func (r *run) menderFor() mender {
+	if r.mender != nil {
+		return r.mender
+	}
+	return repair.New(fmt.Sprintf("%d-%s", r.manifest.Run, r.manifest.RunID))
+}
+
+// lead makes this controller the one that the workers listen to.
+func (r *run) lead() error {
+	for _, w := range r.crew.clients {
+		w.Generation = r.journal.generation
+	}
+	return r.journal.write(entry{Began: &began{r.journal.generation}}, true)
 }
 
 func (r *run) do(ctx context.Context) (*Result, error) {
@@ -192,6 +309,13 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		Run: r.manifest.Run, Shape: r.manifest.Shape, Gateways: r.Site.Gateways, Codes: r.Site.OTP,
 		FirstNumber: r.manifest.FirstNumber, PerSecond: r.Site.AccountsPerSecond, Calls: r.Site.Calls,
 	}
+	if r.quest != nil {
+		setup.Talk = talk.Daily(r.manifest.Shape.Seed)
+		r.out.whole(WorkloadFile, setup.Talk)
+		if r.Money != nil {
+			r.out.whole(PricesFile, r.Money)
+		}
+	}
 	say := sometimes(10*time.Second, func(step string, done, of int, trouble string) {
 		r.Log.Info("preparing", "step", step, "done", done, "of", of, "trouble", trouble)
 	})
@@ -199,14 +323,47 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		return nil, fmt.Errorf("prepare: %w", err)
 	}
 
-	r.start = time.Now().Add(startIn)
+	r.begin()
+	if over := r.start.Add(r.timeline.Length()).Sub(r.End); !r.End.IsZero() && over > 0 {
+		r.decide("the time ends before the plan", fmt.Sprintf("the last %v of it will be missing", over.Round(time.Second)))
+	}
+	return r.perform(ctx)
+}
+
+// begin fixes the first second of the traffic.
+func (r *run) begin() {
+	r.start = time.Now().Add(r.pace.start)
 	r.manifest.Start = r.start
+	if r.quest != nil && r.quest.searcher == nil { // a later controller has one already
+		r.manifest.Extra = r.extra()
+		r.quest.searcher = search.New(r.timeline, r.manifest.Extra)
+	}
 	r.out.whole(ManifestFile, r.manifest)
-	// From here on, everything must end in order, also when ctx is over.
+}
+
+// extra is how much longer than the plan the load may last: the end never moves.
+func (r *run) extra() time.Duration {
+	extra := r.Extra
+	if !r.End.IsZero() {
+		extra = min(extra, r.End.Sub(r.start)-r.timeline.Length())
+	}
+	return max(extra, 0).Truncate(time.Second)
+}
+
+// perform plays the run to its end. From here on, everything must end in order,
+// also when ctx is over.
+func (r *run) perform(ctx context.Context) (*Result, error) {
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	var polls sync.WaitGroup
-	stopped := r.play(ctx, work, &polls)
+	play := r.play
+	if r.quest != nil {
+		play = r.seek
+	}
+	stopped := play(ctx, work, &polls)
+	if r.quest != nil {
+		r.unload(stopped)
+	}
 	caughtUp := r.end(work)
 	cancel()
 	polls.Wait()
@@ -252,6 +409,9 @@ func (r *run) decide(what, why string) {
 
 // broken notes the first problem of the load tool. It ends the run.
 func (r *run) broken(why string) {
+	if r.isNews(func() bool { return r.fault == "" || r.urgent == "" }) {
+		_ = r.journal.write(entry{Known: &known{Fault: why}}, true) // it ends anyway
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.fault == "" {
@@ -264,10 +424,62 @@ func (r *run) broken(why string) {
 
 // must notes why the run has to end now.
 func (r *run) must(why string) {
+	if r.isNews(func() bool { return r.urgent == "" }) {
+		_ = r.journal.write(entry{Known: &known{Urgent: why}}, true)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.urgent == "" {
 		r.urgent = why
+	}
+}
+
+func (r *run) isNews(f func() bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return f()
+}
+
+// bear notes once for each key what a run with GoOn survives. It is false for
+// all other runs: they must end.
+func (r *run) bear(key, why string, tool bool) bool {
+	if !r.GoOn {
+		return false
+	}
+	if r.note(key, why, tool, r.elapsed()) {
+		r.decide("going on although something is wrong", why)
+	}
+	return true
+}
+
+// note adds a sign, if there is none with this key.
+func (r *run) note(key, why string, tool bool, at time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.borne[key] {
+		return false
+	}
+	r.borne[key] = true
+	r.signs = append(r.signs, Sign{at.Seconds(), tool, why})
+	return true
+}
+
+// lose goes on without a worker, but not without many. What it has written may
+// be missing in the audit, so the run is not valid as a whole.
+func (r *run) lose(i int, why string) {
+	if !r.bear("worker "+r.crew.names[i], why, true) {
+		r.broken(why)
+		return
+	}
+	r.mu.Lock()
+	r.lost[i] = true
+	if r.fault == "" {
+		r.fault = why
+	}
+	many := float64(len(r.lost)) > lostMost*float64(len(r.crew.names))
+	r.mu.Unlock()
+	if many {
+		r.must("too many workers are lost: " + why)
 	}
 }
 
@@ -312,7 +524,7 @@ func (r *run) play(ctx, work context.Context, polls *sync.WaitGroup) (stopped st
 		switch {
 		case why == "":
 			i = j
-		case r.GoOn && t[i].Wave == 0, t[i].Descent:
+		case r.GoOn, t[i].Descent:
 			r.decide("going on although a goal was missed", why)
 			i = j
 		default:
@@ -329,36 +541,131 @@ func (r *run) play(ctx, work context.Context, polls *sync.WaitGroup) (stopped st
 // place sends stages that follow the last one. It returns the number of the
 // first, and when they are over.
 func (r *run) place(ctx context.Context, stages []plan.Stage) (first int, end time.Time, err error) {
+	var late time.Duration
+	p := placing{}
 	r.mu.Lock()
+	if r.quest != nil {
+		p.Held = r.quest.held
+	}
 	first = len(r.placed)
-	for _, s := range stages {
-		if n := len(r.placed); n > 0 {
-			r.placed = append(r.placed, r.placed[n-1].after(s))
-		} else {
-			r.placed = append(r.placed, newStep(worker.Command{Stage: s, Start: r.start, Before: s.Level}))
+	for i, s := range stages {
+		n := len(r.placed)
+		if n == 0 {
+			x := newStep(worker.Command{Stage: s, Start: r.start, Before: s.Level})
+			x.held = p.Held
+			r.placed = append(r.placed, x)
+			continue
 		}
+		next := r.placed[n-1].after(s)
+		if now := time.Now(); i == 0 && next.Start.Before(now) {
+			// This machine stood still, or a lost worker took long to give up. The
+			// workers would write all messages since then at once.
+			late = now.Sub(next.Start)
+			at := r.moment(now.Add(stopIn))
+			if last := &r.placed[n-1]; r.quest != nil && shortened(*last) {
+				// The workers did not know yet that it ends early, so it has gone on.
+				last.until = earlier(at, last.Start.Add(last.Stage.Length()))
+				next = last.after(s)
+			}
+			next.Start = at
+			next = newStep(next.Command)
+		}
+		next.held = p.Held
+		r.placed = append(r.placed, next)
 	}
 	placed := slices.Clone(r.placed[first:])
+	if first > 0 {
+		p.Until = r.placed[first-1].until
+	}
 	r.mu.Unlock()
+	if err := r.intend(p, placed); err != nil {
+		return first, placed[len(placed)-1].until, err
+	}
+	if late > 0 {
+		r.decide("the next stage begins later", fmt.Sprintf("the controller is %v late", late.Round(time.Millisecond)))
+	}
 	return first, placed[len(placed)-1].until, r.send(ctx, placed)
 }
 
+// moment is the first whole second of the traffic from a time on. People who
+// behave as on a real day write at random moments of a second, so in such a run no
+// stage may begin inside of one.
+func (r *run) moment(at time.Time) time.Time {
+	if r.quest == nil {
+		return at
+	}
+	since := at.Sub(r.start)
+	if whole := since.Truncate(time.Second); whole < since {
+		return r.start.Add(whole + time.Second)
+	}
+	return at
+}
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// intend writes stages into the journal, before a worker is told about them.
+func (r *run) intend(p placing, stages []step) error {
+	for _, s := range stages {
+		p.Stages = append(p.Stages, s.Command)
+	}
+	return r.keep(entry{Placed: &p})
+}
+
 func (r *run) send(ctx context.Context, placed []step) error {
-	commands := make([]worker.Command, 0, len(placed))
 	for _, s := range placed {
-		commands = append(commands, s.Command)
 		r.out.line(StagesFile, Placed{s.Command, s.Start.Sub(r.start).Seconds()})
 		l := s.Stage.Level
 		r.decide("stage "+s.Stage.Name, fmt.Sprintf("from %s: %d users, %.4g messages/s, %d calls, %d group calls", s.Start.Sub(r.start).Round(time.Second), l.Users, l.Sends, l.PairCalls, l.GroupRooms))
 	}
-	return errors.Join(r.crew.each(ctx, func(ctx context.Context, _ int, w *worker.Client) error { return w.Follow(ctx, commands) })...)
+	return r.command(ctx, placed)
+}
+
+// command tells the workers. One that knows the stages already changes nothing.
+func (r *run) command(ctx context.Context, placed []step) error {
+	commands := make([]worker.Command, 0, len(placed))
+	for _, s := range placed {
+		commands = append(commands, s.Command)
+	}
+	errs := r.crew.each(ctx, func(ctx context.Context, _ int, w *worker.Client) error { return w.Follow(ctx, commands) })
+	if !r.GoOn {
+		err := errors.Join(errs...)
+		if err == nil {
+			r.jot(entry{Sent: &sent{placed[0].Index}})
+		}
+		return err
+	}
+	for i, err := range errs {
+		if err != nil {
+			r.lose(i, "worker "+err.Error())
+		}
+	}
+	return nil
 }
 
 // cut takes the load away at once.
 func (r *run) cut(ctx context.Context, why string) {
 	r.decide("the run is stopped", why)
-	at := time.Now().Add(stopIn)
+	_ = r.journal.write(entry{Halted: &halted{why}}, true) // the load must go in any case
 	r.mu.Lock()
+	last := r.trim(r.moment(time.Now().Add(stopIn)))
+	stop := last.after(plan.Stage{Name: "stop", Hold: r.pace.stop, Descent: true, Check: plan.CheckNone, Level: plan.Level{Users: 2, Senders: 2, Sends: plan.Probe}})
+	r.placed = append(r.placed, stop)
+	r.mu.Unlock()
+	_ = r.intend(placing{Until: last.until}, []step{stop})
+	if err := r.send(ctx, []step{stop}); err != nil {
+		r.broken(err.Error()) // the others have stopped
+	}
+	sleep(ctx, time.Until(stop.until))
+}
+
+// trim ends the last stage at a time, and forgets those that begin later. It
+// returns the stage. It needs mu.
+func (r *run) trim(at time.Time) step {
 	for len(r.placed) > 1 && !r.placed[len(r.placed)-1].Start.Before(at) {
 		r.placed = r.placed[:len(r.placed)-1]
 	}
@@ -369,42 +676,61 @@ func (r *run) cut(ctx context.Context, why string) {
 	if at.Before(last.until) {
 		last.until = at
 	}
-	stop := last.after(plan.Stage{Name: "stop", Hold: stopFor, Descent: true, Check: plan.CheckNone, Level: plan.Level{Users: 2, Senders: 2, Sends: plan.Probe}})
-	r.placed = append(r.placed, stop)
-	r.mu.Unlock()
-	if err := r.send(ctx, []step{stop}); err != nil {
-		r.broken(err.Error()) // the others have stopped
-	}
-	sleep(ctx, time.Until(stop.until))
+	return *last
 }
 
-const byHand = "stopped by hand"
+const (
+	byHand    = "stopped by hand"
+	outOfTime = "the time for the test is over"
+)
 
 // wait sleeps, but returns early when something is wrong.
 func (r *run) wait(ctx context.Context, until time.Time) string {
+	why, _ := r.waitOr(ctx, until, func() string { return "" })
+	return why
+}
+
+// waitOr is wait, but it also ends when the stage must end early.
+func (r *run) waitOr(ctx context.Context, until time.Time, early func() string) (stop, ended string) {
 	every := time.NewTicker(200 * time.Millisecond)
 	defer every.Stop()
 	for time.Now().Before(until) {
 		select {
 		case <-ctx.Done():
-			return byHand
+			return byHand, ""
 		case <-every.C:
 		}
 		if why := r.hurry(); why != "" {
-			return why
+			return why, ""
+		}
+		if why := early(); why != "" {
+			return "", why
+		}
+		if !r.End.IsZero() && time.Now().After(r.End) {
+			return outOfTime, ""
 		}
 	}
-	return r.hurry()
+	return r.hurry(), ""
 }
 
 // poll asks all workers for their state and their numbers once a second.
 func (r *run) poll(ctx context.Context) {
 	n := len(r.crew.clients)
 	next, heard, busy := make([]int, n), make([]time.Time, n), make([]time.Time, n)
+	away := make([]bool, n) // nobody waits for the windows of these
+	patience := r.pace.silent
+	if r.GoOn {
+		patience *= 3
+	}
 	for i := range n {
 		heard[i] = time.Now()
 	}
-	pending := map[int]*waiting{}
+	r.mu.Lock()
+	pending, done := map[int]*stats.Window{}, len(r.windows) // another controller can have got the first ones
+	r.mu.Unlock()
+	for i := range next {
+		next[i] = done
+	}
 	every := time.NewTicker(pollEvery)
 	defer every.Stop()
 	for {
@@ -415,6 +741,7 @@ func (r *run) poll(ctx context.Context) {
 		}
 		var g sync.WaitGroup
 		var mu sync.Mutex
+		began := time.Now()
 		for i, w := range r.crew.clients {
 			g.Go(func() {
 				ctx, cancel := context.WithTimeout(ctx, pollLimit)
@@ -427,39 +754,44 @@ func (r *run) poll(ctx context.Context) {
 				mu.Lock()
 				defer mu.Unlock()
 				if err != nil {
-					if quiet := time.Since(heard[i]); quiet > silentMost && ctx.Err() == nil || quiet > silentMost+pollLimit {
-						r.broken(fmt.Sprintf("worker %s is silent", r.crew.names[i]))
+					if time.Since(began) > 2*pollLimit { // no request takes so long: this process has stood still
+						heard[i] = time.Now()
+						return
+					}
+					if quiet := time.Since(heard[i]); quiet > patience && ctx.Err() == nil || quiet > patience+pollLimit {
+						away[i] = true
+						r.lose(i, fmt.Sprintf("worker %s is silent", r.crew.names[i]))
 					}
 					return
 				}
-				heard[i] = time.Now()
+				heard[i], away[i] = time.Now(), belongs(s, r.manifest.Run) != nil
 				r.health(i, s, &busy[i])
 				for _, x := range windows {
 					next[i] = x.Index + 1
+					if x.Index < done {
+						continue // it was away for too long
+					}
 					if pending[x.Index] == nil {
-						pending[x.Index] = &waiting{}
+						pending[x.Index] = &stats.Window{}
 					}
 					pending[x.Index].Merge(x)
-					pending[x.Index].from++
 				}
 			})
 		}
 		g.Wait()
-		r.mu.Lock()
-		done := len(r.windows)
-		r.mu.Unlock()
-		for ; pending[done] != nil && pending[done].from == n; done++ {
-			r.window(pending[done].Window)
+		complete := func(index int) bool {
+			for i := range n {
+				if !away[i] && next[i] <= index {
+					return false
+				}
+			}
+			return pending[index] != nil
+		}
+		for ; complete(done); done++ {
+			r.window(*pending[done])
 			delete(pending, done)
 		}
 	}
-}
-
-// waiting is a window that not all workers have finished.
-type waiting struct {
-	stats.Window
-
-	from int
 }
 
 func (r *run) health(i int, s worker.Status, busy *time.Time) {
@@ -471,17 +803,21 @@ func (r *run) health(i int, s worker.Status, busy *time.Time) {
 	}
 	switch gone := belongs(s, r.manifest.Run); {
 	case gone != nil:
-		r.broken(fmt.Sprintf("worker %s: %v", name, gone))
+		r.lose(i, fmt.Sprintf("worker %s: %v", name, gone))
 	case s.Error != "":
-		r.broken(fmt.Sprintf("worker %s: %s", name, s.Error))
+		r.lose(i, fmt.Sprintf("worker %s: %s", name, s.Error))
 	case s.Halted != "":
-		r.broken(fmt.Sprintf("worker %s has stopped writing: %s", name, s.Halted))
+		r.lose(i, fmt.Sprintf("worker %s has stopped writing: %s", name, s.Halted))
 	case s.CPU < busyMost:
 		*busy = time.Time{}
 	case busy.IsZero():
 		*busy = time.Now()
+	case time.Since(*busy) > busyFor && r.quest != nil:
+		r.mark(r.elapsed(), mark{key: "busy " + name, health: search.Invalid, ceiling: search.Tool, why: fmt.Sprintf("worker %s is too busy: %.0f%% of its processors", name, 100*s.CPU)})
 	case time.Since(*busy) > busyFor:
-		r.broken(fmt.Sprintf("worker %s is too busy: %.0f%% of its processors", name, 100*s.CPU))
+		if why := fmt.Sprintf("worker %s is too busy: %.0f%% of its processors", name, 100*s.CPU); !r.bear("busy "+name, why, true) {
+			r.broken(why)
+		}
 	}
 	if len(s.Problems) > 0 {
 		var list []string
@@ -489,45 +825,88 @@ func (r *run) health(i int, s worker.Status, busy *time.Time) {
 			list = append(list, fmt.Sprintf("%s (%d)", what, n))
 		}
 		slices.Sort(list)
-		r.must("the backend breaks the contract: " + strings.Join(list, ", "))
+		if why := "the backend breaks the contract: " + strings.Join(list, ", "); r.quest != nil {
+			r.critical(r.elapsed(), search.Goal, why)
+		} else if !r.bear("contract", why, false) {
+			r.must(why)
+		}
 	}
 }
 
 // window takes ten complete seconds.
 func (r *run) window(w stats.Window) {
-	from, to := time.Duration(w.Index)*stats.Width, time.Duration(w.Index+1)*stats.Width
 	r.mu.Lock()
 	r.windows = append(r.windows, w)
 	n := len(r.windows)
-	stage, want := r.stageAt(from).Stage.Name, r.levelAt(to)
 	trouble := r.trouble
 	r.trouble = ""
 	r.mu.Unlock()
 	r.out.line(WindowsFile, w)
-	l := line(w, stage, want, r.planned(from, to))
+	l := r.brief(w)
 	r.out.line(RunFile, l)
 	r.Log.Info("ten seconds", "at_s", int(l.Elapsed), "stage", l.Stage, "users", l.Users, "send_rps", l.SendRPS, "copies_rps", l.CopiesRPS,
 		"ack_p99_ms", l.AckP99, "failure_pct", l.FailurePct, "calls", l.AudioCalls+l.VideoCalls+l.GroupPeople, "trouble", trouble)
 
+	if r.quest != nil {
+		r.inspect(w)
+		return
+	}
 	if why := gate.Breach([]stats.Window{w}); why != "" {
-		r.must(why)
+		if what, _, _ := strings.Cut(why, " ("); !r.bear(what, why, false) {
+			r.must(why)
+		}
 	}
 	// Two bad minutes in a row end the run. Waves and bursts have rules of
 	// their own.
 	if n%minute != 0 || n < 2*minute {
 		return
 	}
+	if r.GoOn {
+		r.failed(n)
+	}
 	r.mu.Lock()
 	last := slices.Clone(r.windows[n-2*minute:])
 	usual := !slices.ContainsFunc(last, func(w stats.Window) bool { return !r.usual(w) })
 	r.mu.Unlock()
 	if first, second := gate.Trouble(last[:minute]), gate.Trouble(last[minute:]); usual && first != "" && second != "" {
-		if r.GoOn {
-			r.decide("two bad minutes", second)
+		if why := "two bad minutes: " + second; !r.bear("two bad minutes", why, false) {
+			r.must(why)
+		}
+	}
+}
+
+// brief is the line of a window for the charts.
+func (r *run) brief(w stats.Window) Line {
+	from, to := time.Duration(w.Index)*stats.Width, time.Duration(w.Index+1)*stats.Width
+	r.mu.Lock()
+	stage, want := r.stageAt(from).Stage.Name, r.levelAt(to)
+	r.mu.Unlock()
+	return line(w, stage, want, r.planned(from, to))
+}
+
+// failed ends a run with GoOn when the backend does not come back: also between
+// the waves, it confirms less than half of the messages.
+func (r *run) failed(n int) {
+	if n < deadAfter*minute {
+		return
+	}
+	r.mu.Lock()
+	last := slices.Clone(r.windows[n-deadAfter*minute:])
+	r.mu.Unlock()
+	for m := range slices.Chunk(last, minute) {
+		if gate.Works(m) {
 			return
 		}
-		r.must("two bad minutes: " + second)
 	}
+	why := fmt.Sprintf("the backend has failed: for %d minutes it has confirmed less than half of the messages", deadAfter)
+	r.mu.Lock()
+	if r.dead == "" {
+		// The middle of the first of these minutes: the stage that broke the backend
+		// can have begun in it. The plan has gone on to more load since then.
+		r.dead, r.died = why, time.Duration(n-deadAfter*minute)*stats.Width+time.Minute/2
+	}
+	r.mu.Unlock()
+	r.must(why)
 }
 
 // stageAt is the stage at a time since the start. It needs mu.
@@ -551,11 +930,17 @@ func (r *run) levelAt(at time.Duration) plan.Level {
 func (r *run) usual(w stats.Window) bool {
 	from := time.Duration(w.Index) * stats.Width
 	for _, at := range []time.Duration{from, from + stats.Width - time.Millisecond} {
-		if s := r.stageAt(at).Stage; s.Wave > 0 || s.Check != plan.CheckHold || s.Drill != plan.NoDrill {
+		if s := r.stageAt(at).Stage; !steady(s) || overloads(s) {
 			return false
 		}
 	}
 	return true
+}
+
+// steady reports whether a stage has a load that the backend must bear from the
+// first second to the last.
+func steady(s plan.Stage) bool {
+	return s.Wave == 0 && s.Check == plan.CheckHold && s.Drill == plan.NoDrill
 }
 
 // planned is how many messages the plan has between two times since the start.
@@ -572,7 +957,7 @@ func (r *run) alarms(ctx context.Context) {
 	if r.Watch == nil {
 		return
 	}
-	every := time.NewTicker(alarmEvery)
+	every := time.NewTicker(r.pace.alarm)
 	defer every.Stop()
 	heard := time.Now()
 	for {
@@ -585,11 +970,20 @@ func (r *run) alarms(ctx context.Context) {
 		switch {
 		case err == nil:
 			heard = time.Now()
-			if why != "" {
-				r.must(why)
+			if why == "" {
+				continue
 			}
-		case time.Since(heard) > 3*silentMost && ctx.Err() == nil:
-			r.broken("the monitor is silent, so nobody watches the backend")
+			if !r.GoOn {
+				r.must(why)
+				continue
+			}
+			for _, one := range strings.Split(why, "; ") {
+				r.bear(one, one, false)
+			}
+		case time.Since(heard) > 3*r.pace.silent && ctx.Err() == nil:
+			if why := "the monitor is silent, so nobody watches the backend"; !r.bear("monitor", why, true) {
+				r.broken(why)
+			}
 		}
 	}
 }
@@ -645,11 +1039,17 @@ func (r *run) look(first int) string {
 		case Missed, string(gate.Broken):
 			why = append(why, s.Name+": "+s.Why)
 		case Useless:
-			r.broken(s.Name + ": " + s.Why)
+			if why := s.Name + ": " + s.Why; !r.bear(useless(s), why, true) {
+				r.broken(why)
+			}
 		}
 	}
 	return strings.Join(why, "; ")
 }
+
+// useless is the key of a sign: a stage is judged up to three times, each time
+// with more windows and so with other numbers.
+func useless(s StageResult) string { return fmt.Sprintf("stage %d", s.Index) }
 
 // groups are the stages that are judged together: those of a wave. All others
 // are alone.
@@ -670,6 +1070,9 @@ func (r *run) groups() (all [][]step) {
 func (r *run) score(g []step) StageResult {
 	first, last := g[0], g[len(g)-1]
 	begin, end := first.Start.Sub(r.start), last.until.Sub(r.start)
+	if first.Stage.Phase != plan.NoPhase {
+		return r.grade(last).StageResult
+	}
 	s := StageResult{Name: first.Stage.Name, Index: first.Index, Wave: first.Stage.Wave, Level: first.Stage.Level, From: begin.Seconds(), To: end.Seconds(), Verdict: Watched}
 	if s.Wave > 0 {
 		r.wave(&s, begin, last, end)
@@ -695,18 +1098,24 @@ func (r *run) score(g []step) StageResult {
 		Level: s.Level, Messages: r.planned(time.Duration(windows[0].Index)*stats.Width, time.Duration(windows[len(windows)-1].Index+1)*stats.Width),
 		Cohorts: fleet.Cohorts(s.Level.PairCalls, s.Level.GroupRooms, r.Site.Calls.Relay != calls.NoRelay, r.Site.Calls.Video),
 	}
-	s.Checks, s.Verdict = gate.Judge(windows, want, r.Limits), Met
-	var why []string
-	for _, c := range gate.Failed(s.Checks) {
-		if c.Tool {
-			s.Verdict, s.Why = Useless, c.String()
-			return s
-		}
-		s.Verdict = Missed
-		why = append(why, c.String())
-	}
-	s.Why = strings.Join(why, ", ")
+	s.Checks = gate.Judge(windows, want, r.Limits)
+	s.Verdict, s.Why = sumUp(s.Checks)
 	return s
+}
+
+// sumUp makes one verdict of all checks.
+func sumUp(checks []gate.Check) (verdict, why string) {
+	var list []string
+	for _, c := range gate.Failed(checks) {
+		if c.Tool {
+			return Useless, c.String()
+		}
+		list = append(list, c.String())
+	}
+	if len(list) > 0 {
+		return Missed, strings.Join(list, ", ")
+	}
+	return Met, ""
 }
 
 // wave judges a wave together with its calm, which is the last stage.
@@ -745,23 +1154,24 @@ func (r *run) blame() string {
 }
 
 // end waits for the last answers, lets everybody catch up and closes the
-// evidence. It reports whether everybody has caught up.
+// evidence. It reports whether everybody who was away has tried to catch up. Who
+// could not is in the evidence.
 func (r *run) end(ctx context.Context) (caughtUp bool) {
 	r.decide("the last answers", "")
-	r.last(ctx, "drain", worker.Drained, drainMost+spare, func(ctx context.Context, _ int, w *worker.Client) error { return w.Drain(ctx, drainMost) })
+	r.last(ctx, drained, worker.Drained, drainMost+spare, func(ctx context.Context, _ int, w *worker.Client) error { return w.Drain(ctx, drainMost) })
 	r.mu.Lock()
 	fault := r.fault
 	r.mu.Unlock()
-	if fault != "" {
+	if fault != "" && !r.GoOn {
 		r.decide("nobody catches up", "the run is not valid anyway")
 	} else {
 		r.backlog(ctx)
 		r.decide("everybody who was away catches up", "")
 		paces := r.crew.paces(r.manifest.Shape, r.Site.CatchUpPerSecond)
-		missing, ok := r.last(ctx, "catch up", worker.CaughtUp, catchUpMost+spare, func(ctx context.Context, i int, w *worker.Client) error {
+		missing, ok := r.last(ctx, caught, worker.CaughtUp, catchUpMost+spare, func(ctx context.Context, i int, w *worker.Client) error {
 			return w.CatchUp(ctx, paces[i], catchUpMost)
 		})
-		if caughtUp = ok && missing == 0; missing > 0 {
+		if caughtUp = ok; missing > 0 {
 			r.decide("not everybody has caught up", fmt.Sprintf("%d users are missing", missing))
 		}
 	}
@@ -773,39 +1183,53 @@ func (r *run) end(ctx context.Context) (caughtUp bool) {
 // last does one of the last steps with all workers. One that fails does not stop
 // the others: what they know can show why. It returns how much was not done.
 func (r *run) last(ctx context.Context, name string, state worker.State, limit time.Duration, do action) (missing int, ok bool) {
+	if before, known := r.spot.done[name]; known {
+		return before.Missing, before.OK
+	}
 	errs := r.crew.each(ctx, do)
-	done, of := r.crew.await(ctx, goal{state: state, run: r.manifest.Run, limit: limit}, errs, false)
+	n, of := r.crew.await(ctx, goal{state: state, run: r.manifest.Run, limit: limit}, errs, false)
+	missing, ok = of-n, true
 	if err := errors.Join(errs...); err != nil {
 		r.broken(name + ": " + err.Error())
-		return of - done, false
+		ok = false
 	}
-	return of - done, true
+	r.jot(entry{Done: &done{name, missing, ok}})
+	return missing, ok
 }
 
 // backlog waits until the backend has delivered what it has taken.
 func (r *run) backlog(ctx context.Context) {
 	if r.Watch == nil {
-		sleep(ctx, startIn)
+		sleep(ctx, r.pace.start)
 		return
 	}
 	end, zeros := time.Now().Add(backlogMost), 0
+	var unknown error
 	for time.Now().Before(end) && zeros < 3 {
-		if n, err := r.Watch.Backlog(ctx); err != nil || n > 0 {
+		n, err := r.Watch.Backlog(ctx)
+		if unknown = err; err != nil || n > 0 {
 			zeros = 0
 		} else {
 			zeros++
 		}
-		sleep(ctx, alarmEvery)
+		sleep(ctx, r.pace.alarm)
 	}
-	if zeros < 3 {
-		r.decide("the backend still has work waiting", "")
+	switch why := fmt.Sprintf("the backend still has work waiting %v after the load: copies that are missing can be in it", backlogMost); {
+	case zeros == 3:
+	case unknown != nil:
+		r.decide("nobody knows whether the backend still has work waiting", unknown.Error())
+	case !r.bear("waiting", why, false):
+		r.decide(why, "")
 	}
 }
 
 // judge collects the evidence and says how the run went.
 func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result, error) {
+	if r.quest != nil {
+		r.tell() // with the last windows
+	}
 	r.mu.Lock()
-	fault, urgent, undone := r.fault, r.urgent, r.undone
+	fault, urgent, undone, dead, died := r.fault, r.urgent, r.undone, r.dead, r.died
 	r.mu.Unlock()
 	res := &Result{RunID: r.manifest.RunID, Verdict: audit.Pass, Stopped: stopped, Seconds: r.elapsed().Seconds()}
 	fail := func(why string) {
@@ -814,19 +1238,32 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 			res.Verdict = audit.Fail
 		}
 	}
-	for _, g := range r.groups() {
-		s := r.score(g)
-		res.Stages = append(res.Stages, s)
+	groups := r.groups()
+	for _, g := range groups {
+		res.Stages = append(res.Stages, r.score(g))
+	}
+	for i, g := range groups {
+		s, stage := res.Stages[i], g[len(g)-1].Stage
+		if sought(stage, s) || overcome(stage, s, res.Stages[i+1:]) || g[len(g)-1].held != "" && s.Verdict != Met {
+			continue // it is an answer, or something was being repaired: no failure
+		}
 		switch s.Verdict {
 		case Met, string(gate.Fine):
+			if stage.Phase != plan.NoPhase && stage.Hold == 0 {
+				continue // nobody has held it
+			}
 			if b := res.Best; b == nil || s.Level.Sends >= b.Level.Sends && s.Level.Users >= b.Level.Users {
 				res.Best = &s
 			}
 		case Missed:
 			fail(s.Name + ": " + s.Why)
 		case Useless:
-			if fault == "" {
-				fault = s.Name + ": " + s.Why
+			if why := s.Name + ": " + s.Why; r.quest != nil {
+				fail(why) // the other stages still say something
+			} else if r.GoOn {
+				r.note(useless(s), why, true, time.Duration(s.To*float64(time.Second)))
+			} else if fault == "" {
+				fault = why
 			}
 		case string(gate.Broken):
 			if res.Broke == nil {
@@ -834,7 +1271,25 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 			}
 		}
 	}
-	for _, why := range []string{urgent, undone} {
+	if r.quest != nil && (res.Best == nil || res.Best.Level.Users <= 2) {
+		fail("no load with more than the first two users was healthy")
+	}
+	r.mu.Lock()
+	if s := stageOf(res.Stages, died); dead != "" && s != nil { // this counts more than a wave after which it went on
+		broke := *s
+		broke.Why, broke.Level = dead, r.levelAt(died)
+		res.Broke = &broke
+	}
+	res.Signs = slices.Clone(r.signs)
+	r.mu.Unlock()
+	slices.SortStableFunc(res.Signs, func(a, b Sign) int { return cmp.Compare(a.Elapsed, b.Elapsed) })
+	for _, tool := range []bool{false, true} {
+		who := map[bool]string{false: "the backend", true: "the load tool"}[tool]
+		if i := slices.IndexFunc(res.Signs, func(s Sign) bool { return s.Tool == tool }); i >= 0 {
+			fail(fmt.Sprintf("first problem of %s, after %.0f s: %s", who, res.Signs[i].Elapsed, res.Signs[i].What))
+		}
+	}
+	for _, why := range []string{urgent, undone, r.lame()} {
 		if why != "" && why != fault {
 			fail(why)
 		}
@@ -864,6 +1319,9 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 			fault = "the evidence is not complete"
 		}
 	}
+	if r.quest != nil {
+		res.Axes = r.quest.searcher.Axes()
+	}
 	res.Whole = r.whole(unsent)
 	for _, c := range gate.Failed(res.Whole) {
 		fail(c.String())
@@ -875,6 +1333,16 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 	r.decide("the run is "+string(res.Verdict), strings.Join(res.Why, "; "))
 	r.out.whole(ResultFile, res)
 	return res, nil
+}
+
+// stageOf is the stage, or the wave, at a time since the start.
+func stageOf(stages []StageResult, at time.Duration) *StageResult {
+	for i, s := range slices.Backward(stages) {
+		if s.From <= at.Seconds() {
+			return &stages[i]
+		}
+	}
+	return nil
 }
 
 // whole judges the run as one.
@@ -891,7 +1359,7 @@ func (r *run) whole(unsent int64) []gate.Check {
 		}
 	}
 	for _, s := range r.placed {
-		all.Waves = all.Waves || s.Stage.Wave > 0
+		all.Waves = all.Waves || s.Stage.Wave > 0 || overloads(s.Stage)
 	}
 	return gate.Whole(all)
 }
@@ -906,6 +1374,11 @@ func Rescue(ctx context.Context, s *site.Site, token access.Token, dir string) (
 	}
 	res := &Result{RunID: m.RunID, Verdict: audit.Invalid, Why: []string{"the controller has ended before the run"}}
 	c := newCrew(s, token)
+	j, err := fence(c, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = j.close() }()
 	errs := c.each(ctx, func(ctx context.Context, _ int, w *worker.Client) error { return w.Finish(ctx) })
 	c.await(ctx, goal{state: worker.Finished, run: m.Run, limit: finishMost}, errs, false)
 	if err := os.MkdirAll(filepath.Join(dir, EvidenceDir), 0o700); err != nil {

@@ -37,6 +37,15 @@ const (
 	LoggedOut = "logged_out"
 	Problems  = "problems" // the backend broke the contract
 
+	// Resting is no counter but a state: phones that are away for a few seconds
+	// because the tool itself wants it.
+	Resting = "resting"
+
+	CopiesDue = "copies_due" // copies that the written messages must have
+	AwayDue   = "away_due"   // those of them for people who are away at that time
+	Fetched   = "fetched"    // copies that people who are mostly away got when they came online
+	FetchTime = "fetch_us"   // how long that took, in microseconds: the sum of all these people
+
 	Behind   = "behind"    // planned until written: how late the tool itself is
 	Lag      = "lag"       // planned until first sent
 	Tick     = "tick"      // first sent until the single tick
@@ -70,11 +79,18 @@ type World struct {
 	Stats   *stats.Recorder
 	Log     *evidence.Writer
 	OnCall  func(p *Phone, f app.Frame) // for call frames that are no answers; it must not block
-	Dials   chan struct{}               // as many as may connect at the same time; nil for no limit
+	// OnMessage is for each message of somebody else that a phone gets for the first
+	// time. The phone holds its lock, so it must not block or use the phone.
+	OnMessage func(p *Phone, a Arrival)
+	// Daily says that the run imitates a day: people read, answer and react in their
+	// own time, and the evidence says what each message holds.
+	Daily bool
+	Dials chan struct{} // as many as may connect at the same time; nil for no limit
 
-	stage  atomic.Uint32
-	users  []uuid.UUID
-	groups []uuid.UUID
+	stage   atomic.Uint32
+	resting atomic.Int64 // phones that wait after a Cut
+	users   []uuid.UUID
+	groups  []uuid.UUID
 
 	numbers map[uuid.UUID]fleet.User
 	indexes map[uuid.UUID]fleet.Group
@@ -116,6 +132,10 @@ func (w *World) UserOf(id string) (fleet.User, bool) {
 
 // SetStage says which stage new records belong to.
 func (w *World) SetStage(i int) { w.stage.Store(uint32(i)) }
+
+// Resting is how many phones have been cut off by the tool, and wait until they may
+// connect again.
+func (w *World) Resting() int { return int(w.resting.Load()) }
 
 // problem counts something that the contract does not allow. The texts must
 // come from a short list, because they become keys.

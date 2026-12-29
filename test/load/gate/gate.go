@@ -28,7 +28,14 @@ type Limits struct {
 	Loss      float64       `json:"loss"`       // p95 of the share of lost packets
 	Jitter    time.Duration `json:"jitter"`     // p95
 	Lag       time.Duration `json:"lag"`        // p99 from the plan until a message is written, and until it is sent
+	// TwoTicks is the p99 until the sender sees that a message has arrived. Zero:
+	// there is no such goal.
+	TwoTicks time.Duration `json:"two_ticks,omitempty"`
 }
+
+// TwoTicks is the goal for the double tick in a run that looks for more than one
+// limit.
+const TwoTicks = 2 * time.Second
 
 // Goals are the limits of the agreed plan.
 var Goals = Limits{
@@ -105,6 +112,7 @@ const (
 	onTime       = 0.999 // the share of the plan that the tool itself must do
 	mediaArrives = 0.9   // of what the other side sends, while a call is held
 	mostOverdue  = 0.001 // of all copies
+	fewCalls     = 200   // with fewer, a single one is more than the goals allow
 )
 
 // Judge compares the windows of a hold with the goals.
@@ -132,27 +140,12 @@ func Judge(windows []stats.Window, want Want, l Limits) []Check {
 
 	online := 0.0
 	for _, w := range windows {
-		online += float64(w.Gauges["online"]) / float64(len(windows))
+		online += float64(present(w)) / float64(len(windows))
 	}
 	add(least("users online", ratio(online, float64(want.Level.Users)), l.Reached*percent, "%"))
 	add(least("messages sent", ratio(float64(sent)+1, want.Messages), l.Reached*percent, "%"))
 
-	missed := float64(sent - Sum(windows, phone.FirstTry))
-	if missed <= 1 && sent < 1000 { // one of few says nothing
-		missed = 0
-	}
-	add(least("confirmed on the first try", percent*(1-missed/max(float64(sent), 1)), l.FirstTry*percent, "%"))
-	for _, t := range []struct {
-		name, key string
-		limit     time.Duration
-	}{
-		{"single tick", phone.Tick, l.Tick}, {"direct message", phone.Direct, l.Direct},
-		{"group message", phone.InGroup, l.Group}, {"message in a huge group", phone.InHuge, l.Group},
-	} {
-		if d := Times(windows, t.key); d.N() > 0 {
-			add(slow(t.name, d, 0.99, t.limit))
-		}
-	}
+	checks = append(checks, judgeMessages(windows, l)...)
 	for _, name := range []string{phone.Gaps, phone.Unknown, phone.Problems, phone.Refused, phone.LoggedOut} {
 		add(most(name, float64(Sum(windows, name)), 0, ""))
 	}
@@ -170,6 +163,34 @@ func Judge(windows []stats.Window, want Want, l Limits) []Check {
 	return checks
 }
 
+// judgeMessages looks at the messages that were sent: at their first tries and at
+// their times.
+func judgeMessages(windows []stats.Window, l Limits) []Check {
+	sent := Sum(windows, phone.Sent)
+	missed := float64(sent - Sum(windows, phone.FirstTry))
+	if missed <= 1 && sent < 1000 { // one of few says nothing
+		missed = 0
+	}
+	checks := []Check{least("confirmed on the first try", percent*(1-missed/max(float64(sent), 1)), l.FirstTry*percent, "%")}
+	for _, t := range []struct {
+		name, key string
+		limit     time.Duration
+	}{
+		{"single tick", phone.Tick, l.Tick}, {"direct message", phone.Direct, l.Direct},
+		{"group message", phone.InGroup, l.Group}, {"message in a huge group", phone.InHuge, l.Group},
+		{"double tick", phone.TwoTicks, l.TwoTicks},
+	} {
+		if d := Times(windows, t.key); t.limit > 0 && d.N() > 0 {
+			checks = append(checks, slow(t.name, d, 0.99, t.limit))
+		}
+	}
+	return checks
+}
+
+// present is how many phones are where the plan wants them: online, or away for a
+// few seconds because the tool itself has cut them off or changes a guest.
+func present(w stats.Window) int64 { return w.Gauges["online"] + w.Gauges[phone.Resting] }
+
 func ratio(value, want float64) float64 {
 	if want <= 0 {
 		return percent
@@ -184,9 +205,16 @@ func judgeCalls(windows []stats.Window, k fleet.Cohort, want int, l Limits) []Ch
 	key := func(what string) string { return what + "_" + string(k) }
 	talked := Sum(windows, key("call_active_ms"))
 	held := talked + Sum(windows, key("call_change_ms"))
-	active := float64(held) / float64(int64(len(windows))*stats.Width.Milliseconds())
+	length := time.Duration(len(windows)) * stats.Width
+	active := float64(held) / float64(length.Milliseconds())
+	// The way to the next call counts when that has sound. At the end of the windows
+	// one can still be on this way, as long as the goals allow it.
+	reached := min(l.Reached, 1-float64(calls.Pause+l.CallSetup)/float64(time.Duration(want)*length))
 	ok, failed, dropped := Sum(windows, key("call_ok")), Sum(windows, key("call_failed")), Sum(windows, key("call_dropped"))
-	checks := []Check{least(name("calls active"), ratio(active, float64(want)), l.Reached*percent, "%")}
+	if ok+failed < fewCalls { // one of few says nothing
+		failed, dropped = max(failed-1, 0), max(dropped-1, 0)
+	}
+	checks := []Check{least(name("calls active"), ratio(active, float64(want)), reached*percent, "%")}
 	if ok+failed > 0 {
 		checks = append(checks, least(name("calls set up"), percent*float64(ok)/float64(ok+failed), l.CallsOK*percent, "%"))
 	}
@@ -225,9 +253,13 @@ func Whole(r Run) []Check {
 	}
 	for _, k := range r.Pair {
 		sum := func(what string) float64 { return float64(Sum(r.Usual, what+"_"+string(k))) }
+		good, wrong := sum("call_ok"), sum("call_failed")+sum("call_dropped")
+		if all := good + wrong; all >= fewCalls && wrong <= all*(1-Goals.CallsOK+Goals.CallDrops) {
+			wrong = 0 // the goals allow it, and each hold was judged alone
+		}
 		checks = append(checks,
-			least(string(k)+" calls that were good", sum("call_ok"), 1, ""),
-			most(string(k)+" calls that went wrong", sum("call_failed")+sum("call_dropped"), 0, ""))
+			least(string(k)+" calls that were good", good, 1, ""),
+			most(string(k)+" calls that went wrong", wrong, 0, ""))
 	}
 	if copies := Sum(r.All, phone.Copies); copies > 0 && !r.Waves {
 		// Nobody waits for these copies, so no hold is worse for them.
@@ -268,10 +300,25 @@ func Trouble(minute []stats.Window) string {
 	return ""
 }
 
+// Works reports whether the backend has confirmed at least half of the messages
+// of a minute, no matter how late.
+func Works(minute []stats.Window) bool {
+	due := Sum(minute, phone.Due)
+	return due < 20 || 2*Sum(minute, phone.Confirmed) >= due
+}
+
 // Breach says what must never happen, not even once, or "".
 func Breach(windows []stats.Window) string {
+	if n := Sum(windows, phone.Gaps); n > 0 {
+		return fmt.Sprintf("messages are missing for more than 15 seconds (%d)", n)
+	}
+	return Wrong(windows)
+}
+
+// Wrong is Breach without the messages that are missing: those can still come,
+// and only the audit knows whether they did.
+func Wrong(windows []stats.Window) string {
 	for _, c := range []struct{ name, text string }{
-		{phone.Gaps, "messages are missing for more than 15 seconds"},
 		{phone.Unknown, "messages arrived that nobody has written"},
 		{phone.Problems, "answers of the backend break the contract"},
 		{phone.LoggedOut, "users were logged out"},
@@ -303,14 +350,14 @@ func Wave(wave, calm []stats.Window, peak, users int, l Limits) (Verdict, string
 		return Broken, "it has not recovered in the calm: " + why
 	}
 	if n := len(calm); n > 0 {
-		if online := calm[n-1].Gauges["online"]; float64(online) < 0.95*float64(users) {
+		if online := present(calm[n-1]); float64(online) < 0.95*float64(users) {
 			return Broken, fmt.Sprintf("it has not recovered in the calm: %d of %d users are online", online, users)
 		}
 	}
 	share, _ := Missed(wave)
 	online := int64(0)
 	for _, w := range wave {
-		online = max(online, w.Gauges["online"])
+		online = max(online, present(w))
 	}
 	tick := Times(wave, phone.Tick).Millis(0.99)
 	switch {

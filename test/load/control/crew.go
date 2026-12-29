@@ -33,10 +33,11 @@ const (
 type crew struct {
 	names   []string
 	clients []*worker.Client
+	silent  time.Duration // who says nothing for so long is lost
 }
 
 func newCrew(s *site.Site, token access.Token) *crew {
-	c := &crew{}
+	c := &crew{silent: silentMost}
 	for _, w := range s.Ordered() {
 		c.names = append(c.names, w.ID)
 		c.clients = append(c.clients, worker.NewClient(w.URL, token))
@@ -50,7 +51,7 @@ type action func(ctx context.Context, i int, w *worker.Client) error
 // tell asks one worker. If nothing comes back, it asks again: all commands can be
 // repeated.
 func (c *crew) tell(ctx context.Context, i int, do action) error {
-	end := time.Now().Add(silentMost)
+	end := time.Now().Add(c.silent)
 	for wait := againIn; ; wait = min(2*wait, pollLimit) {
 		err := do(ctx, i, c.clients[i])
 		if err == nil {
@@ -182,7 +183,7 @@ func (c *crew) await(ctx context.Context, g goal, errs []error, together bool) (
 					trouble = c.names[i] + ": " + a.Trouble
 				}
 				there, err = g.reached(a.Status)
-			} else if time.Since(heard[i]) < silentMost {
+			} else if time.Since(heard[i]) < c.silent {
 				err = nil
 			}
 			if err != nil {
@@ -341,15 +342,30 @@ func (c *crew) groups(ctx context.Context, shape fleet.Shape) ([]uuid.UUID, erro
 	return groups, nil
 }
 
+const copies = 5 // tries for the evidence of a worker
+
 // collect copies the evidence of all workers into a folder. What cannot be had
 // is missing.
 func (c *crew) collect(ctx context.Context, dir string) ([]evidence.Summary, error) {
-	summaries := make([]evidence.Summary, len(c.clients))
-	errs := c.each(ctx, func(ctx context.Context, i int, w *worker.Client) (err error) {
-		if summaries[i], err = w.Summary(ctx); err != nil {
+	found := make([]*evidence.Summary, len(c.clients))
+	errs := c.each(ctx, func(ctx context.Context, i int, w *worker.Client) error {
+		s, err := w.Summary(ctx)
+		if err != nil {
 			return err
 		}
-		return w.Evidence(ctx, summaries[i], dir)
+		found[i] = &s
+		for try := 1; ; try++ { // it takes longer than an order, and nobody can make it again
+			err := w.Evidence(ctx, s, dir)
+			if err == nil || try == copies || errors.Is(err, worker.ErrOrder) || !sleep(ctx, pollLimit) {
+				return err
+			}
+		}
 	})
+	var summaries []evidence.Summary
+	for _, s := range found {
+		if s != nil { // an empty one would look like that of the first worker
+			summaries = append(summaries, *s)
+		}
+	}
 	return summaries, errors.Join(errs...)
 }

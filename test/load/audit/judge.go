@@ -8,6 +8,7 @@ import (
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/evidence"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 // sent is one written message and its outcome.
@@ -18,6 +19,8 @@ type sent struct {
 	saved   bool
 	refused bool
 	unsent  bool
+	stage   uint8
+	mark    int64 // what it holds, or 0 in a run that does not imitate a day
 	copies  []row
 }
 
@@ -31,6 +34,7 @@ func judge(in Input, path string) (*Report, error) {
 	}
 	r := &Report{}
 	messages := map[key]*sent{}
+	ticks, seen := map[chain]row{}, map[uint32]int64{}
 	at := func(w row) *sent {
 		k := key{w.from, w.seq}
 		m := messages[k]
@@ -47,10 +51,18 @@ func judge(in Input, path string) (*Report, error) {
 			r.example("unknown message", w)
 			continue
 		}
+		switch evidence.Kind(w.kind) {
+		case evidence.Ticked:
+			ticks[chain{w.user, w.from, w.group}] = w
+			continue
+		case evidence.LastSeen:
+			seen[w.from] = w.at
+			continue
+		}
 		m := at(w)
 		switch evidence.Kind(w.kind) {
 		case evidence.Planned:
-			m.planned, m.to, m.group = true, w.user, w.group
+			m.planned, m.to, m.group, m.stage, m.mark = true, w.user, w.group, w.stage, w.extra
 		case evidence.Ack:
 			m.saved = true
 		case evidence.Refused:
@@ -68,6 +80,7 @@ func judge(in Input, path string) (*Report, error) {
 	for _, rows := range chains {
 		r.order(rows)
 	}
+	r.ticks(in, ticks, seen, chains)
 	return r, nil
 }
 
@@ -88,10 +101,24 @@ func (r *Report) message(in Input, k key, m *sent, chains map[chain][]row) {
 		}
 		return
 	}
-	r.Planned++
+	kind, bytes := talk.Unmark(m.mark)
+	family, original := &Family{}, int64(1)
+	if m.mark != 0 {
+		family = r.family(kind.String())
+	}
+	if kind.Action() {
+		original = 0
+	}
+	family.Planned++
+	r.Planned += original
+	stage := r.stage(m.stage)
+	stage.Planned += original
 	switch {
 	case m.saved:
-		r.Confirmed++
+		r.Confirmed += original
+		stage.Confirmed += original
+		family.Confirmed++
+		family.Bytes += int64(bytes)
 	case m.refused:
 		r.Refused++
 	default: // also when a worker died and could not say so
@@ -113,15 +140,19 @@ func (r *Report) message(in Input, k key, m *sent, chains map[chain][]row) {
 			r.Resent++
 		case arrived[c.user]:
 			r.Duplicates++
+			stage.Duplicates++
 			r.example("shown twice", c)
 		default:
 			arrived[c.user] = true
-			r.Arrived++
+			c.stage = m.stage // it was written then, and not when the copy came
+			c.action = kind.Action()
+			r.Arrived += original
+			family.Copies++
 			switch {
 			case c.flags&evidence.Overdue != 0:
 				r.Overdue++
 			case c.flags&evidence.CatchUp != 0:
-				r.ArrivedLate++
+				r.ArrivedLate += original
 			}
 			chains[chain{c.user, k.from, m.group}] = append(chains[chain{c.user, k.from, m.group}], c)
 		}
@@ -148,13 +179,51 @@ func (r *Report) message(in Input, k key, m *sent, chains map[chain][]row) {
 		return
 	}
 	for _, u := range recipients {
+		if in.absent[uint32(u)] && !arrived[uint32(u)] {
+			r.Unfetched++ // it can still wait in the backend
+			continue
+		}
 		if !in.CaughtUp && in.Shape.Offline(u) {
 			continue
 		}
-		r.Expected++
+		r.Expected += original
 		if !arrived[uint32(u)] {
 			r.Missing++
+			stage.Missing++
+			family.Missing++
 			r.example("missing", row{from: k.from, seq: k.seq, user: uint32(u), group: m.group})
+		}
+	}
+}
+
+// ticks compares what the senders saw at the end with what has arrived. Reactions,
+// edits and deletes have no second tick.
+func (r *Report) ticks(in Input, ticks map[chain]row, seen map[uint32]int64, chains map[chain][]row) {
+	for c, t := range ticks {
+		r.Ticks++
+		last := uint32(0)
+		for _, w := range chains[c] {
+			last = max(last, w.seq)
+		}
+		if up := max(t.seq, t.prev); up > last {
+			r.FalseTicks++
+			r.example("tick for a message that did not arrive", row{from: c.from, seq: up, user: c.user, group: c.group})
+		}
+	}
+	for c, rows := range chains {
+		end, ok := seen[c.from]
+		if kind, _ := in.Shape.Find(fleet.Group(c.group) - 1); !ok || c.group > 0 && kind == fleet.HotGroup {
+			continue
+		}
+		last := uint32(0)
+		for _, w := range rows {
+			if !w.action && w.at+tickWait < end {
+				last = max(last, w.seq)
+			}
+		}
+		if t := ticks[c]; max(t.seq, t.prev) < last {
+			r.MissingTicks++
+			r.example("no tick for a message that arrived", row{from: c.from, seq: last, user: c.user, group: c.group})
 		}
 	}
 }
@@ -163,7 +232,7 @@ func (r *Report) message(in Input, k key, m *sent, chains map[chain][]row) {
 func (r *Report) judged(in Input, recipients []fleet.User) int {
 	n := 0
 	for _, u := range recipients {
-		if in.CaughtUp || !in.Shape.Offline(u) {
+		if !in.absent[uint32(u)] && (in.CaughtUp || !in.Shape.Offline(u)) {
 			n++
 		}
 	}
@@ -182,12 +251,14 @@ func (r *Report) order(rows []row) {
 		switch {
 		case w.extra < before.extra:
 			r.OutOfOrder++
+			r.stage(w.stage).OutOfOrder++
 			r.example("saved in the wrong order", w)
 		case late <= 0:
 		case w.prev == before.seq && late <= hold:
 			r.Rearranged++
 		default:
 			r.OutOfOrder++
+			r.stage(w.stage).OutOfOrder++
 			r.example("the message before came too late", w)
 		}
 	}

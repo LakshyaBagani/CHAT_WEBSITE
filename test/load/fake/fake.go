@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,9 @@ type Faults struct {
 	Refuse   int           // messages that are refused for good
 	Slow     time.Duration // before each answer
 	Renew    time.Duration // before the answer with new tokens, when the old ones have already ended
+	Unheard  int           // refreshes that work, but the answer is lost
+	Twice    bool          // a refresh token can be used once more
+	Late     int           // connections that are closed because the hello comes too late
 	Silent   bool          // nothing new is pushed: it comes only at the next connection
 	DeadSFU  bool          // group calls get no media
 }
@@ -37,6 +41,12 @@ type Faults struct {
 type Backend struct {
 	URL string // of the gateway and of the admin pages
 	ICE []any  // the TURN servers that calls are told; set it before the first call
+
+	// Set these before the first connection. The backend holds its lock when it calls
+	// a function, so that must be quick.
+	Reads   bool          // people hear who has read their messages
+	OnFrame func(f Frame) // for each frame of a phone, also a repeated one
+	OnSave  func(s Saved) // for each message, when it is saved
 
 	server *httptest.Server
 
@@ -49,8 +59,9 @@ type Backend struct {
 	tokens   map[string]*user  // access and refresh tokens
 	numbers  map[string]string // phone number to user
 	groups   map[string][]string
+	removed  map[string]bool   // group and user
 	created  map[string]string // idempotency key to group
-	files    map[string][]byte
+	storage  storage
 	calls    map[string]*call
 	lastSave int64
 	life     time.Duration // of access tokens
@@ -70,6 +81,22 @@ type user struct {
 	blocked    map[string]bool
 }
 
+// Frame is one that a phone has sent.
+type Frame struct {
+	User, Type, ID string
+	Data           map[string]any
+	At             time.Time
+}
+
+// Saved is a message or an action with a single tick.
+type Saved struct {
+	User, ID string
+	Chat     string   // the id of the other person or of the group
+	To       []string // who gets it
+	Content  map[string]any
+	At       time.Time
+}
+
 type entry map[string]any
 
 type call struct {
@@ -83,7 +110,7 @@ func New() *Backend {
 	b := &Backend{
 		counts: map[string]int{}, codes: map[string]string{}, pending: map[string]string{}, users: map[string]*user{},
 		tokens: map[string]*user{}, numbers: map[string]string{}, groups: map[string][]string{}, created: map[string]string{},
-		files: map[string][]byte{}, calls: map[string]*call{}, life: 10 * time.Minute, requests: map[string]int{},
+		storage: newStorage(), calls: map[string]*call{}, removed: map[string]bool{}, life: 10 * time.Minute, requests: map[string]int{},
 	}
 	mux := http.NewServeMux()
 	open := func(pattern string, f func(w http.ResponseWriter, r *http.Request, in map[string]any)) {
@@ -129,26 +156,25 @@ func New() *Backend {
 		u.blocked[r.PathValue("id")] = true
 		w.WriteHeader(204)
 	})
-	private("DELETE /v1/blocks/{id}", nothing)
+	private("DELETE /v1/blocks/{id}", func(u *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		delete(u.blocked, r.PathValue("id"))
+		w.WriteHeader(204)
+	})
 	private("POST /v1/groups", b.newGroup)
 	private("POST /v1/groups/{id}/members", func(_ *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
 		answer(w, 200, map[string]any{"group_id": r.PathValue("id")})
 	})
-	private("DELETE /v1/groups/{id}/members/{user}", nothing)
-	private("POST /v1/media", func(_ *user, w http.ResponseWriter, _ *http.Request, _ map[string]any) {
-		answer(w, 201, map[string]any{"file_id": uuid.NewString(), "part_size": 8 << 20, "part_count": 1})
+	private("DELETE /v1/groups/{id}/members/{user}", func(_ *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		id, gone := r.PathValue("id"), r.PathValue("user")
+		b.groups[id] = slices.DeleteFunc(slices.Clone(b.groups[id]), func(m string) bool { return m == gone })
+		b.removed[id+gone] = true
+		w.WriteHeader(204)
 	})
-	private("POST /v1/media/{id}/parts", func(_ *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
-		answer(w, 200, map[string]any{"urls": []map[string]any{{"part": 1, "url": b.URL + "/s3/" + r.PathValue("id")}}})
-	})
-	private("POST /v1/media/{id}/complete", func(_ *user, w http.ResponseWriter, _ *http.Request, _ map[string]any) {
-		answer(w, 200, map[string]any{"state": "ready"})
-	})
-	private("GET /v1/media/{id}/download", func(_ *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
-		answer(w, 200, map[string]any{"url": b.URL + "/s3/" + r.PathValue("id")})
-	})
-	mux.HandleFunc("PUT /s3/{id}", b.store)
-	mux.HandleFunc("GET /s3/{id}", b.fetch)
+	b.serveFiles(mux, private)
 	mux.HandleFunc("GET /v1/ws", b.socket)
 	b.server = httptest.NewServer(mux)
 	b.URL = b.server.URL
@@ -284,13 +310,18 @@ func (b *Backend) refresh(w http.ResponseWriter, _ *http.Request, in map[string]
 	b.mu.Lock()
 	token, _ := in["refresh_token"].(string)
 	u, wait := b.tokens[token], b.faults.Renew
-	if u == nil || u.refresh != token {
+	if u == nil || u.refresh != token && !b.faults.Twice {
 		b.mu.Unlock()
 		refuse(w, 401, "session_ended")
 		return
 	}
 	body := b.session(u)
+	unheard := b.turn("unheard", b.faults.Unheard)
 	b.mu.Unlock()
+	if unheard {
+		refuse(w, 503, "unavailable")
+		return
+	}
 	time.Sleep(wait)
 	answer(w, 200, body)
 }
@@ -319,31 +350,4 @@ func (b *Backend) newGroup(u *user, w http.ResponseWriter, r *http.Request, in m
 		b.created[key], b.groups[id] = id, members
 	}
 	answer(w, 201, map[string]any{"group_id": id, "member_count": len(b.groups[id])})
-}
-
-func (b *Backend) store(w http.ResponseWriter, r *http.Request) {
-	body := make([]byte, 0, 1<<20)
-	for {
-		if len(body) == cap(body) {
-			body = append(body, 0)[:len(body)]
-		}
-		n, err := r.Body.Read(body[len(body):cap(body)])
-		if body = body[:len(body)+n]; err != nil {
-			break
-		}
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.files[r.PathValue("id")] = body
-}
-
-func (b *Backend) fetch(w http.ResponseWriter, r *http.Request) {
-	b.mu.Lock()
-	body, ok := b.files[r.PathValue("id")]
-	b.mu.Unlock()
-	if !ok {
-		w.WriteHeader(404)
-		return
-	}
-	_, _ = w.Write(body)
 }

@@ -423,3 +423,43 @@ func TestCallsOfTheFirstPair(t *testing.T) {
 }
 
 var _ sampler = (*webrtc.TrackLocalStaticSample)(nil)
+
+// Each call of the plan is made by one worker, and nobody else makes one.
+func TestTheWorkersShareTheCalls(t *testing.T) {
+	line := plan.Timeline{{Name: "all", Phase: plan.Reference, Hold: time.Hour, Level: plan.Level{Users: 20_000, Senders: 4000, Sends: 800, PairCalls: 100, GroupRooms: 4}}}
+	shape := fleet.ShapeFor(line, 1, 15, 3)
+	slots, people, first := map[int]int{}, map[int]int{}, 0
+	perWorker := make([]int, shape.Workers())
+	for u := range shape.Accounts() {
+		job, n := jobOf(shape, fleet.User(u))
+		switch job {
+		case idle:
+			continue
+		case probes:
+			first++
+		case dials:
+			slots[n]++
+		case meets:
+			people[n/plan.GroupCallPeople]++
+		}
+		perWorker[shape.Owner(fleet.User(u))]++
+	}
+	if first != 1 || len(slots) != 100 || len(people) != 4 {
+		t.Errorf("%d first pairs, %d calls of two and %d of groups", first, len(slots), len(people))
+	}
+	for slot, n := range slots {
+		if n != 1 {
+			t.Errorf("call %d is made %d times", slot, n)
+		}
+	}
+	for room, n := range people {
+		if n != plan.GroupCallPeople {
+			t.Errorf("%d people are in room %d", n, room)
+		}
+	}
+	for w, n := range perWorker {
+		if share := (shape.Callers() + 2) / 3; w < shape.Chats && n > 0 || n > share {
+			t.Errorf("worker %d has %d people in calls, its share is %d", w, n, share)
+		}
+	}
+}

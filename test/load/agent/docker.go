@@ -149,6 +149,7 @@ func (d *docker) samples(ctx context.Context, c container) []prom.Sample {
 	}
 	add("running", bit(more.State.Running))
 	add("unhealthy", bit(more.State.Health.Status == "unhealthy"))
+	add("starting", bit(more.State.Health.Status == "starting"))
 	add("oom_killed", bit(more.State.OOMKilled))
 	add("restarts_total", float64(more.RestartCount))
 	if !more.State.StartedAt.IsZero() { // else its first start would look like another one

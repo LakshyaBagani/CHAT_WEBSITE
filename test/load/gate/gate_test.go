@@ -68,8 +68,14 @@ func TestJudge(t *testing.T) {
 		change func(w []stats.Window)
 		fails  []string // parts of the names of the checks, in order
 	}{
-		"healthy":                  {func([]stats.Window) {}, nil},
-		"users are missing":        {func(w []stats.Window) { each(w, func(w stats.Window) { w.Gauges["online"] = 980 }) }, []string{"users online"}},
+		"healthy":           {func([]stats.Window) {}, nil},
+		"users are missing": {func(w []stats.Window) { each(w, func(w stats.Window) { w.Gauges["online"] = 980 }) }, []string{"users online"}},
+		"the tool sends users away": {func(w []stats.Window) {
+			each(w, func(w stats.Window) { w.Gauges["online"], w.Gauges["resting"] = 980, 15 })
+		}, nil},
+		"more are away than it has sent": {func(w []stats.Window) {
+			each(w, func(w stats.Window) { w.Gauges["online"], w.Gauges["resting"] = 960, 15 })
+		}, []string{"users online"}},
 		"one of 1,200 is late":     {func(w []stats.Window) { w[0].Counts["first_try"]-- }, nil},
 		"three of 1,200 are late":  {func(w []stats.Window) { w[0].Counts["first_try"] -= 3 }, []string{"confirmed on the first try"}},
 		"ticks are slow":           {func(w []stats.Window) { w[1].Times["tick"] = values(200, 40*time.Millisecond, 20, time.Second) }, []string{"single tick p99"}},
@@ -100,7 +106,11 @@ func TestJudge(t *testing.T) {
 			w[2].Counts["call_active_ms_direct_audio"] -= 9000
 			w[2].Counts["call_change_ms_direct_audio"] = 9000
 		}, nil},
-		"calls are dropped": {func(w []stats.Window) { w[3].Counts["call_dropped_direct_audio"] = 3 }, []string{"direct_audio calls dropped"}},
+		"calls are dropped":            {func(w []stats.Window) { w[3].Counts["call_dropped_direct_audio"] = 3 }, []string{"direct_audio calls dropped"}},
+		"one of few calls fails":       {func(w []stats.Window) { w[3].Counts["call_failed_group_audio"] = 1 }, nil},
+		"one of few calls is dropped":  {func(w []stats.Window) { w[3].Counts["call_dropped_group_audio"] = 1 }, nil},
+		"two of few calls fail":        {func(w []stats.Window) { w[3].Counts["call_failed_group_audio"] = 2 }, []string{"group_audio calls set up"}},
+		"two of few calls are dropped": {func(w []stats.Window) { w[3].Counts["call_dropped_group_audio"] = 2 }, []string{"group_audio calls dropped"}},
 		"calls start slowly": {func(w []stats.Window) {
 			each(w, func(w stats.Window) { w.Times["call_setup_direct_audio"] = values(31, 2500*time.Millisecond, 0, 0) })
 		}, []string{"direct_audio setup"}},
@@ -124,6 +134,36 @@ func TestJudge(t *testing.T) {
 	}
 	if failed := Failed(Judge(nil, Want{}, Goals)); len(failed) != 1 || !failed[0].Tool {
 		t.Error("without windows, the tool is to blame")
+	}
+}
+
+// The way to the next call is only known when that has sound, so one of few calls
+// can look shorter than it was.
+func TestTheLastChangeOfCallsIsNotKnownYet(t *testing.T) {
+	for name, c := range map[string]struct {
+		windows, calls int
+		missing        time.Duration
+		ok             bool
+	}{
+		"one call for ten seconds":           {1, 1, 600 * time.Millisecond, true},
+		"it is away for longer than allowed": {1, 1, 3 * time.Second, false},
+		"three calls for a minute":           {6, 3, 2 * time.Second, true},
+		"two of them change slowly":          {6, 3, 5 * time.Second, false},
+		"many calls":                         {6, 100, 50 * time.Second, true},
+		"many calls, and one is missing":     {6, 100, 61 * time.Second, false},
+	} {
+		var windows []stats.Window
+		for i := range c.windows {
+			held := time.Duration(c.calls) * stats.Width
+			if i == c.windows-1 {
+				held -= c.missing
+			}
+			windows = append(windows, stats.Window{Index: i, Counts: map[string]int64{"call_active_ms_direct_audio": held.Milliseconds()}})
+		}
+		checks := judgeCalls(windows, fleet.DirectAudio, c.calls, Goals)
+		if got := checks[0]; !strings.HasSuffix(got.Name, "calls active") || got.OK != c.ok {
+			t.Errorf("%s: %v (%v)", name, got, got.OK)
+		}
 	}
 }
 
@@ -208,11 +248,19 @@ func TestWhole(t *testing.T) {
 		run  Run
 		want []string
 	}{
-		"good":                     {run(func([]stats.Window) {}), nil},
-		"refused in a burst":       {run(func(w []stats.Window) { w[5].Counts["refused"] = 1 }), []string{"messages refused"}},
-		"no video call":            {run(func(w []stats.Window) { delete(w[2].Counts, "call_ok_pair_video") }), []string{"pair_video calls that were good"}},
-		"a call has failed":        {run(func(w []stats.Window) { w[3].Counts["call_failed_pair_audio"] = 1 }), []string{"pair_audio calls that went wrong"}},
-		"a call has ended early":   {run(func(w []stats.Window) { w[3].Counts["call_dropped_pair_audio"] = 1 }), []string{"pair_audio calls that went wrong"}},
+		"good":                   {run(func([]stats.Window) {}), nil},
+		"refused in a burst":     {run(func(w []stats.Window) { w[5].Counts["refused"] = 1 }), []string{"messages refused"}},
+		"no video call":          {run(func(w []stats.Window) { delete(w[2].Counts, "call_ok_pair_video") }), []string{"pair_video calls that were good"}},
+		"a call has failed":      {run(func(w []stats.Window) { w[3].Counts["call_failed_pair_audio"] = 1 }), []string{"pair_audio calls that went wrong"}},
+		"a call has ended early": {run(func(w []stats.Window) { w[3].Counts["call_dropped_pair_audio"] = 1 }), []string{"pair_audio calls that went wrong"}},
+		"few of many calls fail": {run(func(w []stats.Window) {
+			each(w, func(w stats.Window) { w.Counts["call_ok_pair_audio"] = 100 })
+			w[3].Counts["call_failed_pair_audio"], w[4].Counts["call_dropped_pair_audio"] = 2, 1
+		}), nil},
+		"more of many calls fail": {run(func(w []stats.Window) {
+			each(w, func(w stats.Window) { w.Counts["call_ok_pair_audio"] = 100 })
+			w[3].Counts["call_failed_pair_audio"] = 20
+		}), []string{"pair_audio calls that went wrong"}},
 		"a call fails in a burst":  {run(func(w []stats.Window) { w[5].Counts["call_failed_pair_audio"] = 1 }), nil},
 		"some copies come later":   {run(func(w []stats.Window) { w[5].Counts["overdue"] = 5 }), nil},
 		"no answer until the end":  {func() Run { r := run(func([]stats.Window) {}); r.Unsent = 1; return r }(), []string{"messages without an answer"}},

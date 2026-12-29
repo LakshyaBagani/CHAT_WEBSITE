@@ -8,25 +8,35 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/e2e/app"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/evidence"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 // Write writes a message that was planned for due. It goes out as soon as the
 // connection and the messages before it allow.
 func (p *Phone) Write(m fleet.Message, content app.Content, due time.Time) {
-	chat := p.w.chat(m.To, m.Group)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := time.Now()
-	p.wrote = now
+	p.Send(Out{Message: m, Content: content, Due: due})
+}
+
+// send puts something into the outbox. It needs mu.
+func (p *Phone) send(o Out, now time.Time) {
 	p.seq++
 	id := fleet.ID{Run: p.w.Run, From: p.User, Seq: p.seq, At: now, Away: p.link == nil || !p.link.ready}.String()
-	out := &written{Outgoing: p.out.Add(id, chat, content), seq: p.seq, due: due}
-	p.waiting[id] = out
-	p.w.Stats.Count(due, Due, 1)
-	p.w.Stats.Value(now, Behind, now.Sub(due).Microseconds())
-	r := evidence.Record{Kind: evidence.Planned, User: uint32(p.User), Seq: p.seq, Group: uint32(m.Group + 1), Due: microseconds(due), At: microseconds(now)}
-	if m.Group < 0 {
-		r.Other = uint32(m.To)
+	p.waiting[id] = &written{Outgoing: p.out.Add(id, p.w.chat(o.To, o.Group), o.Content), seq: p.seq, due: o.Due, family: o.Family, then: o.Saved}
+	r := evidence.Record{Kind: evidence.Planned, User: uint32(p.User), Seq: p.seq, Group: uint32(o.Group + 1), Due: microseconds(o.Due), At: microseconds(now)}
+	if p.w.Daily {
+		p.front(true, now)
+		p.day.noted(now)
+		p.w.Stats.Count(o.Due, dueOf[o.Family], 1)
+		r.Extra = talk.Mark(o.Family, o.Size)
+	}
+	if o.Family.Action() {
+		p.w.Stats.Count(o.Due, ActionsDue, 1)
+	} else {
+		p.w.Stats.Count(o.Due, Due, 1)
+		p.w.Stats.Value(now, Behind, now.Sub(o.Due).Microseconds())
+	}
+	if o.Group < 0 {
+		r.Other = uint32(o.To)
 	}
 	r.Stage = uint8(p.w.stage.Load())
 	p.w.Log.Add(r)
@@ -54,11 +64,17 @@ func (p *Phone) pump(now time.Time) {
 				p.w.problem("a finished message is sent again")
 				continue
 			}
-			if w.first.IsZero() {
+			first := w.first.IsZero()
+			if first {
 				w.first = now
+			}
+			switch action := w.family.Action(); {
+			case first && !action:
 				p.w.Stats.Count(now, Sent, 1)
 				p.w.Stats.Value(now, Lag, now.Sub(w.due).Microseconds())
-			} else {
+			case !first && action:
+				p.w.Stats.Count(now, ActionsRetried, 1)
+			case !first:
 				p.w.Stats.Count(now, Retried, 1)
 			}
 			var prev *string
@@ -90,6 +106,19 @@ func (p *Phone) saved(id string, savedAtMS int64, now time.Time) {
 	delete(p.waiting, id)
 	p.record(evidence.Ack, m, now, savedAtMS)
 	s := p.w.Stats
+	if m.then != nil {
+		m.then(id, m.seq, now)
+	}
+	if p.w.Daily {
+		s.Count(now, confirmedOf[m.family], 1)
+		if !m.first.IsZero() {
+			s.Time(tickOf[m.family], m.first, now)
+		}
+	}
+	if m.family.Action() {
+		s.Count(now, ActionsConfirmed, 1)
+		return
+	}
 	s.Count(now, Confirmed, 1)
 	if m.first.IsZero() { // saved by a connection whose answer was lost
 		return
@@ -117,6 +146,10 @@ func (p *Phone) settled(id string, now time.Time) {
 	if m := p.waiting[id]; m != nil && m.Outgoing.Refused != "" {
 		delete(p.waiting, id)
 		p.record(evidence.Refused, m, now, 0)
+		if m.family.Action() {
+			p.w.Stats.Count(now, ActionsRefused, 1)
+			return
+		}
 		p.w.Stats.Count(now, Refused, 1)
 	}
 }
@@ -143,8 +176,10 @@ func (p *Phone) receive(l *link, f app.Frame, now time.Time) {
 			p.w.Stats.Time(Back, p.lostAt, now)
 			p.lostAt = time.Time{}
 		}
-		l.since, l.news = now, now
+		l.since, l.news, l.fetched = now, now, now
+		p.day.away = false // hello has said so
 		p.pump(now)
+		p.tell(now)
 	case "log.batch":
 		p.batch(l, f.Data, now)
 	case "msg.ack":
@@ -279,6 +314,7 @@ func (p *Phone) message(l *link, m *app.LogMessage, again bool, now time.Time) {
 	// time counts, also if it comes only now.
 	live := m.SavedAtMS >= l.since.UnixMilli()
 	overdue := !live && p.wasUp(m.SavedAtMS)
+	what := family(id.From, m.Content)
 	switch {
 	case again:
 		r.Flags |= evidence.Repeated
@@ -286,19 +322,38 @@ func (p *Phone) message(l *link, m *app.LogMessage, again bool, now time.Time) {
 	case overdue:
 		r.Flags |= evidence.CatchUp | evidence.Overdue
 		s.Count(now, Overdue, 1)
+	case !live && what.Action():
+		r.Flags |= evidence.CatchUp
 	case !live:
 		r.Flags |= evidence.CatchUp
 		s.Count(now, Waited, 1)
 		s.Time(CatchUp, l.since, now)
+		if p.w.Shape.Offline(p.User) {
+			s.Count(now, Fetched, 1)
+			s.Count(now, FetchTime, now.Sub(l.fetched).Microseconds())
+			l.fetched = now
+		}
 	}
 	p.w.Log.Add(r)
 	if again {
 		return
 	}
-	s.Count(now, Copies, 1)
 	p.follow(chain{id.From, group}, id.Seq, r.Prev, now)
-	if !live && !overdue || id.Away {
-		return // the time says nothing about the backend
+	if p.w.Daily {
+		s.Count(now, copiesOf[what], 1)
+		if m.Content != nil {
+			p.remember(Arrival{id.From, id.Seq, group, now, m})
+		}
+	}
+	if p.w.OnMessage != nil {
+		p.w.OnMessage(p, Arrival{id.From, id.Seq, group, now, m})
+	}
+	if what.Action() {
+		return
+	}
+	s.Count(now, Copies, 1)
+	if !live && !overdue || id.Away || p.guest() {
+		return // the time says nothing about the backend: a guest first gets what has waited
 	}
 	name := Direct
 	if group >= 0 {
@@ -311,7 +366,7 @@ func (p *Phone) message(l *link, m *app.LogMessage, again bool, now time.Time) {
 	if p.User < 2 && id.From < 2 {
 		s.Time(PairShown, id.At, now)
 	}
-	if id.Seq%readShare == 0 && now.Sub(p.sawAt) >= readEvery {
+	if !p.w.Daily && id.Seq%readShare == 0 && now.Sub(p.sawAt) >= readEvery {
 		p.sawAt = now
 		p.enqueue(l, "chat.read", m.MessageID+"/read", map[string]any{
 			"chat": m.Chat, "read": []app.ReadUpTo{{SenderID: m.SenderID, UpTo: app.Position{SavedAtMS: m.SavedAtMS, MessageID: m.MessageID}}},
@@ -323,8 +378,13 @@ func (p *Phone) message(l *link, m *app.LogMessage, again bool, now time.Time) {
 // one is noticed at the next. The audit is what counts in the end, but this
 // stops a run early.
 func (p *Phone) follow(c chain, seq, prev uint32, now time.Time) {
-	last := p.chains[c]
-	p.chains[c] = max(last, seq)
+	at := p.chains[c]
+	last := at.seq
+	at.seq = max(last, seq)
+	p.chains[c] = at
+	if p.w.Daily {
+		p.whole(c, seq, prev, last, now)
+	}
 	if g, ok := p.gaps[c]; ok {
 		if seq == g.needs {
 			delete(p.gaps, c)
@@ -357,6 +417,7 @@ func (p *Phone) receipts(all []app.Receipt, now time.Time) {
 	s := p.w.Stats
 	s.Count(now, Receipts, int64(len(all)))
 	for i := range all {
+		p.ticked(&all[i])
 		if r := &all[i]; r.Kind == app.Delivered && r.Chat.Kind == app.DirectChat {
 			if id, ok := fleet.ParseID(r.UpTo.MessageID); ok && id.Run == p.w.Run && id.From == p.User && !id.Away {
 				if to, ok := p.w.UserOf(r.FromUserID); ok && !p.w.Shape.Offline(to) {
@@ -365,6 +426,34 @@ func (p *Phone) receipts(all []app.Receipt, now time.Time) {
 			}
 		}
 	}
+}
+
+// ticked remembers the last ticks for the audit. Groups of thousands are left
+// out: their ticks would fill the memory. It needs mu.
+func (p *Phone) ticked(r *app.Receipt) {
+	id, ok := fleet.ParseID(r.UpTo.MessageID)
+	by, known := p.w.UserOf(r.FromUserID)
+	if !ok || !known || id.Run != p.w.Run || id.From != p.User {
+		return
+	}
+	c := chain{by, -1}
+	if r.Chat.Kind == app.GroupChat {
+		g, ok := p.w.indexes[parse(r.Chat.ID)]
+		if kind, _ := p.w.Shape.Find(g); !ok || kind == fleet.HotGroup {
+			return
+		}
+		c.group = g
+	}
+	if p.ticks == nil {
+		p.ticks = map[chain]ticks{}
+	}
+	t := p.ticks[c]
+	if r.Kind == app.Delivered {
+		t.delivered = max(t.delivered, id.Seq)
+	} else {
+		t.read = max(t.read, id.Seq)
+	}
+	p.ticks[c] = t
 }
 
 // Kinds lists the names of times that Stats has for messages, for reports.

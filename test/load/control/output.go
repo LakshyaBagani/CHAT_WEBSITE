@@ -33,7 +33,7 @@ const (
 
 // Summaries is what the workers say about their evidence.
 type Summaries struct {
-	CaughtUp bool               `json:"caught_up"`
+	CaughtUp bool               `json:"caught_up"` // everybody who was away has tried; the evidence names those who could not
 	Workers  []evidence.Summary `json:"workers"`
 }
 
@@ -65,6 +65,47 @@ func newOutput(dir string) (*output, error) {
 		return nil, fmt.Errorf("control: %s has a run already", dir)
 	}
 	return &output{dir: dir, files: map[string]*os.File{}}, nil
+}
+
+// reopen goes on with the files of a controller that has ended.
+func reopen(dir string) (*output, error) {
+	for _, name := range []string{WindowsFile, RunFile, StagesFile, DecisionsFile, RepairsFile} {
+		if err := mend(filepath.Join(dir, name)); err != nil {
+			return nil, fmt.Errorf("control: %w", err)
+		}
+	}
+	return &output{dir: dir, files: map[string]*os.File{}}, nil
+}
+
+// mend takes away a last line that was cut off.
+func mend(path string) error {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return os.Truncate(path, int64(bytes.LastIndexByte(raw, '\n')+1))
+}
+
+// readLines reads all lines of a file. One that is not there has none.
+func readLines[T any](path string) (list []T, err error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for line := range bytes.Lines(raw) {
+		var v T
+		if err := json.Unmarshal(line, &v); err != nil {
+			return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+		}
+		list = append(list, v)
+	}
+	return list, nil
 }
 
 func (o *output) keep(err error) {
@@ -107,7 +148,12 @@ func write(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if err := os.WriteFile(path+".new", append(raw, '\n'), 0o600); err != nil {
+	f, err := os.OpenFile(path+".new", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(raw, '\n'))
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(path+".new", path)
@@ -205,11 +251,14 @@ func placed(path string) (stages []StageResult, err error) {
 		if err := json.Unmarshal(line, &p); err != nil {
 			return stages, fmt.Errorf("%s: %w", filepath.Base(path), err)
 		}
+		for n := len(stages); n > 0 && stages[n-1].From >= p.From; n = len(stages) {
+			stages = stages[:n-1] // it was replaced before it began
+		}
 		if n := len(stages); n > 0 {
 			stages[n-1].To = min(stages[n-1].To, p.From)
 		}
 		stages = append(stages, StageResult{
-			Name: p.Stage.Name, Index: p.Index, Wave: p.Stage.Wave, Level: p.Stage.Level, From: p.From, To: p.From + p.Stage.Length().Seconds(),
+			Name: p.Stage.Name, Index: p.Index, Phase: p.Stage.Phase, Row: p.Stage.Row, Wave: p.Stage.Wave, Level: p.Stage.Level, From: p.From, To: p.From + p.Stage.Length().Seconds(),
 			Verdict: Watched, Why: "the controller was gone before it could judge",
 		})
 	}
@@ -220,6 +269,8 @@ func placed(path string) (stages []StageResult, err error) {
 type StageResult struct {
 	Name    string       `json:"name"`
 	Index   int          `json:"index"`
+	Phase   plan.Phase   `json:"phase,omitempty"`
+	Row     int          `json:"row,omitempty"` // of the table of the agreed plan; 0: added by the search
 	Wave    int          `json:"wave,omitempty"`
 	Level   plan.Level   `json:"level"`
 	From    float64      `json:"from_s"`
@@ -227,6 +278,7 @@ type StageResult struct {
 	Verdict string       `json:"verdict"`
 	Why     string       `json:"why,omitempty"`
 	Checks  []gate.Check `json:"checks,omitempty"`
+	Burst   *gate.Burst  `json:"burst,omitempty"` // only for a burst of a run that looks for limits
 }
 
 // Verdicts for stages besides those of gate.Verdict for waves.

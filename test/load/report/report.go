@@ -3,18 +3,19 @@
 package report
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/audit"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/budget"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/control"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/gate"
@@ -22,6 +23,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/monitor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/phone"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/stats"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 // Row is what the users have seen in a stage.
@@ -29,6 +31,7 @@ type Row struct {
 	Stage   string       `json:"stage"`
 	Verdict string       `json:"verdict"`
 	Why     string       `json:"why,omitempty"`
+	Windows int          `json:"windows"` // that were found; without any, the numbers are not known
 	From    float64      `json:"from_s"`
 	To      float64      `json:"to_s"`
 	Users   int64        `json:"users"` // online at the end
@@ -45,6 +48,17 @@ type Row struct {
 	Missed  float64      `json:"missed_pct"` // not confirmed on the first try
 	Lost    int64        `json:"lost_connections"`
 	Dropped int64        `json:"dropped_calls"`
+
+	Planned    float64      `json:"planned_per_s"`
+	Confirmed  float64      `json:"confirmed_per_s"`
+	Direct50   stats.Number `json:"direct_p50_ms"`
+	Direct95   stats.Number `json:"direct_p95_ms"`
+	Group50    stats.Number `json:"group_p50_ms"`
+	Group95    stats.Number `json:"group_p95_ms"`
+	TwoTicks50 stats.Number `json:"two_ticks_p50_ms"`
+	TwoTicks95 stats.Number `json:"two_ticks_p95_ms"`
+	TwoTicks99 stats.Number `json:"two_ticks_p99_ms"`
+	Audit      *audit.Stage `json:"audit,omitempty"` // of the messages that were written in it
 }
 
 // Report is everything about a run.
@@ -52,8 +66,18 @@ type Report struct {
 	Manifest control.Manifest `json:"manifest"`
 	Result   control.Result   `json:"result"`
 	Rows     []Row            `json:"rows"`
+	Servers  []Servers        `json:"servers,omitempty"`
 	Monitor  *monitor.Summary `json:"monitor,omitempty"`
-	Missing  []string         `json:"missing,omitempty"` // what is not known, and why
+	Families []Family         `json:"families,omitempty"` // of a run that imitates a day
+	Missing  []string         `json:"missing,omitempty"`  // what is not known, and why
+
+	windows   []stats.Window
+	placed    map[int]control.Placed // by the number of the stage
+	decisions []control.Decision
+	prices    *budget.Prices
+	talk      *talk.Profile // nil: the texts were of one size
+	repaired  []repairEvent
+	waited    []wait // how old the oldest work was, in the order of time
 }
 
 func read(path string, v any) error {
@@ -69,21 +93,8 @@ func read(path string, v any) error {
 
 // lines reads a file up to its end or its first broken line.
 func lines[T any](path string) (list []T, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("report: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	scan := bufio.NewScanner(f)
-	scan.Buffer(nil, 64<<20)
-	for scan.Scan() {
-		var v T
-		if err := json.Unmarshal(scan.Bytes(), &v); err != nil {
-			return list, fmt.Errorf("report: %s: %w", filepath.Base(path), err)
-		}
-		list = append(list, v)
-	}
-	return list, scan.Err()
+	err = scan(path, func(v T) { list = append(list, v) })
+	return list, err
 }
 
 // Make reads the folder of a run and that of the monitor. The second may be
@@ -102,8 +113,28 @@ func Make(run, watched string) (*Report, error) {
 	if err != nil {
 		r.miss("Numbers of the run are missing", err)
 	}
-	for _, s := range r.Result.Stages {
-		r.Rows = append(r.Rows, row(s, within(windows, s.From, s.To)))
+	r.windows = windows
+	placed, err := lines[control.Placed](filepath.Join(run, control.StagesFile))
+	r.placed = map[int]control.Placed{}
+	for _, p := range placed {
+		r.placed[p.Index] = p // the last one counts: the others were replaced before they began
+	}
+	if r.searched() {
+		if err != nil {
+			r.miss("When the stages were planned is not known for all of them", err)
+		}
+		r.search(run)
+	}
+	r.people(run)
+	r.repairs(run)
+	for i, s := range r.Result.Stages {
+		x := row(s, within(windows, s.From, s.To))
+		next := s.Index + 1 // a wave has several numbers
+		if i+1 < len(r.Result.Stages) {
+			next = r.Result.Stages[i+1].Index
+		}
+		x.Audit = audited(r.Result.Audit, s.Index, next)
+		r.Rows = append(r.Rows, x)
 	}
 	length := time.Duration(r.Result.Seconds * float64(time.Second))
 	if n := len(windows); n > 0 {
@@ -126,7 +157,29 @@ func Make(run, watched string) (*Report, error) {
 		r.miss(fmt.Sprintf("The monitor ended %v before the run", end.Sub(seen.To).Round(time.Second)), nil)
 	}
 	r.Monitor = &seen
+	if r.Servers, r.waited, err = servers(filepath.Join(watched, monitor.ReadingsFile), start, r.Rows); err != nil {
+		r.miss("Numbers of the servers are missing", err)
+	}
 	return r, nil
+}
+
+// audited adds up what the audit says about the stages from one number to
+// another.
+func audited(a *audit.Report, from, to int) *audit.Stage {
+	if a == nil || a.Stages == nil {
+		return nil
+	}
+	sum := &audit.Stage{}
+	for i := from; i < to; i++ {
+		if s := a.Stages[i]; s != nil {
+			sum.Planned += s.Planned
+			sum.Confirmed += s.Confirmed
+			sum.Missing += s.Missing
+			sum.Duplicates += s.Duplicates
+			sum.OutOfOrder += s.OutOfOrder
+		}
+	}
+	return sum
 }
 
 func (r *Report) miss(what string, err error) {
@@ -145,7 +198,7 @@ func within(windows []stats.Window, from, to float64) []stats.Window {
 }
 
 func row(s control.StageResult, windows []stats.Window) Row {
-	r := Row{Stage: s.Name, Verdict: s.Verdict, Why: s.Why, From: s.From, To: s.To}
+	r := Row{Stage: s.Name, Verdict: s.Verdict, Why: s.Why, Windows: len(windows), From: s.From, To: s.To}
 	if len(windows) == 0 {
 		return r
 	}
@@ -166,8 +219,13 @@ func row(s control.StageResult, windows []stats.Window) Row {
 	r.Tick50, r.Tick95, r.Tick99 = stats.Number(tick.Millis(0.5)), stats.Number(tick.Millis(0.95)), stats.Number(tick.Millis(0.99))
 	direct, group := gate.Times(windows, phone.Direct), gate.Times(windows, phone.InGroup)
 	r.Direct, r.Group = stats.Number(direct.Millis(0.99)), stats.Number(group.Millis(0.99))
-	missed, _ := gate.Missed(windows)
+	both := gate.Times(windows, phone.TwoTicks)
+	r.Direct50, r.Direct95 = stats.Number(direct.Millis(0.5)), stats.Number(direct.Millis(0.95))
+	r.Group50, r.Group95 = stats.Number(group.Millis(0.5)), stats.Number(group.Millis(0.95))
+	r.TwoTicks50, r.TwoTicks95, r.TwoTicks99 = stats.Number(both.Millis(0.5)), stats.Number(both.Millis(0.95)), stats.Number(both.Millis(0.99))
+	missed, due := gate.Missed(windows)
 	r.Missed = 100 * missed
+	r.Planned, r.Confirmed = float64(due)/seconds, float64(gate.Sum(windows, phone.Confirmed))/seconds
 	r.Lost = gate.Sum(windows, phone.Lost)
 	for _, k := range fleet.AllCohorts {
 		r.Dropped += gate.Sum(windows, "call_dropped_"+string(k))
@@ -182,6 +240,14 @@ func ms(n stats.Number) string {
 	return fmt.Sprintf("%.0f", float64(n))
 }
 
+// digits writes a number with so many digits, and never as a power of ten.
+func digits(f float64, n int) string {
+	if f >= math.Pow10(n-1) {
+		return fmt.Sprintf("%.0f", f)
+	}
+	return fmt.Sprintf("%.*g", n, f)
+}
+
 // Markdown is the report for people.
 func (r *Report) Markdown() string {
 	var b strings.Builder
@@ -189,6 +255,11 @@ func (r *Report) Markdown() string {
 	m := r.Manifest
 	line("# Load test %s: %s\n", m.RunID, r.Result.Verdict)
 	line("Profile `%s`, %s, %.0f minutes, code `%s`.\n", m.Profile, m.Start.UTC().Format("2006-01-02 15:04 MST"), r.Result.Seconds/60, m.Version)
+	if m.StorageMode == "" {
+		line("Storage mode of Chat: not known.\n")
+	} else {
+		line("Storage mode of Chat: `%s`.\n", m.StorageMode)
+	}
 	for _, why := range r.Result.Why {
 		line("- %s", why)
 	}
@@ -198,21 +269,52 @@ func (r *Report) Markdown() string {
 	for _, what := range r.Missing {
 		line("- **Not complete.** %s", what)
 	}
+	if r.searched() {
+		r.axes(line)
+		return r.details(&b)
+	}
 	if best := r.Result.Best; best != nil {
-		line("\n**Highest load with all goals met:** %d users online and %.4g messages/s (`%s`).", best.Level.Users, best.Level.Sends, best.Name)
+		line("\n**Highest load with all goals met:** %d users online and %s messages/s (`%s`).", best.Level.Users, digits(best.Level.Sends, 4), best.Name)
 	} else {
 		line("\n**No level of load met all goals.**")
 	}
 	if broke := r.Result.Broke; broke != nil {
-		line("**It broke** at %d users and %.4g messages/s (`%s`): %s.", broke.Level.Users, broke.Level.Sends, broke.Name, broke.Why)
+		line("**It broke** at %d users and %s messages/s (`%s`): %s.", broke.Level.Users, digits(broke.Level.Sends, 4), broke.Name, broke.Why)
 	}
+	return r.details(&b)
+}
 
+// details follow the summary and are the same for all profiles.
+func (r *Report) details(b *strings.Builder) string {
+	line := func(format string, args ...any) { fmt.Fprintf(b, format+"\n", args...) }
+	r.repairTable(line)
+	r.day(line)
+	r.features(line)
 	line("\n## Stage by stage\n")
-	line("Times are in milliseconds. *Tick* is the time until the sender sees a message as sent, *direct* and *group* until the other side shows it.\n")
+	line("All numbers are measured. Times are in milliseconds. *Tick* is the time until the sender sees a message as sent, *direct* and *group* until the other side shows it.\n")
 	line("| Stage | Result | Users | Messages/s | Copies/s | Calls | Tick p50 | Tick p95 | Tick p99 | Direct p99 | Group p99 | Missed first try |")
 	line("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 	for _, x := range r.Rows {
-		line("| %s | %s | %d | %.4g | %.4g | %.3g | %s | %s | %s | %s | %s | %.2f%% |", x.Stage, x.Verdict, x.Users, x.Sends, x.Copies, x.Calls+x.InRooms, ms(x.Tick50), ms(x.Tick95), ms(x.Tick99), ms(x.Direct), ms(x.Group), x.Missed)
+		if x.Windows == 0 {
+			line("| %s | %s |%s", x.Stage, x.Verdict, strings.Repeat(" – |", 10))
+			continue
+		}
+		line("| %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %.2f%% |", x.Stage, x.Verdict, x.Users, digits(x.Sends, 4), digits(x.Copies, 4), digits(x.Calls+x.InRooms, 3), ms(x.Tick50), ms(x.Tick95), ms(x.Tick99), ms(x.Direct), ms(x.Group), x.Missed)
+	}
+	line("\nPlanned and confirmed messages, and times as p50 / p95 / p99. *Two ticks* is the time until the sender sees that the message has arrived. The last three columns are copies of the messages that were written in the stage, as the audit has found them at the end.\n")
+	line("| Stage | Planned/s | Confirmed/s | Direct | Group | Two ticks | Missing | Twice | Wrong order |")
+	line("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+	for _, x := range r.Rows {
+		found := "– | – | –"
+		if a := x.Audit; a != nil {
+			found = fmt.Sprintf("%d | %d | %d", a.Missing, a.Duplicates, a.OutOfOrder)
+		}
+		if x.Windows == 0 {
+			line("| %s |%s %s |", x.Stage, strings.Repeat(" – |", 5), found)
+			continue
+		}
+		line("| %s | %s | %s | %s / %s / %s | %s / %s / %s | %s / %s / %s | %s |", x.Stage, digits(x.Planned, 4), digits(x.Confirmed, 4),
+			ms(x.Direct50), ms(x.Direct95), ms(x.Direct), ms(x.Group50), ms(x.Group95), ms(x.Group), ms(x.TwoTicks50), ms(x.TwoTicks95), ms(x.TwoTicks99), found)
 	}
 	missed := false
 	for _, x := range r.Rows {
@@ -224,6 +326,18 @@ func (r *Report) Markdown() string {
 			line("- `%s`: %s", x.Stage, x.Why)
 		}
 	}
+
+	if len(r.Result.Signs) > 0 {
+		line("\n## What went wrong while the run went on, in order\n")
+		for _, s := range r.Result.Signs {
+			who := ""
+			if s.Tool {
+				who = " (the load tool, not the backend)"
+			}
+			line("- after %s%s: %s", time.Duration(s.Elapsed*float64(time.Second)).Round(time.Second), who, s.What)
+		}
+	}
+	r.machines(line)
 
 	if len(r.Result.Whole) > 0 {
 		line("\n## The run as a whole\n")
@@ -247,7 +361,8 @@ func (r *Report) Markdown() string {
 			{"Messages written", a.Planned}, {"Confirmed by the server", a.Confirmed}, {"Refused", a.Refused}, {"Without an answer until the end", a.Unsent},
 			{"Copies that had to arrive", a.Expected}, {"Copies that arrived", a.Arrived}, {"Of them after being offline", a.ArrivedLate},
 			{"Of them only at the next connection, although the phone was connected", a.Overdue},
-			{"**Missing copies**", a.Missing}, {"**Shown twice**", a.Duplicates}, {"**Shown in the wrong order**", a.OutOfOrder}, {"**Seen by the wrong person**", a.Wrong}, {"**Written by nobody**", a.Unknown},
+			{"**Missing copies**", a.Missing}, {"Copies for people who could not connect at the end: not judged", a.Unfetched}, {"**Shown twice**", a.Duplicates}, {"**Shown in the wrong order**", a.OutOfOrder}, {"**Seen by the wrong person**", a.Wrong}, {"**Written by nobody**", a.Unknown},
+			{"Chats of two people with ticks", a.Ticks}, {"**Ticks for messages that did not arrive**", a.FalseTicks}, {"**Chats without a tick for a message that arrived**", a.MissingTicks},
 		} {
 			line("| %s | %d |", x.name, x.n)
 		}
@@ -255,8 +370,14 @@ func (r *Report) Markdown() string {
 	if r.Monitor != nil {
 		r.watched(line)
 	}
-	return b.String()
+	return public(b.String())
 }
+
+// secrets are what a report for everybody must not show: addresses of machines, of
+// databases and of people, and the numbers that AWS gives to machines and accounts.
+var secrets = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?|[\w.-]+\.amazonaws\.com\b|\bi-[0-9a-f]{8,17}\b|\b\d{12}\b|\bip(?:-\d{1,3}){4}\b|[\w.+-]+@[\w-]+\.[\w.]+`)
+
+func public(text string) string { return secrets.ReplaceAllString(text, "[hidden]") }
 
 const (
 	mostIncidents = 25

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -28,7 +29,11 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	for _, r := range Rules {
 		add("rule_"+r.Name, r.Expr)
 	}
-	add("backlog", backlog)
+	for _, f := range facts {
+		add(f.Name, f.Expr)
+	}
+	add("servers", serversExpr)
+	add("containers", containersExpr)
 
 	in := func(series, values string) object { return object{"series": series, "values": values} }
 	cpu := func(host, cluster string, idle string) array {
@@ -77,6 +82,19 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	}, "rule_out_of_memory", is("rule_out_of_memory", `{host="app-1",service="chat"}`, 1))
 	try("a server that is gone", array{in(`up{job="services",service="chat",host="app-1"}`, "1x25 0x20"), in(`up{job="other"}`, "0x40")},
 		"rule_silent", is("rule_silent", `{job="services",service="chat",host="app-1"}`, 0))
+	try("a member of ZooKeeper that is gone", array{in(`up{job="zookeeper",cluster="kafka",host="kafka-1"}`, "1x25 0x20"), in(`up{job="kafka",cluster="kafka",host="kafka-1"}`, "1x40")},
+		"rule_silent_other", is("rule_silent_other", `{job="zookeeper",service="zookeeper",cluster="kafka",host="kafka-1"}`, 0))
+	try("Redis is gone", array{in(`redis_up{server="r"}`, "1x25 0x20"), in(`postgres_up{server="p"}`, "1x40")},
+		"rule_silent_database", is("rule_silent_database", `{server="r",service="redis"}`, 0))
+	try("who answers", array{
+		in(`up{job="services",service="chat",host="app-1"}`, "1x40"), in(`up{job="cassandra",host="c-1"}`, "0x40"), in(`up{job="agents",host="c-1"}`, "1x40"), in(`postgres_up{server="p"}`, "1x40"),
+	}, "servers", is("servers", `{job="services",service="chat",host="app-1"}`, 1), is("servers", `{job="cassandra",service="cassandra",host="c-1"}`, 0), is("servers", `{service="postgres",server="p"}`, 1))
+	box := func(service, runs, ill, starts string) array {
+		labels := `{host="app-1",service="` + service + `"}`
+		return array{in("container_running"+labels, runs), in("container_unhealthy"+labels, ill), in("container_starting"+labels, starts)}
+	}
+	try("containers", slices.Concat(box("chat", "1x40", "0x40", "0x40"), box("user", "1x40", "0x40", "1x40"), box("call", "0x40", "1x40", "0x40")),
+		"containers", is("containers", `{host="app-1",service="chat"}`, 1), is("containers", `{host="app-1",service="user"}`, 0), is("containers", `{host="app-1",service="call"}`, -1))
 	try("a queue that was full for the first time", array{
 		in(`conn_queue_full_total{queue="send",instance="a"}`, "_x26 3x20"), in(`conn_queue_full_total{queue="calls",instance="a"}`, "5x40"),
 	}, "rule_full_queue", is("rule_full_queue", `{queue="send"}`, 3))
@@ -91,6 +109,26 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	try("work is left", array{
 		in(`chat_tasks_waiting{instance="a"}`, "7x40"), in(`kafka_consumer_oldest_seconds{topic="chat.copies"}`, "9x40"),
 	}, "backlog", is("backlog", `{}`, 8))
+	try("the oldest work", array{
+		in(`chat_oldest_task_seconds{instance="a"}`, "7x40"), in(`kafka_consumer_oldest_seconds{topic="chat.copies"}`, "9x40"),
+	}, "oldest", is("oldest", `{}`, 9))
+	try("connections that are not spread evenly", array{
+		in(`conn_open{instance="a",kind="app"}`, "1500x40"), in(`conn_open{instance="b",kind="app"}`, "500x40"),
+	}, "spread", is("spread", `{}`, 1.5))
+	try("too few connections to say that", array{
+		in(`conn_open{instance="a",kind="app"}`, "15x40"), in(`conn_open{instance="b",kind="app"}`, "5x40"),
+	}, "spread")
+	try("a disk of Cassandra that fills, and one that does not", array{
+		in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/data"}`, "0+10x40"), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/data"}`, "1000x40"),
+		in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/log"}`, "700x40"), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/log"}`, "1000x40"),
+	}, "disk_left", is("disk_left", `{}`, 500))
+	logs := func(used string) array {
+		return array{
+			in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/var/lib/cassandra-commitlog"}`, used), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/var/lib/cassandra-commitlog"}`, "1000x40"),
+		}
+	}
+	try("a commit log that fills its quarter", logs("0+10x40"), "disk_left")
+	try("a commit log that grows far beyond it", logs("200+10x40"), "disk_left", is("disk_left", `{}`, 300))
 
 	dir := t.TempDir()
 	write := func(name string, v any) { // JSON is YAML too

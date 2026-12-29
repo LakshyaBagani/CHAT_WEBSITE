@@ -1,8 +1,10 @@
 package audit
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/evidence"
@@ -31,8 +33,9 @@ func history(t *testing.T) (fleet.Shape, []evidence.Record) {
 		group fleet.Group
 	}
 	last := map[chat]uint32{}
+	ticks := map[[3]uint32]uint32{} // user, other, group: the last message
 	for n := range uint64(3000) {
-		m, ok := s.Next(n, 300, 60, fleet.NoSkew)
+		m, ok := s.Next(n, 300, 60, 0, fleet.NoSkew)
 		if !ok {
 			t.Fatal("no message")
 		}
@@ -53,7 +56,16 @@ func history(t *testing.T) (fleet.Shape, []evidence.Record) {
 				r.At += 1 << 40
 			}
 			all = append(all, r)
+			ticks[[3]uint32{r.Other, r.User, r.Group}] = seq
 		}
+	}
+	const end = 1 << 41
+	for u := range seqs {
+		all = append(all, evidence.Record{Kind: evidence.LastSeen, User: uint32(u), At: end})
+	}
+	order := func(a, b [3]uint32) int { return slices.Compare(a[:], b[:]) }
+	for _, c := range slices.SortedFunc(maps.Keys(ticks), order) { // the same in each run of the test
+		all = append(all, evidence.Record{Kind: evidence.Ticked, User: c[0], Other: c[1], Group: c[2], Seq: ticks[c], At: end})
 	}
 	return s, all
 }
@@ -99,6 +111,9 @@ func TestNothingWrong(t *testing.T) {
 	if r.Verdict != Pass || r.Planned != 3000 || r.Confirmed != 3000 || r.Expected != r.Arrived || r.Expected < 9000 {
 		t.Errorf("%+v", r)
 	}
+	if r.Ticks < 500 {
+		t.Errorf("only %d chats have ticks", r.Ticks)
+	}
 	if r.ArrivedLate == 0 {
 		t.Error("nothing for the offline users")
 	}
@@ -140,6 +155,8 @@ func TestMistakesAreFound(t *testing.T) {
 		})
 	}
 	first, group, second := find(received), find(inGroup), find(follows)
+	tick := find(func(r evidence.Record) bool { return r.Kind == evidence.Ticked && r.Group == 0 })
+	groupTick := find(func(r evidence.Record) bool { return r.Kind == evidence.Ticked && r.Group > 0 })
 
 	for _, c := range []struct {
 		name   string
@@ -159,6 +176,12 @@ func TestMistakesAreFound(t *testing.T) {
 		{"came a little too early", edit(second, func(r *evidence.Record) { r.At -= 5_000_000 }), func(r *Report) int64 { return r.Rearranged }, Pass},
 		{"came a little too early, and the app could not know", edit(second, func(r *evidence.Record) { r.At, r.Prev = r.At-5_000_000, 0 }), func(r *Report) int64 { return r.OutOfOrder }, Fail},
 		{"came only at the next connection", edit(first, func(r *evidence.Record) { r.Flags = evidence.CatchUp | evidence.Overdue }), func(r *Report) int64 { return r.Overdue }, Pass},
+		{"tick for a message that did not arrive", edit(tick, func(r *evidence.Record) { r.Seq++ }), func(r *Report) int64 { return r.FalseTicks }, Fail},
+		{"read, but it did not arrive", edit(groupTick, func(r *evidence.Record) { r.Prev = r.Seq + 1 }), func(r *Report) int64 { return r.FalseTicks }, Fail},
+		{"tick of somebody who got nothing", again(tick, func(r *evidence.Record) { r.Group = 1 }), func(r *Report) int64 { return r.FalseTicks }, Fail},
+		{"no tick", drop(tick), func(r *Report) int64 { return r.MissingTicks }, Fail},
+		{"no tick in a group", edit(groupTick, func(r *evidence.Record) { r.Seq-- }), func(r *Report) int64 { return r.MissingTicks }, Fail},
+		{"no delivered tick, but a read one", edit(tick, func(r *evidence.Record) { r.Seq, r.Prev = 0, r.Seq }), func(r *Report) int64 { return 1 - r.MissingTicks }, Pass},
 		{"saved, but the answer was lost", drop(ackOf(first)), func(r *Report) int64 { return r.SavedSilently }, Pass},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -169,6 +192,19 @@ func TestMistakesAreFound(t *testing.T) {
 		})
 	}
 
+	t.Run("somebody could not connect at the end", func(t *testing.T) {
+		i := find(received)
+		kept := drop(i)(append([]evidence.Record(nil), all...))
+		kept = append(kept, evidence.Record{Kind: evidence.Absent, User: all[i].User, At: 1 << 41})
+		in := save(t, s, kept)
+		if r := audit(t, in); r.Verdict != Fail || r.Missing != 0 || r.Unfetched != 1 {
+			t.Errorf("%+v", r)
+		}
+		in.CaughtUp, in.Scratch = false, t.TempDir() // a worker has not even tried
+		if r := audit(t, in); r.Verdict != Invalid || r.Missing != 0 || r.Unfetched != 1 {
+			t.Errorf("%+v", r)
+		}
+	})
 	t.Run("no known outcome", func(t *testing.T) {
 		i := first
 		var kept []evidence.Record
