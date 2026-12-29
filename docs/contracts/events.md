@@ -24,9 +24,9 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 ## Producer rules
 
 - `acks=all`, idempotent producer, timeout 5 s.
-- User, Group and Media write the event to their outbox table in the same transaction as the change. Chat writes it as a `task` row in the same batch as the change. Both delete the row only after Kafka confirms it. Only with `CHAT_SPLIT_TASKS`, Chat then first notes that the task is finished, and deletes the row up to 5 minutes later ([storage.md 1.3](storage.md#13-user_receipts-finished_tasks-receipt_progress)).
+- User, Group and Media write the event to their outbox table in the same transaction as the change. Chat writes it as a `task` row in the same batch as the change. Both delete the row only after Kafka confirms it. Only with `CHAT_SPLIT_TASKS`, Chat then first notes that the task is finished, and deletes the row up to 5 minutes later ([storage.md 1.3](storage.md#13-user_entries-entry_ids-plain_tasks-finished_tasks-receipt_progress)).
 - Call sends directly, because a late ring is useless. If Kafka does not answer in 2 seconds, the ring push is given up; connected devices still ring.
-- `meta.event_id` is created once and stored with the row, so a repeat has the same id. Chat uses a UUIDv5 of (log owner, task sort key).
+- `meta.event_id` is created once and stored with the row, so a repeat has the same id. Chat uses a UUIDv5 of (log owner, task sort key). Double ticks with `CHAT_JOURNAL` have no row: their id is a UUIDv5 of (log owner, everything that they say), so the same ticks have the same id after a crash.
 - The trace context goes into the record headers `traceparent` and `tracestate`.
 
 ## Consumer rules
@@ -39,7 +39,7 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 
 | Consumer | Effect | Why a repeat is harmless |
 |---|---|---|
-| Chat, `chat.copies` and `.retry` | Append the copy to each member's log | `id` row in each log |
+| Chat, `chat.copies` and `.retry` | Append the copy to each member's log | `id` row in each log, with `CHAT_JOURNAL` in `entry_ids` |
 | Chat, `chat.receipts` | Append receipts to the sender's log | Apps ignore a position lower than the one they know |
 | Chat, `user.events` | `device_logged_out`, `device_removed`: change the `dev` row. `profile_changed`, `blocks_changed`, `device_linked`, `device_removed`: append `AccountChanged`. `user_deleted`: mark the log deleted and delete its rows | States only move forward; entry id is made from the event id |
 | Chat, `group.events` | Append the event to each member's log, and to the people it removed | `id` row; apps ignore a group version lower than the one they know |
@@ -56,5 +56,14 @@ Partitions: 6 locally, 1 for `failed.*`. Copies: 1 locally; in production 3 with
 **Ticks of several records in one entry.** Chat puts the ticks of all `chat.receipts` records that wait for one user into one log entry. Its `entry_id` is the `event_id` of the first record. After a crash Kafka can give the records again in other groups; then a known id can have a higher position, which the app skips. Only with `CHAT_FIX_TICK_IDS`, the id of such an entry is a UUIDv5 of the ids of all its records. One record alone keeps its id.
 
 **Order of group copies.** If a member's shard does not answer for a minute, this copy goes on in `chat.copies.retry`, and later messages of the sender can pass it. Only with `CHAT_FIX_COPY_ORDER`, `CopyTask.after_message_id` names the message that the same user had sent to the group before, from any device. A member's log takes the copy only after that one. If it does not have it, the copy for this member goes to `chat.copies.retry` at once. There the field is empty: the records of one sender are handled one after the other, each until everybody has it.
+
+**Copies and ticks with `CHAT_JOURNAL`.** The records then have `report`. The worker tries once for each user, does not use `chat.copies.retry`, and tells the master of the log that has the task who is left (`Settled`, through the internal gRPC service `chat.internal.PeerService`). It also tells it when nobody had to get anything. The task is finished only when nobody is left. [journal.md](../lld/journal.md) explains why. Every later try is made by that master directly, without Kafka, only for the users who are left. It also tries directly if Kafka does not take a record within 2 s, or if it hears nothing for 10 s after the workers have read past the record. A worker does not wait for one slow log: when half of the users have answered, the others have 0.5 s more and count as left then. A Chat server that was killed loses its partitions after 10 s (`session.timeout.ms`; 45 s without the journal).
+
+- `CopyTask.after_message_id` names the nearest earlier copy of the same sender and chat that is not finished. A log that does not have it refuses the later one, and that user counts as left.
+- `GroupCopy.version` is the version of the member list that allowed the message. A worker does not use an older list. With `GROUP_SEND_JOIN_TIMES`, a member who joined more than 10 seconds after the message was saved does not get it.
+- A report can get lost, and Kafka can lose a record. The master asks every 5 seconds how far the groups have read. If they are past a record, or its partition now ends before it, and no report comes, the master gives the copy or the ticks itself. A lag alone never causes a second try.
+- If Kafka does not take a copy or ticks within 2 seconds, the master gives them itself, and for 5 seconds this server does not ask Kafka for others.
+- Several `chat.receipts` records in one entry: its id is always made from the ids of all of them, and there is one report for each.
+- A worker takes the `chat.receipts` records of many users together and asks each Chat server once for up to 64 of them, because one call for each user after the other was slower than the ticks arrived. Each user still gets an entry of his own, and each report names only its own user.
 
 Call keeps nothing about a user for longer than 12 hours, so it does not read `user.events`. In that time a deleted account cannot start a call, because its Redis state is `deleted`.
