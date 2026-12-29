@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,12 +24,30 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fake"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/gate"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/monitor"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/phone"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/site"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/stats"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/worker"
 )
 
 const token access.Token = "a-secret-for-the-tests"
+
+// quick is the pace of the tests.
+var quick = pace{start: 2 * time.Second, stop: 5 * time.Second, alarm: time.Second, silent: 10 * time.Second, mend: time.Second, spend: time.Second}
+
+// Most tests wait for a run that plays in real time, so all of them wait together.
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if path := os.Getenv(mortalEnv); path != "" {
+		os.Exit(mortal(path))
+	}
+	if err := flag.Set("test.parallel", "64"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 // stand is a fake backend with real workers.
 type stand struct {
@@ -34,6 +55,36 @@ type stand struct {
 	workers []atomic.Pointer[worker.Worker]
 	servers []*httptest.Server
 	options Options
+	halted  atomic.Bool // the workers say that they do not write any more
+	after   func()      // is called when the first controller has died
+
+	mu   sync.Mutex
+	told []worker.Command // of all controllers and to all workers
+}
+
+// hear keeps what a worker is told, and changes what it says.
+func (s *stand) hear(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/follow"):
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var list []worker.Command
+			_ = json.Unmarshal(raw, &list)
+			s.mu.Lock()
+			s.told = append(s.told, list...)
+			s.mu.Unlock()
+		case strings.HasSuffix(r.URL.Path, "/status") && s.halted.Load():
+			rec := httptest.NewRecorder()
+			next.ServeHTTP(rec, r)
+			var status worker.Status
+			_ = json.Unmarshal(rec.Body.Bytes(), &status)
+			status.Halted = "the controller was gone"
+			_ = json.NewEncoder(w).Encode(status)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // restart puts a new worker at the address of an old one.
@@ -56,7 +107,7 @@ func newStand(t *testing.T, timeline plan.Timeline, roles ...string) *stand {
 	for i, role := range roles {
 		s.restart(t, i)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			token.Guard(s.workers[i].Load().Handler()).ServeHTTP(w, r)
+			token.Guard(s.hear(s.workers[i].Load().Handler())).ServeHTTP(w, r)
 		}))
 		t.Cleanup(server.Close)
 		s.servers = append(s.servers, server)
@@ -70,7 +121,7 @@ func newStand(t *testing.T, timeline plan.Timeline, roles ...string) *stand {
 	if testing.Verbose() {
 		log = slog.New(slog.NewTextHandler(t.Output(), nil))
 	}
-	s.options = Options{Site: place, Token: token, Dir: filepath.Join(t.TempDir(), "run"), Limits: limits, Seed: 3, Log: log, timeline: timeline}
+	s.options = Options{Site: place, Token: token, Dir: filepath.Join(t.TempDir(), "run"), Limits: limits, Seed: 3, Log: log, timeline: timeline, pace: quick}
 	return s
 }
 
@@ -95,8 +146,8 @@ func TestAGoodRun(t *testing.T) {
 	small.PairCalls, more.PairCalls = 1, 2
 	s := newStand(t, plan.Timeline{
 		{Name: "small", Level: small, Hold: 30 * time.Second},
-		{Name: "more", Level: more, Ramp: 5 * time.Second, Hold: 35 * time.Second},
-		{Name: "down", Level: level(4, 2, plan.Probe), Ramp: 2 * time.Second, Hold: 8 * time.Second, Descent: true, Check: plan.CheckNone},
+		{Name: "more", Level: more, Ramp: 5 * time.Second, Hold: 30 * time.Second},
+		{Name: "down", Level: level(40, 2, plan.Probe), Ramp: 2 * time.Second, Hold: 3 * time.Second, Descent: true, Check: plan.CheckNone},
 	}, site.Media, site.Chat, site.Chat)
 	res, err := Run(t.Context(), s.options)
 	if err != nil {
@@ -115,7 +166,7 @@ func TestAGoodRun(t *testing.T) {
 	if math.Abs(float64(res.Audit.Planned)-want) > 1 {
 		t.Errorf("%d messages were written, but the plan has %.1f", res.Audit.Planned, want)
 	}
-	if n := lines(t, s.options.Dir, RunFile); n < 8 {
+	if n := lines(t, s.options.Dir, RunFile); n < int(s.options.timeline.Length()/stats.Width) {
 		t.Errorf("%d lines for the charts", n)
 	}
 	if n := lines(t, s.options.Dir, StagesFile); n != 3 {
@@ -368,11 +419,11 @@ func TestAnAlarmInAWaveIsTheBreak(t *testing.T) {
 		return plan.Stage{Name: name, Wave: 1, Level: level(users, users/2, sends), Hold: hold, Chained: name != "up", Check: plan.CheckNone}
 	}
 	s := newStand(t, plan.Timeline{
-		{Name: "first", Level: level(10, 5, 1), Hold: 20 * time.Second},
+		{Name: "first", Level: level(10, 5, 1), Hold: 10 * time.Second},
 		wave("up", 40, 10, 40*time.Second), wave("calm", 10, 1, 60*time.Second),
 		{Name: "down", Level: level(4, 2, plan.Probe), Hold: 10 * time.Second, Descent: true, Check: plan.CheckNone},
 	}, site.Chat)
-	s.options.Watch = watcher{"cassandra-2 is gone", time.Now().Add(40 * time.Second)}
+	s.options.Watch = watcher{"cassandra-2 is gone", time.Now().Add(30 * time.Second)}
 	res, err := Run(t.Context(), s.options)
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +433,148 @@ func TestAnAlarmInAWaveIsTheBreak(t *testing.T) {
 	}
 }
 
+// With GoOn, neither an alarm nor a missed goal ends the run. Its time does.
+func TestGoesOnUntilTheEnd(t *testing.T) {
+	t.Parallel()
+	wave := func(name string, users int, sends float64, hold time.Duration) plan.Stage {
+		return plan.Stage{Name: name, Wave: 1, Level: level(users, users/2, sends), Hold: hold, Chained: name != "up", Check: plan.CheckNone}
+	}
+	s := newStand(t, plan.Timeline{
+		{Name: "first", Level: level(10, 5, 1), Hold: 10 * time.Second},
+		wave("up", 40, 10, 10*time.Second), wave("calm", 10, 1, 30*time.Second),
+		{Name: "after", Level: level(20, 10, 2), Hold: 5 * time.Minute},
+	}, site.Chat)
+	s.options.GoOn = true
+	s.options.End = time.Now().Add(50 * time.Second)
+	s.options.Watch = watcher{"cassandra-2 is gone; a disk is full", time.Now().Add(20 * time.Second)}
+	res, err := Run(t.Context(), s.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != audit.Fail || res.Broke != nil || res.Stopped != outOfTime || res.Seconds < 30 || res.Seconds > 150 {
+		t.Errorf("%s after %.0f s: %v, broke %+v, stopped %q", res.Verdict, res.Seconds, res.Why, res.Broke, res.Stopped)
+	}
+	if len(res.Signs) != 2 || res.Signs[0].What != "cassandra-2 is gone" || res.Signs[0].Tool {
+		t.Errorf("signs: %+v", res.Signs)
+	}
+	if res.Audit == nil || res.Audit.Missing != 0 {
+		t.Errorf("audit: %+v", res.Audit)
+	}
+}
+
+func goingOn(t *testing.T, workers int) *run {
+	t.Helper()
+	out, err := newOutput(filepath.Join(t.TempDir(), "run"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = out.close() })
+	return &run{
+		Options: Options{GoOn: true, Log: slog.New(slog.DiscardHandler), pace: quick}, crew: &crew{names: make([]string, workers)},
+		out: out, start: time.Now(), borne: map[string]bool{}, lost: map[int]bool{},
+	}
+}
+
+func TestTheBackendHasFailed(t *testing.T) {
+	window := func(due, confirmed int64) stats.Window {
+		return stats.Window{Counts: map[string]int64{phone.Due: due, phone.Confirmed: confirmed}}
+	}
+	for name, c := range map[string]struct {
+		good int // a minute in which it works, or -1
+		due  int64
+		dead bool
+	}{
+		"never works":            {-1, 1000, true},
+		"works for one minute":   {2, 1000, false},
+		"works again at the end": {deadAfter - 1, 1000, false},
+		"nobody writes":          {-1, 1, false},
+	} {
+		r := goingOn(t, 1)
+		for i := range deadAfter * minute {
+			w := window(c.due, 0)
+			if i/minute == c.good {
+				w = window(c.due, c.due*6/10)
+			}
+			r.windows = append(r.windows, w)
+			if n := len(r.windows); n%minute == 0 {
+				r.failed(n)
+			}
+		}
+		if (r.dead != "") != c.dead || r.hurry() != r.dead {
+			t.Errorf("%s: %q, %q", name, r.dead, r.hurry())
+		}
+	}
+}
+
+// The plan goes on to more load while the backend is already dead. The stage in
+// which it died is the one that broke it.
+func TestTheStageInWhichItFailed(t *testing.T) {
+	r := goingOn(t, 1)
+	for i := range (2 + deadAfter) * minute {
+		confirmed := int64(1000)
+		if i >= 2*minute {
+			confirmed = 400
+		}
+		r.windows = append(r.windows, stats.Window{Index: i, Counts: map[string]int64{phone.Due: 1000, phone.Confirmed: confirmed}})
+		if n := len(r.windows); n%minute == 0 {
+			r.failed(n)
+		}
+	}
+	if r.dead == "" || r.died != 2*time.Minute+30*time.Second {
+		t.Fatalf("%q after %v", r.dead, r.died)
+	}
+	stages := []StageResult{{Name: "good", To: 125}, {Name: "bad", From: 125, To: 300}, {Name: "later", From: 300, To: 420}}
+	if s := stageOf(stages, r.died); s == nil || s.Name != "bad" {
+		t.Errorf("%+v", s)
+	}
+	if s := stageOf(nil, r.died); s != nil {
+		t.Errorf("%+v", s)
+	}
+}
+
+// After the controller stood still, the workers do not write all that was planned
+// for that time at once.
+func TestALateStage(t *testing.T) {
+	r := goingOn(t, 0)
+	r.start = time.Now().Add(-100 * time.Second)
+	hold := func(name string) plan.Stage {
+		return plan.Stage{Name: name, Hold: time.Minute, Level: level(10, 5, 1)}
+	}
+	if _, end, err := r.place(t.Context(), []plan.Stage{hold("first")}); err != nil || !end.Equal(r.start.Add(time.Minute)) {
+		t.Fatal(end, err)
+	}
+	before := time.Now()
+	first, end, err := r.place(t.Context(), []plan.Stage{hold("second"), hold("third")})
+	if err != nil || first != 1 {
+		t.Fatal(first, err)
+	}
+	second, third := r.placed[1], r.placed[2]
+	if second.Start.Before(before.Add(stopIn)) || second.Base != 60 || !third.Start.Equal(second.until) || third.Base != 120 || !end.Equal(second.Start.Add(2*time.Minute)) {
+		t.Errorf("%+v, %+v, end %v", second, third, end)
+	}
+	if n := r.planned(0, 100*time.Second); n != 60 {
+		t.Errorf("%.0f messages were planned so far", n)
+	}
+}
+
+func TestGoesOnWithoutAFewWorkers(t *testing.T) {
+	r := goingOn(t, 8)
+	for i := range r.crew.names {
+		r.crew.names[i] = string(rune('a' + i))
+	}
+	r.lose(3, "worker d is silent")
+	r.lose(3, "worker d is silent")
+	r.lose(5, "worker f is silent")
+	if r.hurry() != "" || r.fault != "worker d is silent" || len(r.signs) != 2 || !r.signs[0].Tool {
+		t.Errorf("%q, %q, %+v", r.hurry(), r.fault, r.signs)
+	}
+	if r.lose(0, "worker a is silent"); r.hurry() == "" {
+		t.Error("it goes on without three of eight workers")
+	}
+}
+
 func TestThePauseDrill(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		stop, pauses bool
 		err          error
@@ -396,7 +588,7 @@ func TestThePauseDrill(t *testing.T) {
 			t.Parallel()
 			s := newStand(t, plan.Timeline{
 				{Name: "first", Level: level(10, 5, 1), Hold: 20 * time.Second},
-				{Name: "pause", Level: level(10, 5, 1), Hold: time.Minute, Drill: plan.Pause, Check: plan.CheckLate, Descent: true},
+				{Name: "pause", Level: level(10, 5, 1), Hold: 40 * time.Second, Drill: plan.Pause, Check: plan.CheckLate, Descent: true},
 			}, site.Chat)
 			var paused atomic.Bool
 			s.options.Pause = func(context.Context) error { paused.Store(true); return c.err }
@@ -427,8 +619,12 @@ func (w watcher) Alarm(context.Context) (string, error) {
 }
 func (w watcher) Ready(context.Context) (string, error)    { return "", nil }
 func (w watcher) Backlog(context.Context) (float64, error) { return 0, nil }
+func (w watcher) State(context.Context) (monitor.State, error) {
+	return monitor.State{}, errors.New("only a run that looks for limits asks this")
+}
 
 func TestStopsInOrder(t *testing.T) {
+	t.Parallel()
 	for name, stop := range map[string]func(o *Options) context.Context{
 		"by hand": func(o *Options) context.Context {
 			ctx, cancel := context.WithCancel(context.Background())

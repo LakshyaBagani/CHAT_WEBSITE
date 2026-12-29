@@ -43,12 +43,13 @@ func folders(t *testing.T) (run, watched string) {
 	level := func(users int, sends float64) plan.Level { return plan.Level{Users: users, Sends: sends} }
 	stages := []control.StageResult{
 		{Name: "users_100", Level: level(100, 10), From: 0, To: 30, Verdict: control.Met},
-		{Name: "users_200", Level: level(200, 20), From: 30, To: 60, Verdict: control.Missed, Why: "single tick p99 is 900 ms, want at most 250"},
+		{Name: "users_200", Index: 1, Level: level(200, 20), From: 30, To: 60, Verdict: control.Missed, Why: "single tick p99 is 900 ms, want at most 250"},
 	}
-	write(t, run, control.ManifestFile, control.Manifest{RunID: "r1", Profile: "small", Start: start})
+	write(t, run, control.ManifestFile, control.Manifest{RunID: "r1", Profile: "small", StorageMode: "journal", Start: start})
 	write(t, run, control.ResultFile, control.Result{
 		RunID: "r1", Verdict: audit.Fail, Why: []string{"users_200: single tick"}, Best: &stages[0], Stages: stages, Seconds: 60,
-		Audit: &audit.Report{Verdict: audit.Pass, Planned: 900, Expected: 1000, Arrived: 1000},
+		Audit: &audit.Report{Verdict: audit.Pass, Planned: 900, Expected: 1000, Arrived: 1000, Stages: map[int]*audit.Stage{0: {Planned: 300}, 1: {Planned: 600, Missing: 7}}},
+		Signs: []control.Sign{{Elapsed: 41, What: "a disk is full"}, {Elapsed: 50, Tool: true, What: "worker a is too busy"}},
 		Whole: []gate.Check{{Name: "messages refused", Most: true, OK: true}, {Name: "pair_audio calls that were good", Limit: 1}},
 	})
 	r := stats.NewRecorder(start)
@@ -63,6 +64,8 @@ func folders(t *testing.T) (run, watched string) {
 			r.Count(at, phone.Sent, 1)
 			r.Count(at, phone.Copies, 3)
 			r.Count(at, phone.FirstTry, 1)
+			r.Count(at, phone.Confirmed, 1)
+			r.Time(phone.TwoTicks, at, at.Add(30*time.Millisecond))
 			r.Time(phone.Tick, at, at.Add(tick))
 		}
 		r.Count(at, "call_active_ms_direct_audio", 5000)
@@ -93,6 +96,13 @@ func folders(t *testing.T) (run, watched string) {
 		Lines:  map[string]map[logs.Level]int64{"chat": {logs.Error: 7, logs.Info: 93}},
 		Silent: map[string]time.Time{"app-2": start.Add(20 * time.Second), "app-3": {}}, Broken: 3,
 	})
+	write(t, watched, monitor.ReadingsFile, monitor.Reading{Time: start.Add(40 * time.Second), Values: map[string]map[string]monitor.Value{
+		"cassandra_requests": {`{scope="CASWrite"}`: 22, `{scope="Write"}`: 60, `{scope="Read"}`: 5},
+		"kafka_oldest":       {`{topic="chat.fanout"}`: 1.5},
+		"host_cpu":           {`{cluster="app",host="app-1"}`: 0.4, `{cluster="app",host="app-2"}`: 0.6, `{cluster="cassandra",host="cassandra-1"}`: 0.3},
+		"host_memory":        {`{cluster="app",host="app-1"}`: 0.5},
+		"host_network_in":    {`{cluster="app",host="app-1"}`: 2e6},
+	}})
 	return run, watched
 }
 
@@ -111,8 +121,10 @@ func TestReport(t *testing.T) {
 	}
 	text := r.Markdown()
 	for _, want := range []string{
-		"# Load test r1: FAIL", "100 users online and 10 messages/s (`users_100`)", "| users_200 | missed | 200 | 20 | 60 |", "- `users_200`: single tick p99 is 900 ms",
+		"# Load test r1: FAIL", "Storage mode of Chat: `journal`.", "100 users online and 10 messages/s (`users_100`)", "| users_200 | missed | 200 | 20 | 60 |", "- `users_200`: single tick p99 is 900 ms",
 		"| **Missing copies** | 0 |", "- after 35s, until the end: a machine is busy (worst value 0.97)", `| chat | error | 7 | 40s | 1 | append \| failed |`, "100 lines were collected from 1 programs, 7 of them are errors",
+		"| users_200 | 20 | 20 | – / – / – | – / – / – | 3", " | 7 | 0 | 0 |", "| users_200 | 1.10 | 3.00 | 0.25 | 1.5 s | 60%, 50%, –, 2/– | 30%, –, –, –/– |",
+		"- after 41s: a disk is full", "- after 50s (the load tool, not the backend): worker a is too busy",
 		"- ✓ messages refused is 0, want at most 0", "- ✕ pair_audio calls that were good is 0, want at least 1", "3 lines could not be read", "app-2 (after 20s), app-3 (all of them)",
 	} {
 		if !strings.Contains(text, want) {
@@ -132,7 +144,7 @@ func TestReport(t *testing.T) {
 	if err := read(filepath.Join(dir, ExportFile), &e); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.Files) != 4 || e.Verdict != "FAIL" || e.Files[0].Path != "run/manifest.json" || len(e.Files[0].SHA256) != 64 || e.Files[0].Bytes == 0 {
+	if len(e.Files) != 5 || e.Verdict != "FAIL" || e.Files[0].Path != "run/manifest.json" || len(e.Files[0].SHA256) != 64 || e.Files[0].Bytes == 0 {
 		t.Errorf("export: %+v", e)
 	}
 	from, to, err := Period(run, "users_200")
@@ -155,7 +167,7 @@ func TestReportOfHalfARun(t *testing.T) {
 	remove := func(name string) func(t *testing.T, run, watched string) {
 		return func(t *testing.T, run, watched string) {
 			dir := run
-			if name == monitor.SummaryFile {
+			if name == monitor.SummaryFile || name == monitor.ReadingsFile {
 				dir = watched
 			}
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
@@ -171,6 +183,7 @@ func TestReportOfHalfARun(t *testing.T) {
 	}{
 		"no monitor":  {remove(monitor.SummaryFile), "What the monitor has seen is missing", 2, false},
 		"no numbers":  {remove(control.WindowsFile), "Numbers of the run are missing", 2, false},
+		"no readings": {remove(monitor.ReadingsFile), "Numbers of the servers are missing", 2, false},
 		"no result":   {remove(control.ResultFile), "How the run ended is not known", 0, false},
 		"no manifest": {remove(control.ManifestFile), "manifest.json", 0, true},
 		"half a line at the end": {func(t *testing.T, run, _ string) {

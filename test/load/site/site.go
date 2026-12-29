@@ -23,15 +23,19 @@ import (
 // Site is the file run.json. It holds no secrets: those come from the
 // environment.
 type Site struct {
-	RunID    string       `json:"run_id"`
-	Profile  string       `json:"profile"`
-	Options  plan.Options `json:"options"`
-	Gateways []string     `json:"gateways"`
-	OTP      []string     `json:"otp"` // admin pages of the User service
-	Admin    Admin        `json:"admin"`
-	Workers  []Worker     `json:"workers"`
-	Agents   []Agent      `json:"agents"`
-	Monitor  string       `json:"monitor,omitempty"`
+	RunID   string       `json:"run_id"`
+	Profile string       `json:"profile"`
+	Options plan.Options `json:"options"`
+	// StorageMode is how Chat writes to Cassandra: today, split or journal. The
+	// report names it. Empty: not known.
+	StorageMode string `json:"storage_mode,omitempty"`
+
+	Gateways []string `json:"gateways"`
+	OTP      []string `json:"otp"` // admin pages of the User service
+	Admin    Admin    `json:"admin"`
+	Workers  []Worker `json:"workers"`
+	Agents   []Agent  `json:"agents"`
+	Monitor  string   `json:"monitor,omitempty"`
 	// Prometheus has the numbers of all programs, also those of the agents and of
 	// the monitor.
 	Prometheus string `json:"prometheus,omitempty"`
@@ -39,6 +43,39 @@ type Site struct {
 	Calls             calls.Options `json:"calls"`
 	AccountsPerSecond float64       `json:"accounts_per_second"` // of all workers together
 	CatchUpPerSecond  float64       `json:"catch_up_per_second"`
+	Caps              Caps          `json:"caps,omitzero"`
+	Repair            *Repair       `json:"repair,omitempty"` // nil: nothing is repaired
+}
+
+// Repair says how programs of the backend may be started again on AWS, with
+// Systems Manager. Everything that is not named here is refused.
+type Repair struct {
+	Region string `json:"region"`
+	Tag    string `json:"tag"` // the run_id that a machine must have
+	// Documents are the only two things that can be done: name and version.
+	Documents map[string]Document `json:"documents"` // diagnose, restart
+	// Services are those of a cluster that may be started again.
+	Services map[string][]string `json:"services"`
+}
+
+// Document is one of Systems Manager.
+type Document struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Caps are what the parts of the test can take at most. They are settings, or
+// were measured before the run. Zero: not known.
+type Caps struct {
+	ServerUsers int     `json:"server_users,omitempty"` // connections of one Connection server
+	WorkerUsers int     `json:"worker_users,omitempty"` // phones of one worker that writes
+	WorkerSends float64 `json:"worker_sends,omitempty"` // messages a second of one worker that writes
+	WorkerCalls int     `json:"worker_calls,omitempty"` // people in calls of one worker that calls
+	// CatchUpCopies is how many waiting copies a second people have got who came
+	// back, in a measurement before the run.
+	CatchUpCopies float64 `json:"catch_up_copies,omitempty"`
+	// Budget is the file with the prices of this run, for the package budget.
+	Budget string `json:"budget,omitempty"`
 }
 
 // Admin are the pages with metrics. A service can have several servers.
@@ -112,6 +149,9 @@ func (s *Site) Check(ctx context.Context) error {
 	var problems []error
 	if !safeName.MatchString(s.RunID) {
 		problems = append(problems, errors.New("run_id must be a short name in small letters"))
+	}
+	if !slices.Contains([]string{"", "today", "split", "journal"}, s.StorageMode) {
+		problems = append(problems, fmt.Errorf("storage_mode %q is not today, split or journal", s.StorageMode))
 	}
 	if len(s.Gateways) == 0 || len(s.OTP) == 0 {
 		problems = append(problems, errors.New("gateways and otp must have at least one address"))

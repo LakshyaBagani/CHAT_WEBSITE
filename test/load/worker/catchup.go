@@ -19,6 +19,9 @@ const (
 	quiet     = 15 * time.Second
 	syncLimit = 90 * time.Second // for one phone
 	syncTries = 3
+	// If nobody has managed it after this time, nobody will: the backend is gone, and
+	// all machines wait for the end.
+	hopeless = 4 * time.Minute
 )
 
 // catchUp opens the app of everybody who has been away, until nothing new comes.
@@ -31,17 +34,27 @@ func (p *play) catchUp(ctx context.Context, perSecond float64, longest time.Dura
 	p.leave.Wait()
 	var away []*phone.Phone
 	for i, u := range p.users {
-		if (i < int(p.most.Load()) || p.setup.Shape.Offline(u)) && !p.phones[i].Online() {
+		// Those who come in turns can have an open app now, but not everything yet.
+		if p.setup.Shape.Offline(u) || i < int(p.most.Load()) && !p.phones[i].Online() {
 			p.phones[i].Close() // it can be waiting to connect again
 			away = append(away, p.phones[i])
 		}
 	}
 	p.of.Store(int64(len(away)))
+	giveUp := time.AfterFunc(hopeless, func() {
+		if p.done.Load() == 0 {
+			cancel()
+		}
+	})
+	defer giveUp.Stop()
 	for range syncTries {
 		away = p.sync(ctx, away, perSecond)
 		if len(away) == 0 || ctx.Err() != nil {
 			break
 		}
+	}
+	for _, ph := range away {
+		p.world.Log.Add(evidence.Record{Kind: evidence.Absent, User: uint32(ph.User), At: time.Now().UnixMicro()})
 	}
 	return nil // the counts say whether some are missing
 }
@@ -80,6 +93,9 @@ func (p *play) finish() (evidence.Summary, error) {
 	p.once.Do(func() {
 		p.track.end()
 		p.calls.Close()
+		if p.people != nil {
+			p.people.close()
+		}
 		p.stop()
 		p.work.Wait()
 		p.extras.work.Wait()

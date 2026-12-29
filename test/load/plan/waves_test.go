@@ -35,11 +35,11 @@ func TestWaves(t *testing.T) {
 	from, ceiling := Level{Users: 10000, Sends: 1000, PairCalls: 50}, Level{Users: 60000, Sends: 30000, PairCalls: 500}
 	kinds := map[string]bool{}
 	for seed := range 50 {
-		w := Waves(seed, from, ceiling, time.Hour)
+		w := Waves(seed, from, ceiling, 0, time.Hour)
 		if err := (append(Timeline{{Name: "x", Hold: time.Second, Level: Level{Users: 10, Senders: 5, Sends: 1}}}, w...)).Check(); err != nil {
 			t.Fatalf("seed %d: %v", seed, err)
 		}
-		if !reflect.DeepEqual(w, Waves(seed, from, ceiling, time.Hour)) {
+		if !reflect.DeepEqual(w, Waves(seed, from, ceiling, 0, time.Hour)) {
 			t.Fatalf("seed %d gives different waves", seed)
 		}
 		if w.Length() > time.Hour {
@@ -72,6 +72,20 @@ func TestWaves(t *testing.T) {
 	for _, k := range []string{"jump", "surge", "flicker", "gap", "calm"} {
 		if !kinds[k] {
 			t.Errorf("there is never a %s", k)
+		}
+	}
+}
+
+// At the top, the waves go on until the shortest time is over.
+func TestWavesStayAtTheTop(t *testing.T) {
+	from, ceiling := Level{Users: 350000, Sends: 30000, PairCalls: 1500}, Level{Users: 350000, Sends: 100000, PairCalls: 1500}
+	for seed := range 50 {
+		w := Waves(seed, from, ceiling, 25*time.Minute, 30*time.Minute)
+		if l := w.Length(); l < 24*time.Minute || l > 30*time.Minute {
+			t.Errorf("seed %d takes %v", seed, l)
+		}
+		if sends := w.Peak().Sends; sends < 2*from.Sends {
+			t.Errorf("seed %d goes only up to %.0f messages a second", seed, sends)
 		}
 	}
 }

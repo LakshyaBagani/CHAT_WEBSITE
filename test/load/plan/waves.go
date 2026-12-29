@@ -13,10 +13,11 @@ import (
 // followed by a sudden drop. The backend must get through the wave and recover
 // in the calm after it.
 //
-// The waves go on until the ceiling or the time is reached; a run ends earlier
-// when a wave breaks the backend. The same seed always gives the same waves, so
+// The waves go on until the ceiling is reached, but not for less than the
+// shortest time, and never for more than the longest. A run ends earlier when a
+// wave breaks the backend, or with -go-on when the backend has failed for good. The same seed always gives the same waves, so
 // that a failure can be repeated.
-func Waves(seed int, from, ceiling Level, longest time.Duration) Timeline {
+func Waves(seed int, from, ceiling Level, shortest, longest time.Duration) Timeline {
 	r := rand.New(rand.NewPCG(uint64(seed), 0xb4ea)) //nolint:gosec // must be repeatable, not secret
 	between := func(a, b float64) float64 { return a + (b-a)*r.Float64() }
 	seconds := func(a, b float64) time.Duration { return time.Duration(between(a, b)) * time.Second }
@@ -73,7 +74,7 @@ func Waves(seed int, from, ceiling Level, longest time.Duration) Timeline {
 		}
 		t = append(t, wave...)
 		atTop := high.Sends >= possible(ceiling).Sends && high.Users >= ceiling.Users && high.PairCalls >= ceiling.PairCalls
-		if peak = high; atTop {
+		if peak = high; atTop && length >= shortest {
 			return t
 		}
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/host"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/phone"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 // State is the step of a run that a worker has finished, or is in.
@@ -60,6 +61,7 @@ type Setup struct {
 	FirstNumber int           `json:"first_number"` // of the phone numbers
 	PerSecond   float64       `json:"per_second"`   // accounts, and then groups
 	Calls       calls.Options `json:"calls"`
+	Talk        *talk.Profile `json:"talk,omitempty"` // nil: fixed texts and files, as in all older plans
 }
 
 // Command puts a stage on the track. Base is how many messages were planned
@@ -93,7 +95,7 @@ type Status struct {
 
 // The controller must be heard from.
 const (
-	haltAfter = 20 * time.Second  // then no more messages are written
+	haltAfter = 60 * time.Second  // then no more messages are written
 	endAfter  = 120 * time.Second // then the run ends
 )
 
@@ -121,24 +123,27 @@ type Worker struct {
 
 	preparing sync.Mutex // held by Prepare
 
-	mu       sync.Mutex
-	closed   bool
-	run      uint16
-	state    State
-	job      *job // the step that is running, or nil
-	done, of int
-	err      error
-	heard    time.Time     // from the controller
-	silence  time.Duration // before that
-	setup    Setup
-	backend  *phone.Backend
-	sessions []*phone.Session // of the own users, by their number
-	users    []uuid.UUID      // of everybody
-	made     map[int]uuid.UUID
-	groups   []uuid.UUID
-	play     *play
-	summary  evidence.Summary
-	trouble  trouble
+	mu     sync.Mutex
+	closed bool
+	run    uint16
+	// generation is the number of the newest controller of the run. Each one that
+	// takes over a run has a higher one.
+	generation int
+	state      State
+	job        *job // the step that is running, or nil
+	done, of   int
+	err        error
+	heard      time.Time     // from the controller
+	silence    time.Duration // before that
+	setup      Setup
+	backend    *phone.Backend
+	sessions   []*phone.Session // of the own users, by their number
+	users      []uuid.UUID      // of everybody
+	made       map[int]uuid.UUID
+	groups     []uuid.UUID
+	play       *play
+	summary    evidence.Summary
+	trouble    trouble
 }
 
 // job is a step that is running.

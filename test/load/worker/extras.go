@@ -18,12 +18,18 @@ import (
 )
 
 // What people do besides writing, in times a second for 100,000 users.
-var habits = []struct {
+var habits = []habit{
+	{"reconnect", 100, false}, {"profile", 200, false}, {"member", 10, true}, {"block", 5, true}, {"upload", 5, false}, {"download", 10, false},
+}
+
+// In a run that imitates a day, files have their own clock, and people put their
+// phones away.
+var daily = []habit{habits[0], habits[1], habits[2], habits[3], {"pocket", 100, false}}
+
+type habit struct {
 	name   string
 	often  float64
 	toggle bool // only the admins of the toggle groups can do it
-}{
-	{"reconnect", 100, false}, {"profile", 200, false}, {"member", 10, true}, {"block", 5, true}, {"upload", 5, false}, {"download", 10, false},
 }
 
 const (
@@ -40,6 +46,7 @@ const (
 // extras does what is in habits, and what goes with writing.
 type extras struct {
 	p     *play
+	dice  *mathrand.Rand // only run uses it
 	limit chan struct{}
 	work  sync.WaitGroup
 	file  []byte
@@ -56,8 +63,12 @@ type extras struct {
 }
 
 func newExtras(p *play) *extras {
+	seed := mathrand.Uint64()
+	if p.setup.Talk != nil {
+		seed = p.setup.Talk.Seed // the same people do the same again
+	}
 	e := &extras{
-		p: p, limit: make(chan struct{}, extrasLimit), credit: map[string]float64{}, turn: map[string]int{},
+		p: p, dice: mathrand.New(mathrand.NewPCG(seed, uint64(p.setup.Worker))), limit: make(chan struct{}, extrasLimit), credit: map[string]float64{}, turn: map[string]int{},
 		ready: map[fleet.User]app.Content{}, busy: map[fleet.User]bool{},
 	}
 	for i := range p.setup.Shape.Toggle {
@@ -79,6 +90,10 @@ func (e *extras) run(ctx context.Context) {
 	defer every.Stop()
 	shape := e.p.setup.Shape
 	watched, toggled := -1, -1
+	all := habits
+	if e.p.people != nil {
+		all = daily
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -97,24 +112,41 @@ func (e *extras) run(ctx context.Context) {
 			toggled = k
 			e.p.mine(1).Tell("app.state", map[string]any{"open": open})
 		}
-		users := e.p.track.Level(at).Users
+		users := e.p.track.Level(at).Crowd()
 		if users < fewUsers || shape.Pool == 0 {
 			continue
 		}
-		for _, h := range habits {
-			share := 1 / float64(shape.Workers())
-			if h.toggle {
-				share = float64(len(e.toggles)) / float64(max(shape.Toggle, 1))
-			}
-			e.mu.Lock()
-			e.credit[h.name] += max(h.often*float64(users)/100_000, seldom) * step.Seconds() * share
-			n := int(e.credit[h.name])
-			e.credit[h.name] -= float64(n)
-			e.mu.Unlock()
-			for range n {
+		for _, h := range all {
+			for range e.due(h, users, step) {
 				e.do(ctx, h.name)
 			}
 		}
+	}
+}
+
+// due is how often this worker must do something now, if that many users take
+// part and a time has gone by.
+func (e *extras) due(h habit, users int, step time.Duration) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.credit[h.name] += max(h.often*float64(users)/100_000, seldom) * step.Seconds() * e.share(h)
+	n := int(e.credit[h.name])
+	e.credit[h.name] -= float64(n)
+	return n
+}
+
+// share is the part of this worker: those of all workers together are 1.
+func (e *extras) share(h habit) float64 {
+	shape := e.p.setup.Shape
+	switch {
+	case h.toggle:
+		return float64(len(e.toggles)) / float64(max(shape.Toggle, 1))
+	case shape.Turn == 0 || shape.Chats == 0:
+		return 1 / float64(shape.Workers())
+	case e.p.setup.Worker >= shape.Chats:
+		return 0 // it has only people who hold calls, and they do nothing else
+	default:
+		return 1 / float64(shape.Chats)
 	}
 }
 
@@ -144,13 +176,13 @@ func (e *extras) start(ctx context.Context, name string, do func(ctx context.Con
 	return true
 }
 
-// anybody is an online user of this worker who holds no calls.
+// anybody is a user of this worker who takes part and holds no calls.
 func (e *extras) anybody() *phone.Phone {
-	n := int(e.p.opened.Load())
+	n := e.p.active()
 	if n == 0 {
 		return nil
 	}
-	i := mathrand.IntN(n)
+	i := e.dice.IntN(n)
 	if int(e.p.users[i]) < e.p.setup.Shape.Callers() {
 		return nil
 	}
@@ -168,10 +200,12 @@ func (e *extras) do(ctx context.Context, name string) {
 		who.Cut()
 		w.Stats.Count(time.Now(), "reconnects", 1)
 	case "profile":
-		a, b := fleet.User(mathrand.IntN(shape.Users)), fleet.User(mathrand.IntN(shape.Users))
+		a, b := fleet.User(e.dice.IntN(shape.Users)), fleet.User(e.dice.IntN(shape.Users))
 		e.start(ctx, name, func(ctx context.Context) error {
 			return who.Do(ctx, http.MethodGet, "/v1/users?ids="+w.UserID(a)+","+w.UserID(b), nil, nil)
 		})
+	case "pocket":
+		e.p.people.pocket(who, e.dice)
 	case "member", "block":
 		if len(e.toggles) == 0 {
 			return
@@ -182,6 +216,9 @@ func (e *extras) do(ctx context.Context, name string) {
 		e.mu.Unlock()
 		i := e.toggles[n%len(e.toggles)]
 		on := n/len(e.toggles)%2 == 0
+		if shape.Turn > 0 && !e.p.mine(e.admin(i)).Online() {
+			return // the crowd is still small
+		}
 		e.start(ctx, name, func(ctx context.Context) error { return e.toggle(ctx, name, i, on) })
 	case "upload":
 		e.mu.Lock()
@@ -191,7 +228,7 @@ func (e *extras) do(ctx context.Context, name string) {
 		e.mu.Lock()
 		var file string
 		if len(e.files) > 0 {
-			file = e.files[mathrand.IntN(len(e.files))]
+			file = e.files[e.dice.IntN(len(e.files))]
 		}
 		e.mu.Unlock()
 		if file != "" {

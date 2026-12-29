@@ -4,10 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+)
+
+// The heartbeat of the contract: a phone that hears nothing for 45 seconds
+// connects again.
+const (
+	pingEvery = 25 * time.Second
+	pongWait  = 10 * time.Second
 )
 
 // conn is one open WebSocket.
@@ -34,6 +42,27 @@ func (c *conn) put(kind, id string, data any) {
 	}
 }
 
+// beat closes the connection if the phone does not answer any more. It is not
+// done where frames are written: they would have to wait for the answer.
+func (c *conn) beat() {
+	every := time.NewTicker(pingEvery)
+	defer every.Stop()
+	for {
+		select {
+		case <-c.gone:
+			return
+		case <-every.C:
+			ctx, cancel := context.WithTimeout(context.Background(), pongWait)
+			err := c.socket.Ping(ctx)
+			cancel()
+			if err != nil {
+				_ = c.socket.CloseNow()
+				return
+			}
+		}
+	}
+}
+
 // CutAll closes all connections without a goodbye.
 func (b *Backend) CutAll() {
 	b.mu.Lock()
@@ -56,8 +85,9 @@ func (b *Backend) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = socket.CloseNow() }()
-	c := &conn{socket: socket, send: make(chan []byte, 4096), gone: make(chan struct{})}
+	c := &conn{socket: socket, send: make(chan []byte, 256), gone: make(chan struct{})}
 	defer close(c.gone)
+	go c.beat()
 	go func() {
 		for {
 			select {
@@ -83,7 +113,7 @@ func (b *Backend) socket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var f frame
-		if json.Unmarshal(body, &f) != nil {
+		if json.Unmarshal(body, &f) != nil || f.Type == "hello" && b.late() {
 			_ = socket.Close(websocket.StatusPolicyViolation, "")
 			return
 		}
@@ -91,14 +121,24 @@ func (b *Backend) socket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (b *Backend) late() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.turn("late", b.faults.Late)
+}
+
 func (b *Backend) handle(u *user, c *conn, f frame) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.requests[f.Type]++
+	if b.OnFrame != nil {
+		b.OnFrame(Frame{u.id, f.Type, f.ID, f.Data, time.Now()})
+	}
 	text := func(name string) string { s, _ := f.Data[name].(string); return s }
 	switch f.Type {
 	case "hello":
 		seq, _ := f.Data["saved_seq"].(float64)
+		b.confirm(u, int64(seq)) // the last ack can have been lost
 		u.conn = c
 		c.put("welcome", f.ID, map[string]any{"conn_id": uuid.NewString(), "server_time_ms": time.Now().UnixMilli()})
 		for waiting := u.log[min(int(seq), len(u.log)):]; len(waiting) > 0; waiting = waiting[min(256, len(waiting)):] {
@@ -113,6 +153,9 @@ func (b *Backend) handle(u *user, c *conn, f frame) {
 		b.confirm(u, int64(seq))
 	case "presence.watch":
 		c.put("presence.watching", f.ID, map[string]any{"allowed": true, "current": nil})
+	case "chat.read":
+		c.put("ok", f.ID, nil)
+		b.read(u, f)
 	case "typing":
 	case "call.start", "call.ringing", "call.accept", "call.decline", "call.hangup", "call.signal", "call.join":
 		b.call(u, c, f, text)
@@ -143,6 +186,10 @@ func (b *Backend) message(u *user, c *conn, f frame) {
 		reply("msg.reject", map[string]any{"reason": "prev_missing", "last_id": last})
 		return
 	}
+	if reason := b.forbidden(u, id, f.Data["content"]); reason != "" {
+		reply("msg.reject", map[string]any{"reason": reason})
+		return
+	}
 	if b.turn("refuse", faults.Refuse) {
 		reply("msg.reject", map[string]any{"reason": "not_allowed"})
 		return
@@ -169,6 +216,12 @@ func (b *Backend) message(u *user, c *conn, f frame) {
 	to, seen := []string{id}, map[string]any{"kind": "direct", "id": u.id}
 	if kind == "group" {
 		to, seen = b.groups[id], chat
+	} else if other := b.users[id]; other != nil && other.blocked[u.id] {
+		to = nil // the sender must not learn of it
+	}
+	if b.OnSave != nil {
+		content, _ := f.Data["content"].(map[string]any)
+		b.OnSave(Saved{u.id, f.ID, id, slices.DeleteFunc(slices.Clone(to), func(m string) bool { return m == u.id }), content, time.Now()})
 	}
 	for _, person := range to {
 		if person == u.id {
@@ -203,6 +256,42 @@ func (b *Backend) message(u *user, c *conn, f frame) {
 	}
 }
 
+// forbidden is why somebody may not write this, or "". It needs mu.
+func (b *Backend) forbidden(u *user, chat string, content any) string {
+	switch {
+	case b.removed[chat+u.id]:
+		return "not_member"
+	case u.blocked[chat]:
+		return "you_blocked_user"
+	}
+	c, _ := content.(map[string]any)
+	for _, kind := range []string{"edit", "delete"} {
+		change, _ := c[kind].(map[string]any)
+		target, _ := change["target_id"].(string)
+		if _, own := u.saved[target]; change != nil && !own {
+			return "not_allowed"
+		}
+	}
+	return ""
+}
+
+// read tells the senders how far somebody has read. It needs mu.
+func (b *Backend) read(u *user, f frame) {
+	if !b.Reads {
+		return
+	}
+	chat, _ := f.Data["chat"].(map[string]any)
+	if chat["kind"] == "direct" {
+		chat = map[string]any{"kind": "direct", "id": u.id}
+	}
+	all, _ := f.Data["read"].([]any)
+	for _, one := range all {
+		r, _ := one.(map[string]any)
+		sender, _ := r["sender_id"].(string)
+		b.add(sender, entry{"receipts": []map[string]any{{"chat": chat, "from_user_id": u.id, "kind": "read", "up_to": r["up_to"]}}})
+	}
+}
+
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {
@@ -230,24 +319,47 @@ func (b *Backend) add(to string, e entry) {
 	}
 }
 
+// ticked reports whether the sender of a message gets ticks for it. Reactions,
+// edits and deletes have none.
+func ticked(m map[string]any) bool {
+	content, _ := m["content"].(map[string]any)
+	for _, kind := range []string{"reaction", "edit", "delete"} {
+		if content[kind] != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // confirm writes the second ticks. It needs mu.
 func (b *Backend) confirm(u *user, seq int64) {
 	seq = min(seq, u.seq)
 	if seq <= u.acked {
 		return
 	}
-	latest := map[string]map[string]any{}
+	type chain struct{ sender, group string }
+	latest := map[chain]map[string]any{}
 	for _, e := range u.log[u.acked:seq] {
 		m, _ := e["message"].(map[string]any)
-		if chat, _ := m["chat"].(map[string]any); chat["kind"] == "direct" {
-			sender, _ := m["sender_id"].(string)
-			latest[sender] = m
+		if m == nil || e["own"] == true || !ticked(m) {
+			continue
 		}
+		c := chain{}
+		c.sender, _ = m["sender_id"].(string)
+		if chat, _ := m["chat"].(map[string]any); chat["kind"] == "group" {
+			c.group, _ = chat["id"].(string)
+		}
+		latest[c] = m
 	}
+	clear(u.log[u.acked:seq]) // nobody asks for them again, and there can be millions
 	u.acked = seq
-	for sender, m := range latest {
-		b.add(sender, entry{"receipts": []map[string]any{{
-			"chat": map[string]any{"kind": "direct", "id": u.id}, "from_user_id": u.id, "kind": "delivered",
+	for c, m := range latest {
+		chat := map[string]any{"kind": "direct", "id": u.id}
+		if c.group != "" {
+			chat = map[string]any{"kind": "group", "id": c.group}
+		}
+		b.add(c.sender, entry{"receipts": []map[string]any{{
+			"chat": chat, "from_user_id": u.id, "kind": "delivered",
 			"up_to": map[string]any{"saved_at_ms": m["saved_at_ms"], "message_id": m["message_id"]},
 		}}})
 	}

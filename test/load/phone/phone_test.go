@@ -31,6 +31,7 @@ type street struct {
 	phones  []*Phone
 	dir     string
 	log     *evidence.Writer
+	counted int // how often count was asked
 }
 
 // newStreet makes phones that know each other: one worker's worth of a fleet.
@@ -100,9 +101,11 @@ func (s *street) open(phones ...*Phone) {
 	})
 }
 
-// count adds up a counter over all windows.
+// count adds up a counter over all windows. Each time it closes later ones, so it
+// can be asked again.
 func (s *street) count(name string) (n int64) {
-	s.world.Stats.Tick(time.Now().Add(time.Minute), func() map[string]int64 { return nil })
+	s.counted++
+	s.world.Stats.Tick(time.Now().Add(time.Duration(s.counted)*time.Minute), func() map[string]int64 { return nil })
 	for _, w := range s.world.Stats.Since(0) {
 		n += w.Counts[name]
 	}
@@ -151,7 +154,7 @@ func TestNothingIsLostWhenTheNetworkBreaks(t *testing.T) {
 	s.open(online...)
 	const messages = 1500
 	for n := range uint64(messages) {
-		m, ok := shape.Next(n, shape.Users, shape.Users, fleet.NoSkew)
+		m, ok := shape.Next(n, shape.Users, shape.Users, 0, fleet.NoSkew)
 		if !ok {
 			t.Fatal("nobody writes")
 		}
@@ -167,6 +170,9 @@ func TestNothingIsLostWhenTheNetworkBreaks(t *testing.T) {
 	r := s.audit()
 	if r.Verdict != audit.Pass || r.Planned != messages || r.Confirmed != messages || r.ArrivedLate == 0 {
 		t.Fatalf("%+v, problems %v", r, s.world.Problems())
+	}
+	if r.Ticks < int64(shape.Users) {
+		t.Errorf("only %d chats have ticks", r.Ticks)
 	}
 	if got := s.count(Due); got != messages {
 		t.Errorf("%d messages were planned", got)
@@ -200,7 +206,7 @@ func TestFaultsOfTheBackendAreFound(t *testing.T) {
 			s.backend.Break(c.faults)
 			s.open(s.phones...)
 			for n := range uint64(400) {
-				m, _ := shape.Next(n, shape.Users, shape.Users, fleet.NoSkew)
+				m, _ := shape.Next(n, shape.Users, shape.Users, 0, fleet.NoSkew)
 				s.phones[m.From].Write(m, app.Say(Words(m.Bytes)), time.Now())
 			}
 			r := s.audit()
@@ -245,6 +251,38 @@ func TestClosingDuringARefreshKeepsTheLogin(t *testing.T) {
 	<-ended
 	if err := p.renew(t.Context(), true); err != nil {
 		t.Errorf("the next refresh: %v", err)
+	}
+}
+
+// A server or a connection can end between a refresh and its answer.
+func TestTheAnswerToARefreshIsLost(t *testing.T) {
+	s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
+	p := s.phones[0]
+	s.backend.Break(fake.Faults{Unheard: 2, Twice: true})
+	for range 2 {
+		if err := p.renew(t.Context(), true); err != nil {
+			t.Errorf("the backend takes the old token once more: %v", err)
+		}
+	}
+	if n := s.backend.Requests()["POST /v1/auth/refresh"]; n != 3 {
+		t.Errorf("%d requests", n)
+	}
+	s.backend.Break(fake.Faults{Unheard: 1})
+	p.session.expires = time.Now()
+	p.Open(context.Background())
+	s.until("the login is over", func() bool { return s.count("logins_lost") == 1 })
+	if n := s.count(LoggedOut); n != 0 || len(s.world.Problems()) != 0 {
+		t.Errorf("this is not the fault of the backend: %d, %v", n, s.world.Problems())
+	}
+}
+
+// Under much load, a hello can come too late for the server. The phone comes again.
+func TestALateHelloIsNoProblem(t *testing.T) {
+	s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
+	s.backend.Break(fake.Faults{Late: 2})
+	s.open(s.phones...)
+	if n := s.count(Failed); n != 1 || len(s.world.Problems()) != 0 {
+		t.Errorf("%d failed connections, %v", n, s.world.Problems())
 	}
 }
 
@@ -416,6 +454,37 @@ func TestLostAnswerOfARequestDoesNotHang(t *testing.T) {
 	s.phones[0].Cut()
 	if err := <-done; err == nil {
 		t.Error("an answer without a connection")
+	}
+}
+
+// Only who was cut off by the tool is away on purpose, and only until it may connect
+// again.
+func TestWhoWasCutOffRests(t *testing.T) {
+	s := newStreet(t, fleet.Shape{Users: 3, Chats: 1})
+	s.phones[2].Cut() // is not even open
+	s.open(s.phones...)
+	if n := s.world.Resting(); n != 0 {
+		t.Fatalf("%d phones rest, and all are online", n)
+	}
+	s.phones[0].Cut()
+	s.phones[1].Cut()
+	s.until("two phones rest", func() bool { return s.world.Resting() == 2 })
+	if s.phones[0].Online() || !s.phones[2].Online() {
+		t.Error("the wrong phone is away")
+	}
+	s.phones[1].Close() // somebody else can end the wait
+	if n := s.world.Resting(); n != 1 {
+		t.Errorf("%d phones rest after one was closed", n)
+	}
+	s.until("the phone is back", s.phones[0].Online)
+	if n := s.world.Resting(); n != 0 {
+		t.Errorf("%d phones rest, and nobody is cut off", n)
+	}
+	s.backend.CutAll()
+	s.until("the backend has ended the connections", func() bool { return !s.phones[0].Online() && !s.phones[2].Online() })
+	time.Sleep(50 * time.Millisecond)
+	if n := s.world.Resting(); n != 0 {
+		t.Errorf("%d phones rest, and the backend has ended the connections", n)
 	}
 }
 

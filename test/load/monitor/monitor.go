@@ -68,12 +68,13 @@ type Monitor struct {
 
 	mu        sync.Mutex
 	judge     *judge
-	incidents []Incident // that are over
-	backlog   float64
-	seen      map[string]bool // signals that had a value
-	good      time.Time       // the last look that worked, or zero
-	failed    string          // why the last one did not
-	holes     int             // looks without all values for the charts
+	incidents []Incident         // that are over
+	facts     map[string]float64 // of the last look that worked
+	up        map[string]Members // of the last look, or nil
+	seen      map[string]bool    // signals that had a value
+	good      time.Time          // the last look that worked, or zero
+	failed    string             // why the last one did not
+	holes     int                // looks without all values for the charts
 }
 
 // New opens the files.
@@ -81,7 +82,7 @@ func New(o Options) (*Monitor, error) {
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("monitor: %w", err)
 	}
-	m := &Monitor{Options: o, start: time.Now(), judge: newJudge(), seen: map[string]bool{}, files: map[string]*os.File{}, backlog: math.NaN()}
+	m := &Monitor{Options: o, start: time.Now(), judge: newJudge(), seen: map[string]bool{}, files: map[string]*os.File{}}
 	if o.Site.Prometheus != "" {
 		m.prom = prom.NewClient(o.Site.Prometheus)
 	}
@@ -129,7 +130,9 @@ func (m *Monitor) Check(ctx context.Context) error {
 	for _, r := range Rules {
 		ask(r.Name, r.Expr)
 	}
-	ask("backlog", backlog)
+	for _, f := range slices.Concat(facts, []Signal{{"servers", serversExpr}, {"containers", containersExpr}}) {
+		ask(f.Name, f.Expr)
+	}
 	return g.Wait()
 }
 
@@ -200,7 +203,7 @@ func (m *Monitor) look(ctx context.Context, now time.Time) {
 	defer cancel()
 	at := now.Add(-lag)
 	bad := make([][]prom.Series, len(Rules))
-	left := math.NaN()
+	known := make([]float64, len(facts))
 	g, asking := errgroup.WithContext(ctx)
 	g.SetLimit(atOnce)
 	for i, r := range Rules {
@@ -209,14 +212,21 @@ func (m *Monitor) look(ctx context.Context, now time.Time) {
 			return err
 		})
 	}
-	g.Go(func() error {
-		list, err := m.prom.Query(asking, backlog, at)
-		if err == nil && len(list) == 1 {
-			left = list[0].Point.Value // nobody else writes it
-		}
-		return err
-	})
-	m.took(now, bad, left, g.Wait())
+	for i, f := range facts {
+		g.Go(func() error {
+			known[i] = math.NaN()
+			list, err := m.prom.Query(asking, f.Expr, at)
+			if err == nil && len(list) == 1 {
+				known[i] = list[0].Point.Value
+			}
+			return err
+		})
+	}
+	var servers, containers []prom.Series
+	g.Go(func() (err error) { servers, err = m.prom.Query(asking, serversExpr, at); return err })
+	g.Go(func() (err error) { containers, err = m.prom.Query(asking, containersExpr, at); return err })
+	err := g.Wait()
+	m.took(now, bad, known, members(servers, containers), err)
 	m.read(ctx, Reading{Time: now.UTC(), Values: map[string]map[string]Value{}}, at)
 }
 
@@ -256,17 +266,22 @@ func (m *Monitor) read(ctx context.Context, r Reading, at time.Time) {
 }
 
 // took notes what is bad. After an error the rules stay as they were.
-func (m *Monitor) took(now time.Time, bad [][]prom.Series, left float64, err error) {
+func (m *Monitor) took(now time.Time, bad [][]prom.Series, known []float64, up map[string]Members, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
 		if m.failed == "" {
 			m.Log.Warn("Prometheus does not answer", "err", err)
 		}
-		m.failed = err.Error()
+		m.failed, m.up = err.Error(), nil // an old answer must not allow a restart
 		return
 	}
-	m.failed, m.good, m.backlog = "", now, left
+	m.failed, m.good, m.facts, m.up = "", now, map[string]float64{}, up
+	for i, f := range facts {
+		if !math.IsNaN(known[i]) {
+			m.facts[f.Name] = known[i]
+		}
+	}
 	for i, r := range Rules {
 		began, ended := m.judge.look(now, r, bad[i])
 		for _, x := range began {
@@ -331,13 +346,24 @@ func (m *Monitor) samples(ctx context.Context) []prom.Sample {
 
 // State is what the controller must know.
 type State struct {
-	Now     time.Time  `json:"now"`
-	Blind   string     `json:"blind,omitempty"` // why nothing is known
-	Stop    string     `json:"stop,omitempty"`  // why the run must end
-	Doubt   string     `json:"doubt,omitempty"` // why it must end soon, if this goes on
-	Backlog *Value     `json:"backlog,omitempty"`
-	Open    []Incident `json:"open,omitempty"`
-	Errors  []Problem  `json:"errors,omitempty"` // the most frequent ones
+	Now     time.Time `json:"now"`
+	Blind   string    `json:"blind,omitempty"` // why nothing is known
+	Stop    string    `json:"stop,omitempty"`  // why the run must end
+	Doubt   string    `json:"doubt,omitempty"` // why it must end soon, if this goes on
+	Age     float64   `json:"age_s"`           // since the last look that worked
+	Backlog *Value    `json:"backlog,omitempty"`
+	// The others are for a run that looks for limits. One that is not there is not
+	// known.
+	Oldest   *Value `json:"oldest_s,omitempty"`    // how long the oldest work has waited
+	Spread   *Value `json:"spread,omitempty"`      // most connections of one server against the average
+	DiskLeft *Value `json:"disk_left_s,omitempty"` // until a disk of Cassandra is 80% full; not there if none grows
+
+	// Up says for each kind of program how many of its servers answer. It is not
+	// there if the last look did not work.
+	Up map[string]Members `json:"up,omitempty"`
+
+	Open   []Incident `json:"open,omitempty"`
+	Errors []Problem  `json:"errors,omitempty"` // the most frequent ones
 }
 
 // State says how things are.
@@ -349,18 +375,29 @@ func (m *Monitor) State() State {
 	if m.prom == nil {
 		return s
 	}
-	if !math.IsNaN(m.backlog) {
-		b := Value(m.backlog)
-		s.Backlog = &b
-	}
+	s.Backlog, s.Oldest, s.Spread, s.DiskLeft = m.fact(backlogFact), m.fact(oldestFact), m.fact(spreadFact), m.fact(diskFact)
+	s.Up = m.up // it is replaced and never changed
 	if m.good.IsZero() {
 		s.Blind = "there are no numbers yet " + m.failed
-	} else if quiet := time.Since(m.good); quiet > blindAfter {
-		s.Blind = fmt.Sprintf("no numbers for %.0f s: %s", quiet.Seconds(), m.failed)
+	} else {
+		quiet := time.Since(m.good)
+		if s.Age = quiet.Seconds(); quiet > blindAfter {
+			s.Blind = fmt.Sprintf("no numbers for %.0f s: %s", quiet.Seconds(), m.failed)
+		}
 	}
 	s.Stop = together(slices.DeleteFunc(m.judge.open(), func(i Incident) bool { return !i.Stop }))
 	s.Doubt = together(m.judge.doubts())
 	return s
+}
+
+// fact is nil if it is not known. It needs mu.
+func (m *Monitor) fact(name string) *Value {
+	f, ok := m.facts[name]
+	if !ok {
+		return nil
+	}
+	v := Value(f)
+	return &v
 }
 
 func together(list []Incident) string {

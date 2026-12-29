@@ -7,16 +7,29 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
 // Level is an amount of load.
 type Level struct {
-	Users      int     `json:"users"`
+	Users int `json:"users"`
+	// Active is how many of the users write, get messages and do everything else.
+	// The others are only connected. Zero: all users.
+	Active     int     `json:"active,omitempty"`
 	Senders    int     `json:"senders"`
 	Sends      float64 `json:"sends_per_s"`
 	PairCalls  int     `json:"pair_calls"`
 	GroupRooms int     `json:"group_rooms"`
+}
+
+// Crowd is how many users take part in more than being connected.
+func (l Level) Crowd() int {
+	if l.Active == 0 {
+		return l.Users
+	}
+	return min(l.Active, l.Users)
 }
 
 // Drill is something special that happens during a stage.
@@ -49,6 +62,20 @@ const (
 	CheckNone Check = "none" // nothing: a burst is only watched
 )
 
+// Phase is a part of a run that looks for more than one limit.
+type Phase string
+
+// The phases, in their order.
+const (
+	NoPhase     Phase = ""
+	Rising      Phase = "waves"       // everything grows together, with bursts and valleys
+	Reference   Phase = "reference"   // the load that all limits are compared with
+	Throughput  Phase = "throughput"  // only the messages grow
+	Connections Phase = "connections" // only the connected users grow
+	Combined    Phase = "combined"    // everything grows together, as far as each limit allows
+	Recovery    Phase = "recovery"    // back to the first two users
+)
+
 // Stage goes from the level before it to its own, and then holds it.
 type Stage struct {
 	Name  string        `json:"name"`
@@ -66,10 +93,27 @@ type Stage struct {
 	Chained bool `json:"chained,omitempty"`
 	// Descent stages are used to end the run, also after a failed check.
 	Descent bool `json:"descent,omitempty"`
+
+	Phase Phase `json:"phase,omitempty"`
+	// Row is the number of the stage in the table of the agreed plan. Zero: the
+	// search has added it.
+	Row     int    `json:"row,omitempty"`
+	Purpose string `json:"purpose,omitempty"`
 }
 
 // Length is the time of the whole stage.
 func (s Stage) Length() time.Duration { return s.Ramp + s.Hold }
+
+// Named reports whether the name of a stage ends with a word. The second stage with
+// the same name has a number behind it.
+func Named(name, what string) bool {
+	if i := strings.LastIndex(name, "_"); i > 0 {
+		if _, err := strconv.Atoi(name[i+1:]); err == nil {
+			name = name[:i]
+		}
+	}
+	return strings.HasSuffix(name, what)
+}
 
 // Timeline is a list of stages from the first second to the last.
 type Timeline []Stage
@@ -96,12 +140,16 @@ func (s Stage) At(before Level, after time.Duration) Level {
 	mix := func(a, b int) int { return int(math.Round(s.Curve.between(float64(a), float64(b), f))) }
 	l := Level{
 		Users:      mix(before.Users, s.Level.Users),
+		Active:     mix(before.Crowd(), s.Level.Crowd()),
 		Senders:    mix(before.Senders, s.Level.Senders),
 		Sends:      s.Curve.between(before.Sends, s.Level.Sends, f),
 		PairCalls:  mix(before.PairCalls, s.Level.PairCalls),
 		GroupRooms: mix(before.GroupRooms, s.Level.GroupRooms),
 	}
-	l.Senders = min(l.Senders, l.Users)
+	if l.Active >= l.Users {
+		l.Active = 0
+	}
+	l.Senders = min(l.Senders, l.Crowd())
 	return l
 }
 

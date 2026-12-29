@@ -16,10 +16,13 @@ import (
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/audit"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/budget"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/control"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/gate"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/logs"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/monitor"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/repair"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/report"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/site"
 )
@@ -27,17 +30,30 @@ import (
 // errVerdict makes the program end with an error when the run was not good.
 var errVerdict = errors.New("the run is not good")
 
+// saveIn is the time for all after the load: the last answers, everybody who was
+// away, the evidence, the audit, the report and the copies.
+const saveIn = time.Hour
+
 func runPlan(ctx context.Context, args []string) error {
-	config, out, pause, unwatched := "run.json", "runs", "", false
+	config, out, pause, mend, folder, unwatched := "run.json", "runs", "", "", "", false
+	extra := time.Duration(-1)
 	o := control.Options{Limits: gate.Goals, Seed: rand.Uint64(), Version: version(), Log: logger()}
 	read := func(s *site.Site) error {
 		return options("run", args, func(f *flag.FlagSet) {
 			f.StringVar(&config, "config", config, "the file with all addresses")
 			f.StringVar(&out, "out", out, "folder in which the run gets its own")
 			planFlags(f, &s.Profile, &s.Options)
-			f.BoolVar(&o.GoOn, "go-on", false, "also after missed goals; for a laptop")
+			f.BoolVar(&o.GoOn, "go-on", false, "until the backend has failed for good; all other problems are only noted")
+			f.Func("expires", "when all machines are deleted, like 2006-01-02T15:04:05Z; the load ends an hour before, so that all can be saved", func(s string) error {
+				at, err := time.Parse(time.RFC3339, s)
+				o.End = at.Add(-saveIn)
+				return err
+			})
 			f.BoolVar(&unwatched, "unwatched", false, "without a monitor; for a laptop")
 			f.StringVar(&pause, "pause-command", "", "shell command that pauses the master of a Chat shard for a while")
+			f.StringVar(&mend, "repair-command", "", "axes_small: shell command that starts a program again; it gets diagnose or restart, the program and a token")
+			f.DurationVar(&extra, "extra", extra, "axes250 and axes_small: how much longer than the plan the load may last, for small steps, repairs and long holds; negative: all that was approved, or in proportion to 2h for axes250")
+			f.StringVar(&folder, "resume", "", "go on with the run in this `folder`, whose controller has crashed; its plan and its end stay as they were")
 			f.Uint64Var(&o.Seed, "traffic-seed", o.Seed, "who writes to whom; default: random")
 			f.Float64Var(&s.AccountsPerSecond, "accounts", s.AccountsPerSecond, "how many accounts are made in a second")
 		})
@@ -71,8 +87,28 @@ func runPlan(ctx context.Context, args []string) error {
 			return exec.CommandContext(ctx, "sh", "-c", pause).Run() //nolint:gosec // the operator's own command
 		}
 	}
+	var prices *budget.Prices
+	if s.Caps.Budget != "" {
+		if prices, err = budget.Load(s.Caps.Budget); err != nil {
+			return err
+		}
+		o.Money = prices
+	}
+	if o.Extra, err = extraFor(s, prices, extra); err != nil {
+		return err
+	}
+	if err := repairs(ctx, &o, s, mend, folder != ""); err != nil {
+		return err
+	}
+	if c, ok := o.Operator.(interface{ Close() }); ok {
+		defer c.Close() // waits for the last command
+	}
 	o.Site, o.Dir = s, filepath.Join(out, s.RunID+time.Now().UTC().Format("-0102T150405"))
-	r, err := control.Run(ctx, o)
+	begin := control.Run
+	if folder != "" {
+		o.Dir, begin = folder, control.Resume
+	}
+	r, err := begin(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -82,6 +118,66 @@ func runPlan(ctx context.Context, args []string) error {
 	}
 	if r.Verdict != audit.Pass {
 		return errVerdict
+	}
+	return nil
+}
+
+// extraFor is how much longer than the plan the load may last. asked is negative
+// if nobody has said it.
+func extraFor(s *site.Site, prices *budget.Prices, asked time.Duration) (time.Duration, error) {
+	t, err := plan.New(s.Profile, s.Options)
+	if err != nil {
+		return 0, err
+	}
+	if !slices.ContainsFunc(t, func(x plan.Stage) bool { return x.Phase != plan.NoPhase }) {
+		if asked > 0 {
+			return 0, fmt.Errorf("-extra is only for plans that look for limits, and %s does not", s.Profile)
+		}
+		return 0, nil
+	}
+	if prices == nil {
+		if s.Repair != nil {
+			return 0, errors.New("the config file belongs to AWS, but it names no budget: nobody has approved the money and the time")
+		}
+		if asked < 0 {
+			asked = usualExtra(t)
+		}
+		return asked, nil
+	}
+	approved := prices.Extra()
+	if asked > approved {
+		return 0, fmt.Errorf("-extra is %v, but only %v are approved", asked, approved)
+	}
+	if asked < 0 {
+		asked = approved
+	}
+	return asked, nil
+}
+
+// onLaptop are the programs of deploy/compose.yaml that keep no data. The command
+// itself decides too.
+var onLaptop = []string{
+	"chat-1", "chat-2", "chat-3", "connection-1", "connection-2", "user", "group", "presence", "media", "call", "notification", "gateway",
+}
+
+// repairs says who starts programs of the backend again. Without the site and
+// without a command, nobody does. A run that goes on must come to its end in order,
+// so there a machine that does not listen is only noted.
+func repairs(ctx context.Context, o *control.Options, s *site.Site, command string, goesOn bool) error {
+	switch {
+	case command != "" && s.Repair != nil:
+		return errors.New("-repair-command is for a laptop, and the config file has its own way to repair")
+	case command != "":
+		o.Operator, o.OperatorName = repair.NewShell(command, onLaptop), "command"
+	case s.Repair != nil:
+		operator, err := repair.NewSSM(ctx, s)
+		if err != nil && (operator == nil || !goesOn) {
+			return err
+		}
+		if err != nil {
+			o.Log.Warn("not every program can be started again from here on", "why", err)
+		}
+		o.Operator, o.OperatorName = operator, "ssm"
 	}
 	return nil
 }
@@ -315,6 +411,9 @@ func writeReport(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(text)
+	if err := r.WriteStages(run); err != nil {
+		return err
+	}
 	if dir != "" && ctx.Err() == nil {
 		return report.WriteExport(dir, r, run, watched)
 	}

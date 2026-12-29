@@ -3,7 +3,9 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -17,8 +19,10 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/evidence"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fake"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/fleet"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/phone"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/stats"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/talk"
 )
 
 const token access.Token = "a-secret-for-the-tests"
@@ -63,7 +67,11 @@ func (j *journal) with(part string) (found []string) {
 // newCrew prepares workers the way the controller does it.
 func newCrew(t *testing.T, shape fleet.Shape) *crew {
 	t.Helper()
-	b := fake.New()
+	return crewWith(t, shape, nil, fake.New())
+}
+
+func crewWith(t *testing.T, shape fleet.Shape, day *talk.Profile, b *fake.Backend) *crew {
+	t.Helper()
 	t.Cleanup(b.Close)
 	c := &crew{T: t, backend: b, shape: shape}
 	for i := range shape.Workers() {
@@ -73,7 +81,7 @@ func newCrew(t *testing.T, shape fleet.Shape) *crew {
 		t.Cleanup(server.Close)
 		c.workers = append(c.workers, w)
 		c.clients = append(c.clients, NewClient(server.URL, token))
-		c.must(c.clients[i].Prepare(t.Context(), Setup{Run: 9, Worker: i, Shape: shape, Gateways: []string{b.URL}, Codes: []string{b.URL}, PerSecond: 5000}))
+		c.must(c.clients[i].Prepare(t.Context(), Setup{Run: 9, Worker: i, Shape: shape, Gateways: []string{b.URL}, Codes: []string{b.URL}, PerSecond: 5000, Talk: day}))
 	}
 	c.reach(Accounts)
 	var lists [][]uuid.UUID
@@ -410,5 +418,77 @@ func TestCommandsAtTheWrongMoment(t *testing.T) {
 	}
 	if _, err := good.Summary(ctx); err == nil {
 		t.Error("there is a summary without a run")
+	}
+}
+
+// Some users are only connected, and those who are away come online in turns.
+func TestARunWithTurns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
+	t.Parallel()
+	const crowd, everybody = 150, 210
+	shape := fleet.Shape{Seed: 2, Users: everybody, Pool: 62, Chats: 3, Toggle: 2, Turn: 600 * time.Millisecond}
+	c := newCrew(t, shape)
+	level := func(users, active int) plan.Level {
+		return plan.Level{Users: users, Active: active, Senders: 50, Sends: 60}
+	}
+	end := c.follow(
+		plan.Stage{Name: "up", Phase: plan.Rising, Ramp: 3 * time.Second, Hold: 6 * time.Second, Level: level(crowd, 0)},
+		plan.Stage{Name: "connections", Phase: plan.Connections, Ramp: 4 * time.Second, Hold: 12 * time.Second, Level: level(everybody, crowd)},
+	)
+	most, atEnd := 0, 0
+	for time.Now().Before(end) {
+		at := time.Now()
+		atEnd = c.backend.Connected()
+		if most = max(most, atEnd); at.Before(c.last.Start) && atEnd > crowd {
+			t.Fatalf("%d connections, but there are only %d users", atEnd, crowd)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if most > everybody || atEnd < everybody-2 {
+		t.Errorf("up to %d connections and %d at the end, want %d", most, atEnd, everybody)
+	}
+	r, windows := c.finish()
+	want := int64(Number(c.base))
+	if r.Verdict != audit.Pass || r.Planned != want || r.Confirmed != want {
+		t.Fatalf("want %d messages: %+v", want, r)
+	}
+	due, away, fetched := sum(windows, phone.CopiesDue), sum(windows, phone.AwayDue), sum(windows, phone.Fetched)
+	if due != r.Expected {
+		t.Errorf("%d copies were due, but %d are expected", due, r.Expected)
+	}
+	if share := float64(away) / float64(due); share < 0.08 || share > 0.13 {
+		t.Errorf("%.3f of the copies were for people who were away", share)
+	}
+	if math.Abs(float64(fetched-away)) > 0.1*float64(away) || sum(windows, phone.FetchTime) == 0 {
+		t.Errorf("%d copies were fetched, but %d had waited", fetched, away)
+	}
+	before := int64(0)
+	for _, w := range windows[:2] {
+		before += w.Counts[phone.Fetched]
+	}
+	if before < fetched/5 {
+		t.Errorf("only %d of %d copies were fetched before the end", before, fetched)
+	}
+	for _, name := range []string{"skipped", "gaps", "problems", "refused"} {
+		if n := sum(windows, name); n != 0 {
+			t.Errorf("%s: %d", name, n)
+		}
+	}
+	for _, w := range c.workers {
+		files, err := evidence.Files(w.data)
+		c.must(err)
+		for _, file := range files {
+			_, _, _, err := evidence.ReadFile(file, 9, func(r evidence.Record) error {
+				for _, u := range []uint32{r.User, r.Other} {
+					if u >= crowd && u < everybody {
+						return fmt.Errorf("user %d should only be connected: %+v", u, r)
+					}
+				}
+				return nil
+			})
+			c.must(err)
+		}
 	}
 }

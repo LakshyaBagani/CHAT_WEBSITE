@@ -21,6 +21,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/agent"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/logs"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/prom"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/search"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/site"
 )
 
@@ -81,6 +82,9 @@ func TestNamesOfSignalsAndRules(t *testing.T) {
 		seen["rule "+r.Name] = true
 		if r.Stop {
 			stops++
+		}
+		if r.Stop != (r.Ceiling == search.Safety || r.Ceiling == search.Down || r.Ceiling == search.Goal) {
+			t.Errorf("rule %s: stops a run is %v, but its ceiling is %q", r.Name, r.Stop, r.Ceiling)
 		}
 	}
 	if stops != 10 {
@@ -254,6 +258,33 @@ func TestMonitor(t *testing.T) {
 	}
 	if len(texts) != 5 || texts[4] != "new" {
 		t.Errorf("got %q", texts)
+	}
+}
+
+// A run that looks for limits needs more than "stop".
+func TestWhatASearchMustKnow(t *testing.T) {
+	b := &backend{values: map[string]string{rule("disk").Expr: `{"metric":{"host":"c-1","path":"/"},"value":[1,"0.95"]}`}}
+	for i, f := range facts {
+		b.values[f.Expr] = fmt.Sprintf(`{"metric":{},"value":[1,"%d"]}`, i+1)
+	}
+	m := newMonitor(t, b, t.TempDir())
+	m.look(t.Context(), time.Now().Add(-20*time.Second))
+	front := httptest.NewServer(m.Handler())
+	defer front.Close()
+	s, err := NewClient(front.URL, token).State(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Backlog == nil || *s.Backlog != 1 || s.Oldest == nil || *s.Oldest != 2 || s.Spread == nil || *s.Spread != 3 || s.DiskLeft == nil || *s.DiskLeft != 4 || s.Age < 19 {
+		t.Errorf("%+v", s)
+	}
+	if len(s.Open) != 1 || s.Open[0].Ceiling != search.Safety {
+		t.Errorf("open: %+v", s.Open)
+	}
+	b.set(func() { clear(b.values) })
+	m.look(t.Context(), time.Now())
+	if s := m.State(); s.Backlog != nil || s.Spread != nil || s.DiskLeft != nil {
+		t.Errorf("old facts are still there: %+v", s)
 	}
 }
 

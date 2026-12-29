@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
 )
@@ -20,13 +21,20 @@ type User int
 type Shape struct {
 	Seed   uint64 `json:"seed"`
 	Users  int    `json:"users"`   // that are online at the peak
-	Pool   int    `json:"pool"`    // that stay offline until the end
+	Pool   int    `json:"pool"`    // that are away: until the end, or in turns
 	Pairs  int    `json:"pairs"`   // of users who call each other
 	Rooms  int    `json:"rooms"`   // group calls
 	Chats  int    `json:"chats"`   // workers for users who only write
 	Medias int    `json:"medias"`  // workers for users who also call
 	Hot    []int  `json:"hot"`     // sizes of the groups for the skew drill
 	Toggle int    `json:"toggles"` // groups and accounts whose members and blocks change
+	// Turn is how long somebody who is away comes online, again and again. Only
+	// runs with phases have it, see Rota. They also have a layout that spreads the
+	// writers better. All other runs stay as they always were: 0.
+	Turn time.Duration `json:"turn_ns,omitempty"`
+	// Daily is for runs that imitate a day: some people write much and most only
+	// little, and everybody has one contact that is dearer than the others.
+	Daily bool `json:"daily,omitempty"`
 }
 
 const (
@@ -46,7 +54,9 @@ func ShapeFor(t plan.Timeline, seed uint64, chats, medias int) Shape {
 	if peak.Users >= 50 {
 		s.Pool, s.Toggle = max(peak.Users/5, 60), min(max(peak.Users/500, 2), 20)
 	}
-	s.Pool = min(s.Pool, 20_000)
+	if s.Pool = min(s.Pool, 20_000); s.Pool > 0 {
+		s.Turn = turnFor(t)
+	}
 	switch {
 	case peak.Users >= 5000:
 		s.Hot = []int{501, 1001}
@@ -97,10 +107,15 @@ func (s Shape) Owner(u User) int {
 	if s.Chats == 0 || s.Medias > 0 && i < s.Callers() {
 		return s.Chats + i%s.Medias
 	}
+	if s.Turn > 0 {
+		// The writers are every second or every fifth user. In a fixed order, some of
+		// 15 workers would have all of them.
+		return (i%s.Chats + int(mix(s.Seed, uint64(i/s.Chats))%uint64(s.Chats))) % s.Chats
+	}
 	return i % s.Chats
 }
 
-// Offline reports whether a user belongs to those who stay offline.
+// Offline reports whether a user belongs to those who are away.
 func (s Shape) Offline(u User) bool { return int(u) >= s.Users }
 
 // PairCall returns the two people of a call slot. Slot -1 is the first pair.
@@ -244,7 +259,24 @@ func (s Shape) live(kind string, i int) (first, count int) {
 	case RoomGroup:
 		return probes + 2*s.Pairs + i*plan.GroupCallPeople, plan.GroupCallPeople
 	default: // ToggleGroup
+		if s.Turn > 0 && s.Callers()+2*s.Toggle <= s.Users {
+			return s.Callers() + 2*i, 2 // online also when the crowd stays small
+		}
 		return s.Users/10 + 2*i, 2
+	}
+}
+
+// absent is the part of a group that is away: a row of people of the pool.
+func (s Shape) absent(kind string, i, live int) (first, count int) {
+	switch kind {
+	case SmallGroup:
+		return i, smallPool
+	case BigGroup:
+		return i * bigPool, bigPool
+	case HotGroup:
+		return 0, min(s.Hot[i]-live, s.pooled())
+	default:
+		return 0, 0
 	}
 }
 
@@ -256,15 +288,7 @@ func (s Shape) Members(g Group) []User {
 	for u := first; u < first+count; u++ {
 		members = append(members, User(u))
 	}
-	offline, from := 0, 0
-	switch kind {
-	case SmallGroup:
-		offline, from = smallPool, i
-	case BigGroup:
-		offline, from = bigPool, i*bigPool
-	case HotGroup:
-		offline = min(s.Hot[i]-count, s.pooled())
-	}
+	from, offline := s.absent(kind, i, count)
 	for j := range offline {
 		members = append(members, s.poolUser(from+j))
 	}
@@ -327,9 +351,10 @@ const (
 func SkewAt(done float64) Skew { return Skew(min(max(int(done*5), 0), 4) + 1) }
 
 // Next says who writes message number n, when users and senders are as many as
-// given. It never picks the first two users: they follow their own clock. It is
-// false if there is nobody.
-func (s Shape) Next(n uint64, users, senders int, skew Skew) (Message, bool) {
+// given and so many messages are written in a second (0: not known). It never
+// picks the first two users: they follow their own clock. It is false if there is
+// nobody.
+func (s Shape) Next(n uint64, users, senders int, rate float64, skew Skew) (Message, bool) {
 	online := users - probes
 	if online < 2 {
 		return Message{}, false
@@ -340,6 +365,9 @@ func (s Shape) Next(n uint64, users, senders int, skew Skew) (Message, bool) {
 	_, f := math.Modf(float64(n%(1<<40)) * golden)
 	rank := int(f * float64(senders))
 	m := Message{From: User(probes + rank*online/senders), Group: -1, Bytes: size(s.roll(n, rollBytes))}
+	if s.Daily {
+		m.From = s.writer(n, online, senders, rate)
+	}
 
 	switch hot := s.roll(n, rollHot); {
 	case skew == TenPercent && hot < 0.10, skew == Quarter && hot < 0.25:
@@ -361,6 +389,10 @@ func (s Shape) Next(n uint64, users, senders int, skew Skew) (Message, bool) {
 	kind := s.roll(n, rollKind)
 	switch {
 	case s.Pool == 0 || users < 50:
+	case s.Daily:
+		if into := s.groupKind(m.From, kind, users); into == BigGroup && s.fromGroup(&m, BigGroup, bigLive, users) || into == SmallGroup && s.fromGroup(&m, SmallGroup, smallLive, users) {
+			return m, true
+		}
 	case users < 500 && kind < 0.5, users >= 500 && kind >= 0.8 && kind < 0.98:
 		if s.fromGroup(&m, SmallGroup, smallLive, users) {
 			return m, true
@@ -374,7 +406,12 @@ func (s Shape) Next(n uint64, users, senders int, skew Skew) (Message, bool) {
 		m.To = s.poolUser(int(mix(s.Seed, uint64(m.From), n%contacts) % uint64(s.pooled())))
 		return m, true
 	}
-	m.To = s.contact(m.From, int(s.roll(n, rollTo)*contacts), users)
+	which := s.roll(n, rollTo)
+	if s.Daily {
+		m.To = s.contact(m.From, favourite(which), users)
+	} else {
+		m.To = s.contact(m.From, int(which*contacts), users)
+	}
 	return m, true
 }
 

@@ -48,7 +48,7 @@ func TestMix(t *testing.T) {
 	kinds, perSender := map[string]int{}, map[User]int{}
 	var copies, offline int
 	for n := range uint64(messages) {
-		m, ok := s.Next(n, 100_000, 50_000, NoSkew)
+		m, ok := s.Next(n, 100_000, 50_000, 0, NoSkew)
 		if !ok {
 			t.Fatal("no message")
 		}
@@ -109,7 +109,7 @@ func TestNobodyIsOverTheLimit(t *testing.T) {
 				if stage.Drill == plan.Skew {
 					skew = SkewAt(float64(at) / float64(stage.Length()))
 				}
-				if m, ok := s.Next(uint64(planned+n), l.Users, l.Senders, skew); ok {
+				if m, ok := s.Next(uint64(planned+n), l.Users, l.Senders, 0, skew); ok {
 					if int(m.From) >= l.Users {
 						t.Fatalf("%s: user %d writes, but only %d are online", stage.Name, m.From, l.Users)
 					}
@@ -141,7 +141,7 @@ func skewed(t *testing.T, profile string) {
 		from := map[User]int{}
 		to = map[string]int{}
 		for n := range uint64(100_000) {
-			m, _ := s.Next(n, online, 10_000, skew)
+			m, _ := s.Next(n, online, 10_000, 0, skew)
 			from[m.From]++
 			to[fmt.Sprint(m.To, m.Group)]++
 		}

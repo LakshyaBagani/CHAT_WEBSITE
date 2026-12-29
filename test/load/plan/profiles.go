@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -24,11 +25,17 @@ const (
 	Pilot    = "pilot"    // 10,000 users, and then the message limit at that size
 	Core     = "core"     // 100,000 users
 	Climb    = "climb"    // the same, and then 150,000
-	Break250 = "break250" // 250,000 users, and then waves until something fails
+	Break250 = "break250" // 350,000 users, and then waves until something fails
+
+	// Axes250 looks for the limits of messages and of connections one by one, and
+	// then together. What comes next depends on what has happened: see the package
+	// search. AxesSmall is the same for a laptop.
+	Axes250   = "axes250"
+	AxesSmall = "axes_small"
 )
 
 // Profiles are all names.
-var Profiles = []string{Pair, Small, Pilot, Core, Climb, Break250}
+var Profiles = []string{Pair, Small, Pilot, Core, Climb, Break250, Axes250, AxesSmall}
 
 const minute = time.Minute
 
@@ -57,6 +64,9 @@ func last() Stage {
 // New builds a profile.
 func New(name string, o Options) (Timeline, error) {
 	big := name == Core || name == Climb
+	if (name == Axes250 || name == AxesSmall) && o != (Options{Seed: o.Seed}) {
+		return nil, fmt.Errorf("the profile %s has no optional parts", name)
+	}
 	if extra := (Options{Break: o.Break, Seed: o.Seed}); !big && o != extra || name == Pair && o.Break || name == Core && o.Stretch {
 		return nil, fmt.Errorf("the profile %s has no such optional part", name)
 	}
@@ -66,7 +76,7 @@ func New(name string, o Options) (Timeline, error) {
 		t = pilot()
 		if o.Break {
 			from := Level{Users: 10000, Sends: 1500, PairCalls: 50}
-			t = append(t, Waves(o.Seed, from, Level{Users: 10000, Sends: 7500, PairCalls: 100}, 15*minute)...)
+			t = append(t, Waves(o.Seed, from, Level{Users: 10000, Sends: 7500, PairCalls: 100}, 0, 15*minute)...)
 		}
 	case Core, Climb:
 		t = full(o, name == Climb)
@@ -76,11 +86,15 @@ func New(name string, o Options) (Timeline, error) {
 		t = small()
 		if o.Break {
 			from := Level{Users: 300, Sends: 10, PairCalls: 3}
-			waves := Waves(o.Seed, from, Level{Users: 400, Sends: 200, PairCalls: 5}, 8*minute)
+			waves := Waves(o.Seed, from, Level{Users: 400, Sends: 200, PairCalls: 5}, 0, 8*minute)
 			t = slices.Insert(t, slices.IndexFunc(t, func(s Stage) bool { return s.Descent }), waves...)
 		}
 	case Break250:
 		t = limit(o)
+	case Axes250:
+		t = axes(asAgreed)
+	case AxesSmall:
+		t = axes(forLaptop)
 	default:
 		return nil, fmt.Errorf("unknown profile %q, use one of %v", name, Profiles)
 	}
@@ -137,7 +151,7 @@ func full(o Options, climb bool) Timeline {
 	}
 	if o.Break {
 		from := Level{Users: t.Peak().Users, Sends: 5000, PairCalls: 500}
-		t = append(t, Waves(o.Seed, from, Level{Users: from.Users, Sends: 40000, PairCalls: 1000}, 20*minute)...)
+		t = append(t, Waves(o.Seed, from, Level{Users: from.Users, Sends: 40000, PairCalls: 1000}, 0, 20*minute)...)
 	}
 	down := users(50000, 4*minute, 0)
 	down.Name, down.Descent = "down_50000", true
@@ -161,14 +175,20 @@ func full(o Options, climb bool) Timeline {
 }
 
 // limit is the search for the size at which the backend fails: more users, then
-// more messages, then waves. All of it grows exponentially, from two users on. Its machines take 360,000 connections, so more users
-// than its ceiling would only show the limit of the settings.
+// more messages, then waves. There is also a wave after most steps. All of it
+// grows exponentially, from two users on. Its machines take 360,000 connections,
+// so more users than its ceiling would only show the limit of the settings. At
+// the top the waves go on for a while:
+// a backend that comes through one may still fail in the fifth.
 func limit(o Options) Timeline {
 	const mostCalls = 1500 // what the workers that call were sized for
 	t := start()
-	for _, n := range []int{16000, 25000, 40000, 64000, 100000, 160000, 250000, 350000} {
-		t = append(t, users(n, 3*minute, 5*minute))
+	climb := []int{16000, 25000, 40000, 64000, 100000, 160000, 250000}
+	for i, n := range climb {
+		t = append(t, users(n, 3*minute, 3*minute))
+		t = append(t, swing(i+1, users(n, 0, 0).Level)...)
 	}
+	t = append(t, users(350000, 3*minute, 5*minute))
 	for _, sends := range []int{12500, 20000, 30000} {
 		busy := users(350000, minute, 5*minute)
 		busy.Name, busy.Level.Senders, busy.Level.Sends = fmt.Sprintf("sends_%d", sends), 10*sends, float64(sends)
@@ -176,14 +196,38 @@ func limit(o Options) Timeline {
 	}
 	for i := range t {
 		t[i].Curve = Exponential
+		switch l := &t[i].Level; {
+		case l.Users >= 80000: // also in the calm of the 100,000
+			l.GroupRooms = 10
+		case l.Users >= 10000:
+			l.GroupRooms = 1
+		}
 	}
-	t = append(t, Waves(o.Seed, t[len(t)-1].Level, Level{Users: 350000, Sends: 100000, PairCalls: mostCalls}, 60*minute)...)
+	for _, s := range Waves(o.Seed, t[len(t)-1].Level, Level{Users: 350000, Sends: 100000, PairCalls: mostCalls}, 25*minute, 30*minute) {
+		part := strings.TrimPrefix(s.Name, fmt.Sprintf("wave_%d_", s.Wave))
+		s.Wave += len(climb)
+		s.Name = fmt.Sprintf("wave_%d_%s", s.Wave, part)
+		t = append(t, s)
+	}
 	for i := range t {
 		t[i].Level.PairCalls = min(t[i].Level.PairCalls, mostCalls)
 	}
 	down := users(50000, 5*minute, 0)
 	down.Name, down.Descent = "down_50000", true
 	return append(t, down, last())
+}
+
+// swing is a wave on the way up: suddenly five times as many messages, and then a
+// quiet time in which one in five leaves. The backend may fail before the high
+// waves at the end, and should have seen some by then.
+func swing(n int, l Level) Timeline {
+	high, low := l, l
+	high.Sends *= 5
+	low.Users, low.Sends = l.Users*8/10, l.Sends/4
+	return Timeline{
+		{Name: fmt.Sprintf("wave_%d_jump", n), Level: possible(high), Hold: 45 * time.Second, Wave: n},
+		{Name: fmt.Sprintf("wave_%d_calm", n), Level: possible(low), Hold: 75 * time.Second, Wave: n, Chained: true},
+	}
 }
 
 // small goes through everything that the full run has, in a size for a laptop.

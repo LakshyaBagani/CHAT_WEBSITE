@@ -43,13 +43,15 @@ type Options struct {
 	Video bool `json:"video"`
 }
 
+// Pause is the longest time between two calls of a pair.
+const Pause = 500 * time.Millisecond
+
 const (
 	setupLimit = 30 * time.Second // then a call has failed
 	goodSetup  = 5 * time.Second  // longer ones have failed for the person
 	reaction   = 100 * time.Millisecond
 	shortest   = 120 * time.Second
 	longest    = 240 * time.Second
-	pause      = 500 * time.Millisecond // between two calls of a pair, at most
 	afterError = 3 * time.Second
 	silenceMax = 5 * time.Second // without media, a call is lost
 	inboxSize  = 256
@@ -132,24 +134,52 @@ func New(w *phone.World, o Options, track Track, phones []*phone.Phone) (*Manage
 	m.stop = stop
 	shape := w.Shape
 	for _, ph := range phones {
-		u := int(ph.User)
-		if u >= shape.Callers() {
+		job, n := jobOf(shape, ph.User)
+		if job == idle {
 			continue
 		}
 		p := &person{Manager: m, phone: ph, inbox: make(chan app.Frame, inboxSize)}
 		m.people[ph.User] = p
-		switch rooms := 2 + 2*shape.Pairs; {
-		case u >= rooms:
-			m.work.Go(func() { p.meet(ctx, (u-rooms)/plan.GroupCallPeople, (u-rooms)%plan.GroupCallPeople == 0) })
-		case u%2 == 1:
+		switch job {
+		case meets:
+			m.work.Go(func() { p.meet(ctx, n/plan.GroupCallPeople, n%plan.GroupCallPeople == 0) })
+		case answers:
 			m.work.Go(func() { p.answer(ctx) })
-		case u == 0:
+		case probes:
 			m.work.Go(func() { p.probe(ctx) })
 		default:
-			m.work.Go(func() { p.dial(ctx, u/2-1) })
+			m.work.Go(func() { p.dial(ctx, n) })
 		}
 	}
 	return m, nil
+}
+
+// job is what somebody does with calls.
+type job int
+
+const (
+	idle    job = iota
+	probes      // is the first user, who calls the second one at fixed times
+	dials       // calls the other person of a pair
+	answers     // is that other person
+	meets       // is in a group call
+)
+
+// jobOf is the job of a user, and the number of the pair, or the place in all
+// rooms. Each user belongs to one worker, so each call is made once.
+func jobOf(s fleet.Shape, user fleet.User) (what job, n int) {
+	switch u, rooms := int(user), 2+2*s.Pairs; {
+	case u >= s.Callers():
+		return idle, 0
+	case u >= rooms:
+		return meets, u - rooms
+	case u%2 == 1:
+		return answers, u/2 - 1
+	case u == 0:
+		return probes, 0
+	default:
+		return dials, u/2 - 1
+	}
 }
 
 // ownAddress is the address of this machine that leads to the backend. No
@@ -224,7 +254,7 @@ func (p *person) hears(kind fleet.Cohort, last, began, now time.Time) {
 	if !last.IsZero() {
 		began = last
 	}
-	change := min(now.Sub(began), pause+goodSetup+time.Second)
+	change := min(now.Sub(began), Pause+goodSetup+time.Second)
 	p.world.Stats.Count(now, "call_change_ms_"+string(kind), change.Milliseconds())
 }
 
@@ -316,7 +346,7 @@ func (p *person) dial(ctx context.Context, slot int) {
 			}
 			continue
 		}
-		if !sleep(ctx, rand.N(pause)) {
+		if !sleep(ctx, rand.N(Pause)) {
 			return
 		}
 	}
