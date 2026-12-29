@@ -142,6 +142,7 @@ func serve(ctx context.Context) (err error) {
 
 	// The service itself.
 	acl := group.NewAclSync(db, redis, m, log)
+	acl.JoinTimes = s.JoinTimes
 	groups := group.NewService(group.Deps{Store: db, Acl: acl, Users: users.NewClient(userv1.NewUserServiceClient(userConn), t),
 		MaxMembers: s.MaxGroupMembers, Metrics: m, Now: time.Now})
 

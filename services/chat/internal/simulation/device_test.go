@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,31 +16,39 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ticktest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit/oracle"
 )
 
 // device is an app with its database. It does what apps/core/src/client.ts does:
 // it skips entries whose id it knows, keeps the highest position of each tick,
-// holds a message until the one before it is there, and confirms the highest seq.
+// and holds a message until the one before it is there. How it confirms is in
+// phone_test.go.
 type device struct {
 	user, id string
 	kind     commonv1.DeviceKind
 	ackIn    func() time.Duration
 
 	// guarded by world.mu
-	conn    string // empty: offline
-	saved   int64
-	seqs    map[int64]string // entry id by seq
-	known   map[string]bool  // entry ids
-	shown   []string         // message ids
-	has     map[string]bool
-	came    map[string]int // in which order messages came
-	held    map[string]*chatv1.Message
-	ticks   map[tick]ticktest.Shown
-	acking  bool
-	repeats int               // entries that it had
-	last    map[string]string // the last message that it sent, by chat
-	since   int64             // unix ms; it gets everything that is saved after this
-	removed bool
+	conn     string // empty: offline
+	saved    int64
+	seqs     map[int64]string // entry id by seq
+	number   map[string]int64 // seq by entry id: an entry has one number for ever
+	known    map[string]bool  // entry ids
+	shown    []string         // message ids
+	has      map[string]bool
+	got      map[string]*chatv1.Message // every message that it has saved
+	came     map[string]int             // in which order messages came
+	held     map[string]*chatv1.Message
+	ticks    map[tick]ticktest.Shown
+	acking   bool
+	answered int64                      // Chat has answered the confirmation of this number
+	lost     map[int64]*chatv1.LogEntry // what was in frames that were lost, by number, until it comes
+	deaf     string                     // the connection that carries nothing any more, without its end
+	started  int                        // how often the app was started, less 1
+	repeats  int                        // entries that it had
+	last     map[string]string          // the last message that it sent, by chat
+	since    int64                      // unix ms; it gets everything that is saved after this
+	removed  bool
 }
 
 type tick struct {
@@ -66,23 +75,26 @@ func (w *world) newID() string {
 }
 
 func (w *world) addDevice(user string, web bool, ackIn func() time.Duration) *device {
-	d := &device{user: user, id: w.newID(), kind: kindOf(web), ackIn: ackIn, seqs: map[int64]string{}, known: map[string]bool{},
-		has: map[string]bool{}, came: map[string]int{}, held: map[string]*chatv1.Message{}, ticks: map[tick]ticktest.Shown{}, last: map[string]string{}}
+	d := &device{user: user, id: w.newID(), kind: kindOf(web), ackIn: ackIn, lost: map[int64]*chatv1.LogEntry{}, seqs: map[int64]string{}, number: map[string]int64{}, known: map[string]bool{},
+		has: map[string]bool{}, got: map[string]*chatv1.Message{}, came: map[string]int{}, held: map[string]*chatv1.Message{}, ticks: map[tick]ticktest.Shown{}, last: map[string]string{}}
 	w.mu.Lock()
 	w.devices[d.id] = d
 	w.mu.Unlock()
-	w.until(func(ctx context.Context) error {
+	linked := w.seen.Link(d.id, d.user)
+	w.until(d, func(ctx context.Context) error {
 		_, err := w.api.RegisterDevice(ctx, &chatv1.RegisterDeviceRequest{UserId: d.user, DeviceId: d.id, Kind: d.kind})
 		return err
 	})
 	w.mu.Lock()
 	d.since = time.Now().UnixMilli()
 	w.mu.Unlock()
+	linked()
 	return d
 }
 
-// until repeats a call until it succeeds.
-func (w *world) until(call func(context.Context) error) {
+// until repeats a call until it succeeds. Chat may refuse a device that was
+// unlinked while the call was on its way.
+func (w *world) until(d *device, call func(context.Context) error) {
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := call(ctx)
@@ -93,6 +105,15 @@ func (w *world) until(call func(context.Context) error) {
 		case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted,
 			codes.NotFound: // an old master does not know a new device; Connection tries again
 			w.sleep(100*time.Millisecond, time.Second)
+		case codes.PermissionDenied:
+			w.mu.Lock()
+			unlinked := d.removed
+			w.mu.Unlock()
+			if unlinked {
+				w.add("master refused an unlinked device", 1)
+				return
+			}
+			fallthrough
 		default:
 			w.t.Errorf("a call was refused: %v", err)
 			return
@@ -105,15 +126,20 @@ func (w *world) connect(d *device) {
 	w.cut(d)
 	conn := w.connID()
 	d.conn, w.conns[conn] = conn, d
+	w.noted(event{what: "a device", fault: "connects", user: d.user})
 	w.mu.Unlock()
+	w.seen.Online(d.id, true)
 	w.calls.Go(func() { w.attach(d, conn) })
 }
 
 // attach tells Chat where a device is, as long as it is there.
 func (w *world) attach(d *device, conn string) {
-	w.until(func(ctx context.Context) error {
+	w.until(d, func(ctx context.Context) error {
 		w.mu.Lock()
 		now, saved := d.conn, d.saved
+		if now == conn {
+			w.says(d, saved)
+		}
 		w.mu.Unlock()
 		if now != conn {
 			return nil
@@ -121,6 +147,7 @@ func (w *world) attach(d *device, conn string) {
 		_, err := w.api.Attach(ctx, &chatv1.AttachRequest{UserId: d.user, DeviceId: d.id, SavedSeq: saved, Route: &chatv1.Route{Server: "c", ConnId: conn}})
 		return err
 	})
+	w.confirmAgain(d, conn)
 }
 
 func (w *world) connID() string {
@@ -137,6 +164,8 @@ func (w *world) cut(d *device) {
 	}
 	delete(w.conns, conn)
 	d.conn = ""
+	w.noted(event{what: "a device", fault: "loses its connection", user: d.user})
+	w.seen.Online(d.id, false)
 	if w.faults != nil && !w.faults.healed && w.rnd.IntN(3) == 0 {
 		return // nobody is told
 	}
@@ -152,7 +181,7 @@ func (w *world) disconnect(d *device) { w.mu.Lock(); w.cut(d); w.mu.Unlock() }
 // Push implements actor.Deliverer.
 func (m *master) Push(_ context.Context, to actor.Route, _ userlog.DeviceID, entries []*chatv1.LogEntry) (actor.PushOutcome, error) {
 	outcome := actor.PushFailed
-	err := outsideErr(m, func() (err error) {
+	err := throughErr(m, m.w.userAt(to.Conn), []string{pointPush}, func() (err error) {
 		time.Sleep(time.Millisecond)
 		outcome, err = m.w.deliver(to.Conn, entries)
 		return err
@@ -174,6 +203,9 @@ func (w *world) deliver(conn string, entries []*chatv1.LogEntry) (actor.PushOutc
 		return actor.PushNoRoute, nil
 	}
 	w.n["push"]++
+	if w.loses(d, entries) {
+		return actor.PushQueued, nil
+	}
 	if n := w.tearOff; n > 0 {
 		w.tearOff = 0
 		w.receive(d, entries[:min(n-1, len(entries))])
@@ -190,6 +222,10 @@ func (w *world) deliver(conn string, entries []*chatv1.LogEntry) (actor.PushOutc
 		case 2:
 			w.receive(d, entries)
 			return actor.PushFailed, errDead
+		case 3:
+			w.goDeaf(d)
+			w.loses(d, entries)
+			return actor.PushQueued, nil
 		}
 	}
 	w.receive(d, entries)
@@ -203,7 +239,17 @@ func (w *world) receive(d *device, entries []*chatv1.LogEntry) {
 			w.t.Errorf("seq %d of %s means two entries", e.Seq, d.user)
 		}
 		d.seqs[e.Seq] = e.EntryId
+		delete(d.lost, e.Seq)
+		if first, again := d.number[e.EntryId]; again && first != e.Seq && e.GetReceipts() == nil {
+			w.n["logical duplicate"]++
+			w.t.Errorf("entry %s has the seqs %d and %d", e.EntryId, first, e.Seq)
+		}
+		d.number[e.EntryId] = e.Seq
 		d.saved = max(d.saved, e.Seq)
+		if m := e.GetMessage(); m != nil {
+			d.got[m.MessageId] = m
+			w.seen.Stored(d.id, m.MessageId, e.Seq, oracle.Position{AtMs: m.SavedAtMs, ID: m.MessageId})
+		}
 		if d.known[e.EntryId] && !e.Own {
 			d.repeats++
 			continue
@@ -221,6 +267,9 @@ func (w *world) receive(d *device, entries []*chatv1.LogEntry) {
 			if w.reads > 0 && m.SenderId != d.user && w.rnd.Float64() < w.reads {
 				wait := time.Duration(w.rnd.Int64N(int64(3 * time.Second)))
 				w.calls.Go(func() {
+					for !w.hasShown(d, m.MessageId) { // at most 10 seconds: people read what they see
+						time.Sleep(100 * time.Millisecond)
+					}
 					time.Sleep(wait)
 					w.readUpTo(d, m.Chat, m.SenderId, &commonv1.Position{SavedAtMs: m.SavedAtMs, MessageId: m.MessageId})
 				})
@@ -230,24 +279,9 @@ func (w *world) receive(d *device, entries []*chatv1.LogEntry) {
 			w.raise(d, r)
 		}
 	}
-	if d.acking || len(entries) == 0 {
-		return
+	if len(entries) > 0 {
+		w.confirmSoon(d)
 	}
-	d.acking = true
-	w.calls.Go(func() {
-		time.Sleep(d.ackIn())
-		w.mu.Lock()
-		d.acking = false
-		seq, online := d.saved, d.conn != ""
-		w.n["ack"]++
-		w.mu.Unlock()
-		if !online {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = w.api.AckLog(ctx, &chatv1.AckLogRequest{UserId: d.user, DeviceId: d.id, Seq: seq}) // tried once
-	})
 }
 
 // show shows a message when the one before it is there, or after 10 seconds.
@@ -262,8 +296,11 @@ func (w *world) show(d *device, m *chatv1.Message) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			if d.held[m.MessageId] != nil {
-				if before := w.sent[m.PrevId]; before != nil && before.at.SavedAtMs > d.since && d.came[m.PrevId] == 0 {
+				// Without an answer to its registration nobody knows yet what a new website has to get.
+				if before := w.sent[m.PrevId]; before != nil && d.since > 0 && before.at.SavedAtMs > d.since && d.came[m.PrevId] == 0 {
 					w.n["waited 10 seconds"]++
+					w.t.Logf("waited 10 seconds: own %t, group %t, device linked %d ms before the message was saved, unlinked since then %t",
+						before.sender == d.user, w.groups[before.chat] != nil, before.at.SavedAtMs-d.since, d.removed)
 				}
 				delete(d.held, m.MessageId)
 				w.showNow(d, m)
@@ -276,6 +313,7 @@ func (w *world) show(d *device, m *chatv1.Message) {
 
 func (w *world) showNow(d *device, m *chatv1.Message) {
 	d.has[m.MessageId] = true
+	w.seen.Shown(d.id, m.MessageId)
 	d.shown = append(d.shown, m.MessageId)
 	for _, next := range d.held {
 		if next.PrevId == m.MessageId {
@@ -289,6 +327,17 @@ func (w *world) showNow(d *device, m *chatv1.Message) {
 // raise keeps a tick, and checks that it is true. The app counts it for every
 // message up to its position, but the exceptions. w.mu is held.
 func (w *world) raise(d *device, r *chatv1.Receipt) {
+	seen := oracle.Tick{Device: d.id, From: r.FromUserId, Kind: oracle.Delivered, UpTo: oracle.Position{AtMs: r.UpTo.SavedAtMs, ID: r.UpTo.MessageId}}
+	if r.Chat.Kind == commonv1.ChatKind_CHAT_KIND_GROUP {
+		seen.Group = r.Chat.Id
+	}
+	if r.Kind == wasRead {
+		seen.Kind = oracle.Read
+	}
+	for _, t := range r.Except {
+		seen.Except = append(seen.Except, oracle.Span{FirstMs: t.FirstMs, LastMs: t.LastMs})
+	}
+	w.seen.Tick(seen)
 	at := got{r.UpTo.MessageId, r.FromUserId}
 	if w.savedBy[at].IsZero() || r.Kind == chatv1.ReceiptKind_RECEIPT_KIND_READ && !w.readBy[at] {
 		w.t.Errorf("a false tick: %v for %s of %s", r.Kind, r.UpTo.MessageId, r.FromUserId)
@@ -306,7 +355,12 @@ func (w *world) raise(d *device, r *chatv1.Receipt) {
 // it, it names the last one that it has.
 func (w *world) send(d *device, chat *commonv1.ChatRef, id, prev string) (last string, saved bool) {
 	var resp *chatv1.SendResponse
-	w.until(func(ctx context.Context) (err error) {
+	attempt := oracle.Message{ID: id, Sender: d.user, Device: d.id, To: chat.Id, Prev: prev}
+	if chat.Kind == commonv1.ChatKind_CHAT_KIND_GROUP {
+		attempt.To, attempt.Group = "", chat.Id
+	}
+	w.seen.Send(attempt)
+	w.until(d, func(ctx context.Context) (err error) {
 		resp, err = w.api.Send(ctx, &chatv1.SendRequest{
 			Sender: &chatv1.Sender{UserId: d.user, DeviceId: d.id}, MessageId: id, PrevId: prev, Chat: chat,
 			Content: &chatv1.Content{Kind: &chatv1.Content_Text{Text: &chatv1.Text{Text: "x"}}},
@@ -314,10 +368,14 @@ func (w *world) send(d *device, chat *commonv1.ChatRef, id, prev string) (last s
 		if status.Code(err) == codes.ResourceExhausted {
 			w.add("refused", 1)
 		}
+		if err != nil {
+			w.seen.Answered(id, oracle.Unknown, oracle.Position{})
+		}
 		return err
 	})
 	switch resp.GetResult() {
 	case chatv1.SendResult_SEND_RESULT_SAVED, chatv1.SendResult_SEND_RESULT_DUPLICATE:
+		w.seen.Answered(id, oracle.Saved, oracle.Position{AtMs: resp.SavedAtMs, ID: id})
 	case chatv1.SendResult_SEND_RESULT_PREV_MISSING:
 		return resp.LastId, false
 	default:
@@ -342,7 +400,12 @@ func (w *world) send(d *device, chat *commonv1.ChatRef, id, prev string) (last s
 // outbox sends messages of one phone in one chat in order, while it is online.
 // As in the app, everything after the last one that Chat has is sent again.
 func (w *world) outbox(d *device, chat *commonv1.ChatRef, ids []string, pause func() time.Duration) {
-	for i := 0; i < len(ids); {
+	w.sendFrom(d, chat, ids, 0, pause)
+}
+
+// sendFrom is outbox for the messages from ids[i] on.
+func (w *world) sendFrom(d *device, chat *commonv1.ChatRef, ids []string, i int, pause func() time.Duration) {
+	for i < len(ids) {
 		for w.offline(d) {
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -352,6 +415,7 @@ func (w *world) outbox(d *device, chat *commonv1.ChatRef, ids []string, pause fu
 		}
 		if last, saved := w.send(d, chat, ids[i], prev); !saved {
 			i = slices.Index(ids, last) + 1
+			time.Sleep(10 * time.Millisecond) // the way there and back
 			continue
 		}
 		i++
@@ -360,6 +424,12 @@ func (w *world) outbox(d *device, chat *commonv1.ChatRef, ids []string, pause fu
 }
 
 func (w *world) offline(d *device) bool { w.mu.Lock(); defer w.mu.Unlock(); return d.conn == "" }
+
+func (w *world) hasShown(d *device, id string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return d.has[id]
+}
 
 // read marks a message as read.
 func (w *world) read(d *device, m *message) {
@@ -376,10 +446,28 @@ func (w *world) readUpTo(d *device, chat *commonv1.ChatRef, sender string, at *c
 	w.mu.Lock()
 	w.readBy[got{at.MessageId, d.user}] = true
 	w.n["read calls"]++
+	// "Read" is a position. It is true for what the person has, on any device: a
+	// website that was linked later says it for older messages of the phone too.
+	var ids []string
+	for _, mine := range w.devices {
+		if mine.user != d.user {
+			continue
+		}
+		for id, m := range mine.got {
+			if m.SenderId == sender && m.Chat.Id == chat.Id && !userlog.Later(&commonv1.Position{SavedAtMs: m.SavedAtMs, MessageId: id}, at) {
+				ids = append(ids, id)
+			}
+		}
+	}
 	w.mu.Unlock()
-	w.until(func(ctx context.Context) error {
+	w.seen.Read(d.id, ids...)
+	w.until(d, func(ctx context.Context) error {
 		_, err := w.api.MarkRead(ctx, &chatv1.MarkReadRequest{UserId: d.user, DeviceId: d.id, Chat: chat,
 			Read: []*chatv1.ReadUpTo{{SenderId: sender, UpTo: at}}})
+		if status.Code(err) == codes.PermissionDenied && w.wasOutside(chat.Id, d.user) {
+			w.add("a read after leaving the group", 1)
+			return nil
+		}
 		return err
 	})
 }
@@ -389,19 +477,42 @@ func (w *world) group(users ...string) string {
 	w.mu.Lock()
 	w.groups[id] = slices.Clone(users)
 	w.mu.Unlock()
+	for _, u := range users {
+		w.seen.Members(id, u, true)()
+	}
 	return id
+}
+
+// judge asks the oracle. It has no excuse for any fault, so all repairs must be on.
+func (w *world) judge(r oracle.Rules) {
+	v := w.seen.Judge(r)
+	if v.OK() {
+		return
+	}
+	for what, n := range map[string]int{"missing": v.ConfirmedMissing, "duplicates": v.LogicalDuplicates, "order": v.OrderingViolations,
+		"false delivered": v.FalseDeliveryTicks, "false read": v.FalseReadTicks, "no tick": v.MissingTicks, "unauthorized": v.UnauthorizedDeliveries} {
+		if n > 0 {
+			w.add("oracle "+what, n) // for report
+		}
+	}
+	w.mu.Lock()
+	moved := w.n["kafka chat.copies.retry"]
+	w.mu.Unlock()
+	w.mu.Lock()
+	w.suspect(strings.Join(v.Examples, " "))
+	w.mu.Unlock()
+	w.t.Errorf(oracleComplains+"; %d confirmed, %d copies expected, %d records moved to the retry topic: %v", v.Confirmed, v.Expected, moved, v.Examples)
 }
 
 // check compares what the devices that are online have with what was sent: every
 // message that Chat said it saved, once and in the order of its sender, and at the
 // sender a tick for everybody who has it.
 func (w *world) check() {
+	w.judge(oracle.Rules{Deadline: time.Minute})
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	online := map[string][]*device{}
-	linked := map[string]int64{} // when each user got its newest device
 	for _, d := range w.devices {
-		linked[d.user] = max(linked[d.user], d.since)
 		if d.conn != "" && !d.removed {
 			online[d.user] = append(online[d.user], d)
 		}
@@ -424,21 +535,22 @@ func (w *world) check() {
 			others = slices.DeleteFunc(slices.Clone(members), func(u string) bool { return u == m.sender })
 		}
 		for _, u := range append([]string{m.sender}, others...) {
-			// While a user has one device, it gets no copies of its own messages.
-			// If Kafka repeats one after a second device was linked, it comes late.
-			lateIsFine := u == m.sender && w.sent[m.prev] != nil && linked[u] > w.sent[m.prev].at.SavedAtMs
 			for _, d := range online[u] {
 				at := d.came[m.id]
-				switch {
-				case at > 0 || d.since >= m.at.SavedAtMs || d.id == m.from: // the phone that sent it has it anyway
-				case !w.config.Limits.Fixes.ConfirmSkips && u == m.sender && m.at.SavedAtMs-d.since < 15_000 && w.n["master "+string(cutOff)]+w.n["master "+string(pausedLong)] > 0:
-					// See TestOldMasterPassesOverAnOwnMessage.
-					w.n["known fault: an old master passed over an own message"]++
-				default:
+				if at == 0 && d.since < m.at.SavedAtMs && d.id != m.from { // the phone that sent it has it anyway
 					missing++
+					w.suspect(m.id + " " + d.id)
+					w.t.Logf("missing: own %t, group %t, device linked %d ms before the message was saved, web %t, copies moved to the retry topic %d", u == m.sender, w.groups[m.chat] != nil,
+						m.at.SavedAtMs-d.since, d.kind == commonv1.DeviceKind_DEVICE_KIND_WEB, w.n["kafka chat.copies.retry"])
 				}
-				if before := d.came[m.prev]; at > 0 && before > at && !lateIsFine {
+				// While a user has one device, it gets no copies of its own messages.
+				// If Kafka repeats one after a second device was linked, it comes late
+				// to the phone that sent it, and to devices that do not need it.
+				before := w.sent[m.prev]
+				lateIsFine := u == m.sender && before != nil && (d.id == before.from || d.since >= before.at.SavedAtMs)
+				if at > 0 && d.came[m.prev] > at && !lateIsFine {
 					w.t.Errorf("%s got %s before %s", d.id, m.id, m.prev)
+					w.t.Logf("order: own %t, group %t, copies moved to the retry topic %d", u == m.sender, w.groups[m.chat] != nil, w.n["kafka chat.copies.retry"])
 				}
 			}
 		}
@@ -450,6 +562,7 @@ func (w *world) check() {
 				for _, d := range online[m.sender] {
 					if yes && len(online[u]) > 0 && d.since < m.at.SavedAtMs && !d.ticks[tick{m.chat, u, kind}].Has(m.at) {
 						noTick++
+						w.suspect(m.id + " " + d.id)
 					}
 				}
 			}
@@ -458,9 +571,10 @@ func (w *world) check() {
 	if missing > 0 || noTick > 0 {
 		w.t.Errorf("%d messages and %d ticks are missing", missing, noTick)
 	}
-	// Without the fix, copies that were moved to the retry topic are passed by later ones.
-	if n := w.n["tick for a message that is not there"] + w.n["waited 10 seconds"]; n > 0 &&
-		(w.config.Limits.Fixes.CopyOrder || w.n["kafka chat.copies.retry"] == 0) {
+	if n := w.n["tick for a message that is not there"] + w.n["waited 10 seconds"]; n > 0 {
 		w.t.Errorf("%d times a message came after a later one of its sender", n)
+	}
+	if n := w.n["confirmed a number that never came"]; n > 0 {
+		w.t.Errorf("%d times a device confirmed an entry that it did not have", n)
 	}
 }

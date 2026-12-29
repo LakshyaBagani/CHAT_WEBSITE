@@ -88,11 +88,17 @@ type CopyTask struct {
 	// Only on topic chat.copies.retry: the members still without a copy.
 	OnlyUserIds []string `protobuf:"bytes,7,rep,name=only_user_ids,json=onlyUserIds,proto3" json:"only_user_ids,omitempty"`
 	// The message that the sender had sent to this group before this one, from any
-	// device. A member's log takes this message only after that one. Empty if
-	// there is none, and on topic chat.copies.retry, whose order is enough.
+	// device; for a direct message, the one that the same device had sent before
+	// to this person. The log of a member, or of the sender with another device,
+	// takes this message only after that one. Empty if there is none, and on
+	// topic chat.copies.retry, whose order is enough.
 	AfterMessageId string `protobuf:"bytes,8,opt,name=after_message_id,json=afterMessageId,proto3" json:"after_message_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Set by a server with CHAT_JOURNAL. The worker then tries once for each
+	// user, does not use chat.copies.retry, and tells the master of
+	// source_user_id with a Settled who is left.
+	Report        bool `protobuf:"varint,9,opt,name=report,proto3" json:"report,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CopyTask) Reset() {
@@ -192,6 +198,13 @@ func (x *CopyTask) GetAfterMessageId() string {
 	return ""
 }
 
+func (x *CopyTask) GetReport() bool {
+	if x != nil {
+		return x.Report
+	}
+	return false
+}
+
 type isCopyTask_Target interface {
 	isCopyTask_Target()
 }
@@ -255,8 +268,11 @@ func (x *DirectCopy) GetReceiverId() string {
 }
 
 type GroupCopy struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	GroupId string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// Version of the member list that allowed the message. A worker must not use
+	// an older list. Set only with CHAT_JOURNAL.
+	Version       int64 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -298,12 +314,22 @@ func (x *GroupCopy) GetGroupId() string {
 	return ""
 }
 
+func (x *GroupCopy) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 // ReceiptBatch is the value on topic chat.receipts, keyed by to_user_id.
 type ReceiptBatch struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Meta          *v1.EventMeta          `protobuf:"bytes,1,opt,name=meta,proto3" json:"meta,omitempty"`
-	ToUserId      string                 `protobuf:"bytes,2,opt,name=to_user_id,json=toUserId,proto3" json:"to_user_id,omitempty"`
-	Receipts      []*Receipt             `protobuf:"bytes,3,rep,name=receipts,proto3" json:"receipts,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Meta     *v1.EventMeta          `protobuf:"bytes,1,opt,name=meta,proto3" json:"meta,omitempty"`
+	ToUserId string                 `protobuf:"bytes,2,opt,name=to_user_id,json=toUserId,proto3" json:"to_user_id,omitempty"`
+	Receipts []*Receipt             `protobuf:"bytes,3,rep,name=receipts,proto3" json:"receipts,omitempty"`
+	// As in CopyTask. The log that has the task is that of from_user_id, which is
+	// the same in all receipts.
+	Report        bool `protobuf:"varint,4,opt,name=report,proto3" json:"report,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -359,6 +385,121 @@ func (x *ReceiptBatch) GetReceipts() []*Receipt {
 	return nil
 }
 
+func (x *ReceiptBatch) GetReport() bool {
+	if x != nil {
+		return x.Report
+	}
+	return false
+}
+
+// Settled tells the master of a log what became of one of its tasks.
+type Settled struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The owner of the log that has the task.
+	UserId string `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// EventMeta.event_id of the task.
+	EventId string `protobuf:"bytes,2,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
+	// The users whose logs do not have it yet. Empty: everybody has it.
+	LeftUserIds   []string `protobuf:"bytes,3,rep,name=left_user_ids,json=leftUserIds,proto3" json:"left_user_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Settled) Reset() {
+	*x = Settled{}
+	mi := &file_chat_v1_events_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Settled) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Settled) ProtoMessage() {}
+
+func (x *Settled) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_events_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Settled.ProtoReflect.Descriptor instead.
+func (*Settled) Descriptor() ([]byte, []int) {
+	return file_chat_v1_events_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Settled) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *Settled) GetEventId() string {
+	if x != nil {
+		return x.EventId
+	}
+	return ""
+}
+
+func (x *Settled) GetLeftUserIds() []string {
+	if x != nil {
+		return x.LeftUserIds
+	}
+	return nil
+}
+
+type SettleRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Settled       []*Settled             `protobuf:"bytes,1,rep,name=settled,proto3" json:"settled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SettleRequest) Reset() {
+	*x = SettleRequest{}
+	mi := &file_chat_v1_events_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SettleRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SettleRequest) ProtoMessage() {}
+
+func (x *SettleRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_events_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SettleRequest.ProtoReflect.Descriptor instead.
+func (*SettleRequest) Descriptor() ([]byte, []int) {
+	return file_chat_v1_events_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SettleRequest) GetSettled() []*Settled {
+	if x != nil {
+		return x.Settled
+	}
+	return nil
+}
+
 // MediaLinkChanged is the value on topic chat.media-links, keyed by message_id.
 type MediaLinkChanged struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
@@ -374,7 +515,7 @@ type MediaLinkChanged struct {
 
 func (x *MediaLinkChanged) Reset() {
 	*x = MediaLinkChanged{}
-	mi := &file_chat_v1_events_proto_msgTypes[4]
+	mi := &file_chat_v1_events_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -386,7 +527,7 @@ func (x *MediaLinkChanged) String() string {
 func (*MediaLinkChanged) ProtoMessage() {}
 
 func (x *MediaLinkChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_events_proto_msgTypes[4]
+	mi := &file_chat_v1_events_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -399,7 +540,7 @@ func (x *MediaLinkChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MediaLinkChanged.ProtoReflect.Descriptor instead.
 func (*MediaLinkChanged) Descriptor() ([]byte, []int) {
-	return file_chat_v1_events_proto_rawDescGZIP(), []int{4}
+	return file_chat_v1_events_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *MediaLinkChanged) GetMeta() *v1.EventMeta {
@@ -441,7 +582,7 @@ var File_chat_v1_events_proto protoreflect.FileDescriptor
 
 const file_chat_v1_events_proto_rawDesc = "" +
 	"\n" +
-	"\x14chat/v1/events.proto\x12\achat.v1\x1a\x11chat/v1/log.proto\x1a\x16common/v1/common.proto\"\xd8\x02\n" +
+	"\x14chat/v1/events.proto\x12\achat.v1\x1a\x11chat/v1/log.proto\x1a\x16common/v1/common.proto\"\xf0\x02\n" +
 	"\bCopyTask\x12(\n" +
 	"\x04meta\x18\x01 \x01(\v2\x14.common.v1.EventMetaR\x04meta\x12$\n" +
 	"\x0esource_user_id\x18\x02 \x01(\tR\fsourceUserId\x12\x1d\n" +
@@ -451,19 +592,28 @@ const file_chat_v1_events_proto_rawDesc = "" +
 	"\x06direct\x18\x05 \x01(\v2\x13.chat.v1.DirectCopyH\x00R\x06direct\x12*\n" +
 	"\x05group\x18\x06 \x01(\v2\x12.chat.v1.GroupCopyH\x00R\x05group\x12\"\n" +
 	"\ronly_user_ids\x18\a \x03(\tR\vonlyUserIds\x12(\n" +
-	"\x10after_message_id\x18\b \x01(\tR\x0eafterMessageIdB\b\n" +
+	"\x10after_message_id\x18\b \x01(\tR\x0eafterMessageId\x12\x16\n" +
+	"\x06report\x18\t \x01(\bR\x06reportB\b\n" +
 	"\x06target\"-\n" +
 	"\n" +
 	"DirectCopy\x12\x1f\n" +
 	"\vreceiver_id\x18\x01 \x01(\tR\n" +
-	"receiverId\"&\n" +
+	"receiverId\"@\n" +
 	"\tGroupCopy\x12\x19\n" +
-	"\bgroup_id\x18\x01 \x01(\tR\agroupId\"\x84\x01\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"\x9c\x01\n" +
 	"\fReceiptBatch\x12(\n" +
 	"\x04meta\x18\x01 \x01(\v2\x14.common.v1.EventMetaR\x04meta\x12\x1c\n" +
 	"\n" +
 	"to_user_id\x18\x02 \x01(\tR\btoUserId\x12,\n" +
-	"\breceipts\x18\x03 \x03(\v2\x10.chat.v1.ReceiptR\breceipts\"\xaf\x01\n" +
+	"\breceipts\x18\x03 \x03(\v2\x10.chat.v1.ReceiptR\breceipts\x12\x16\n" +
+	"\x06report\x18\x04 \x01(\bR\x06report\"a\n" +
+	"\aSettled\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x19\n" +
+	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12\"\n" +
+	"\rleft_user_ids\x18\x03 \x03(\tR\vleftUserIds\";\n" +
+	"\rSettleRequest\x12*\n" +
+	"\asettled\x18\x01 \x03(\v2\x10.chat.v1.SettledR\asettled\"\xaf\x01\n" +
 	"\x10MediaLinkChanged\x12(\n" +
 	"\x04meta\x18\x01 \x01(\v2\x14.common.v1.EventMetaR\x04meta\x12$\n" +
 	"\x02op\x18\x02 \x01(\x0e2\x14.chat.v1.MediaLinkOpR\x02op\x12\x1d\n" +
@@ -489,32 +639,35 @@ func file_chat_v1_events_proto_rawDescGZIP() []byte {
 }
 
 var file_chat_v1_events_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_chat_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_chat_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_chat_v1_events_proto_goTypes = []any{
 	(MediaLinkOp)(0),         // 0: chat.v1.MediaLinkOp
 	(*CopyTask)(nil),         // 1: chat.v1.CopyTask
 	(*DirectCopy)(nil),       // 2: chat.v1.DirectCopy
 	(*GroupCopy)(nil),        // 3: chat.v1.GroupCopy
 	(*ReceiptBatch)(nil),     // 4: chat.v1.ReceiptBatch
-	(*MediaLinkChanged)(nil), // 5: chat.v1.MediaLinkChanged
-	(*v1.EventMeta)(nil),     // 6: common.v1.EventMeta
-	(*Message)(nil),          // 7: chat.v1.Message
-	(*Receipt)(nil),          // 8: chat.v1.Receipt
+	(*Settled)(nil),          // 5: chat.v1.Settled
+	(*SettleRequest)(nil),    // 6: chat.v1.SettleRequest
+	(*MediaLinkChanged)(nil), // 7: chat.v1.MediaLinkChanged
+	(*v1.EventMeta)(nil),     // 8: common.v1.EventMeta
+	(*Message)(nil),          // 9: chat.v1.Message
+	(*Receipt)(nil),          // 10: chat.v1.Receipt
 }
 var file_chat_v1_events_proto_depIdxs = []int32{
-	6, // 0: chat.v1.CopyTask.meta:type_name -> common.v1.EventMeta
-	7, // 1: chat.v1.CopyTask.message:type_name -> chat.v1.Message
-	2, // 2: chat.v1.CopyTask.direct:type_name -> chat.v1.DirectCopy
-	3, // 3: chat.v1.CopyTask.group:type_name -> chat.v1.GroupCopy
-	6, // 4: chat.v1.ReceiptBatch.meta:type_name -> common.v1.EventMeta
-	8, // 5: chat.v1.ReceiptBatch.receipts:type_name -> chat.v1.Receipt
-	6, // 6: chat.v1.MediaLinkChanged.meta:type_name -> common.v1.EventMeta
-	0, // 7: chat.v1.MediaLinkChanged.op:type_name -> chat.v1.MediaLinkOp
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	8,  // 0: chat.v1.CopyTask.meta:type_name -> common.v1.EventMeta
+	9,  // 1: chat.v1.CopyTask.message:type_name -> chat.v1.Message
+	2,  // 2: chat.v1.CopyTask.direct:type_name -> chat.v1.DirectCopy
+	3,  // 3: chat.v1.CopyTask.group:type_name -> chat.v1.GroupCopy
+	8,  // 4: chat.v1.ReceiptBatch.meta:type_name -> common.v1.EventMeta
+	10, // 5: chat.v1.ReceiptBatch.receipts:type_name -> chat.v1.Receipt
+	5,  // 6: chat.v1.SettleRequest.settled:type_name -> chat.v1.Settled
+	8,  // 7: chat.v1.MediaLinkChanged.meta:type_name -> common.v1.EventMeta
+	0,  // 8: chat.v1.MediaLinkChanged.op:type_name -> chat.v1.MediaLinkOp
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_events_proto_init() }
@@ -533,7 +686,7 @@ func file_chat_v1_events_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_events_proto_rawDesc), len(file_chat_v1_events_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

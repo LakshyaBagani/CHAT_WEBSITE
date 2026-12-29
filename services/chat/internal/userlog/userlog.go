@@ -133,6 +133,14 @@ type Static struct {
 	DevicesCheckedAtMs int64
 }
 
+// Claimed is what a new owner of the user finds.
+type Claimed struct {
+	Static
+	// LastSeq is the seq up to which numbers may be used already. Those above it, up
+	// to LogSeq, were set aside for this owner by this very claim.
+	LastSeq int64
+}
+
 var (
 	// ErrBusy means that too much work waits for Kafka. Nothing is dropped; the
 	// phone sends the message again.

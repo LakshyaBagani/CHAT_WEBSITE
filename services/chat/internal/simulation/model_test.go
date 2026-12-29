@@ -15,16 +15,29 @@ import (
 )
 
 var (
-	rounds    = flag.Uint64("rounds", 12, "random worlds for each setting")
-	firstSeed = flag.Uint64("seed", 1, "seed of the first of them")
+	rounds     = flag.Uint64("rounds", 12, "random worlds for each setting")
+	firstSeed  = flag.Uint64("seed", 1, "seed of the first of them")
+	pointSeeds = flag.Uint64("pointseeds", 3, "worlds for each crash point")
+	links      = flag.Int("links", 2, "people of a random world who link a website in between")
 )
 
-var settings = []struct {
+type mode struct {
 	name string
 	setting
-}{
-	{"today", today},
-	{"split", split},
+}
+
+// modes are the settings that a cluster is started with. The others are for the
+// parts of the split tables alone.
+var modes = func() []mode {
+	list := []mode{{"today", today}, {"split", split}}
+	if journalWritten() {
+		list = append(list, mode{"journal", journal})
+	}
+	return list
+}()
+
+var settings = append(slices.Clone(modes), []mode{
+	{"journal and batcher for acks", setting{Split: journal.Split, acks: true}},
 	{"receipts only", setting{Split: userlog.Split{Read: true, Receipts: true}}},
 	{"tasks only", setting{Split: userlog.Split{Read: true, Tasks: true}}},
 	{"progress only", setting{Split: userlog.Split{Read: true, Progress: true}}},
@@ -32,7 +45,7 @@ var settings = []struct {
 	{"receipts and tasks", setting{Split: userlog.Split{Read: true, Receipts: true, Tasks: true}}},
 	{"receipts and progress", setting{Split: userlog.Split{Read: true, Receipts: true, Progress: true}}},
 	{"tasks and progress", setting{Split: userlog.Split{Read: true, Tasks: true, Progress: true}}},
-}
+}...)
 
 // TestWhateverFails lets people write in chats and groups while masters are
 // killed, paused and replaced, consumers start again, connections break, and
@@ -45,13 +58,15 @@ func TestWhateverFails(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", s.name, seed), func(t *testing.T) {
 				t.Parallel()
 				tel()
-				synctest.Test(t, func(t *testing.T) { whateverFails(t, seed, s.setting) })
+				synctest.Test(t, func(t *testing.T) { whateverFails(t, seed, s.setting, nil) })
 			})
 		}
 	}
 }
 
-func whateverFails(t *testing.T, seed uint64, s setting) {
+// whateverFails is one world. also, if set, does something more while the trouble
+// lasts.
+func whateverFails(t testing.TB, seed uint64, s setting, also func(w *world)) {
 	w := newWorld(t, seed, s, 25)
 	w.reads = .3
 	const people, each = 8, 5
@@ -81,7 +96,7 @@ func whateverFails(t *testing.T, seed uint64, s setting) {
 		}
 	}
 	// Two people link a website in between, and one of them removes it again.
-	for i, p := range persons[1:3] {
+	for i, p := range persons[1 : 1+*links] {
 		w.calls.Go(func() {
 			w.sleep(5*time.Second, 40*time.Second)
 			d := w.addDevice(p.user, true, w.delays(ack))
@@ -94,7 +109,15 @@ func whateverFails(t *testing.T, seed uint64, s setting) {
 	}
 	over := make(chan struct{})
 	w.calls.Go(func() { w.trouble(); close(over) })
+	done := make(chan struct{})
+	w.calls.Go(func() {
+		defer close(done)
+		if also != nil {
+			also(w)
+		}
+	})
 	time.Sleep(70 * time.Second)
+	<-done
 	w.heal()
 	<-over
 	time.Sleep(30 * time.Second) // paused masters go on, late writes arrive
@@ -127,6 +150,9 @@ func (w *world) checkRows() {
 		}
 	}
 	w.mu.Unlock()
+	if w.setting.Journal {
+		w.checkJournal(users)
+	}
 	unfinished, hints, ticks, messages, late := 0, 0, 0, 0, 0
 	for _, u := range users {
 		if n := w.store.Rows(u, userlog.KindTask); n > 0 { // they have the text of messages
@@ -141,19 +167,20 @@ func (w *world) checkRows() {
 				ticks++
 			}
 		}
-		for _, e := range w.store.Entries(u) {
+		for _, e := range w.store.InLog(u) {
 			if e.GetReceipts() == nil {
 				messages++
 			}
 		}
 	}
-	split := w.config.Limits.Split
+	split := w.setting.Split
 	if split.Progress && !split.Receipts {
 		ticks = 0 // confirmed ticks go with the next batch
 	} else if late > 0 {
 		// The first tick at a new master is in a batch, and stays until the next one.
 		// Or an old master has written it after the new one loaded the log. No device
 		// gets it any more, and a later delete or its TTL removes it.
+		// After a way back to one table, nobody reads the other one: only the TTL is left.
 		w.add("late ticks left", late)
 		if !split.Receipts {
 			w.t.Errorf("%d confirmed ticks are left", late)
@@ -171,7 +198,7 @@ func (w *world) report() {
 	defer w.mu.Unlock()
 	var parts []string
 	for _, what := range slices.Sorted(maps.Keys(w.n)) {
-		for _, prefix := range []string{"cassandra ", "kafka ", "zookeeper ", "found out", "master ", "consumer ", "tick for", "waited", "known fault", "late ticks"} {
+		for _, prefix := range []string{"cassandra ", "kafka ", "zookeeper ", "found out", "peer ", "connection ", "master ", "server ", "report ", "redis ", "forgotten", "direct ", "heavy: other", "consumer ", "tick for", "waited", "late ticks", "oracle "} {
 			if strings.HasPrefix(what, prefix) && !strings.HasPrefix(what, "kafka chat.") && !strings.HasPrefix(what, "kafka notify.") {
 				parts = append(parts, fmt.Sprintf("%s %d", what, w.n[what]))
 			}

@@ -23,6 +23,11 @@ const (
 	callItems = 256
 	callBytes = 1 << 20
 	callLimit = 5 * time.Second
+	eachItems = 64 // with an entry for each: a call ends with its slowest user
+	// A worker with a report to write does not wait longer for the last ones, once
+	// half of the users have answered: their master asks them again. Otherwise one
+	// log that is stuck would hold up all the records behind this one.
+	lastOnes = 500 * time.Millisecond
 )
 
 // Logs adds entries to the logs of users on any server: a *cluster.Router.
@@ -42,8 +47,12 @@ type FanoutDeps struct {
 	Members Members
 	Calls   int // calls to Chat servers at the same time, for each topic
 	Fixes   userlog.Fixes
-	Metrics *metrics.Metrics
-	Log     *slog.Logger
+	Settler Settler // gets the reports of records that want one
+	// TicksTogether is only for ticks with a report: a call to a Chat server has those
+	// of many users, not of one.
+	TicksTogether bool
+	Metrics       *metrics.Metrics
+	Log           *slog.Logger
 }
 
 // fanout gives the same entry to many users.
@@ -82,7 +91,7 @@ func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after 
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return has[u] })
 		var early []string
-		left, early = f.once(ctx, entry, after, users, has)
+		left, early = f.once(ctx, entry, after, users, has, 0)
 		if len(early) > 0 {
 			if err := putOff(early); err != nil {
 				return nil, err
@@ -110,7 +119,11 @@ func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after 
 
 // once tries each user one time. It notes in has who has the entry, and returns
 // the others. For those in early it comes before the one that they need first.
-func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, has map[string]bool) (left, early []string) {
+// When half of the users have answered, the others have only so long as patience,
+// if it is not 0.
+func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, has map[string]bool, patience time.Duration) (left, early []string) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	byShard := map[shardroute.ShardID][]string{}
 	for _, u := range users {
 		shard, known := f.logs.ShardOf(u)
@@ -122,11 +135,17 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string,
 	}
 	perCall := max(1, min(callItems, callBytes/(proto.Size(entry)+64)))
 	var wg sync.WaitGroup
-	var mu sync.Mutex // guards has, left and early
+	var mu sync.Mutex // guards has, left, early, answered and hurry
+	var answered int
+	var hurry *time.Timer
 	for _, list := range byShard {
 		for part := range slices.Chunk(list, perCall) {
 			wg.Go(func() {
-				results := f.call(ctx, entry, after, part)
+				items := make([]*chatv1.AppendItem, len(part))
+				for i, u := range part {
+					items[i] = &chatv1.AppendItem{UserId: u, Entry: entry, AfterMessageId: after}
+				}
+				results := f.call(ctx, items)
 				mu.Lock()
 				defer mu.Unlock()
 				for i, u := range part {
@@ -139,28 +158,68 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string,
 						left = append(left, u)
 					}
 				}
+				if answered += len(part); patience > 0 && hurry == nil && 2*answered >= len(users) {
+					hurry = time.AfterFunc(patience, cancel)
+				}
 			})
 		}
 	}
 	wg.Wait()
+	if hurry != nil {
+		hurry.Stop()
+	}
 	return left, early
 }
 
-func (f *fanout) call(ctx context.Context, entry *chatv1.LogEntry, after string, users []string) []chatv1.AppendResult {
+// each gives each user an entry of his own, one time, and returns the users who do
+// not have it then.
+func (f *fanout) each(ctx context.Context, items []*chatv1.AppendItem) (left []string) {
+	byShard := map[shardroute.ShardID][]*chatv1.AppendItem{}
+	for _, item := range items {
+		if shard, known := f.logs.ShardOf(item.UserId); known {
+			byShard[shard] = append(byShard[shard], item)
+		} else {
+			left = append(left, item.UserId)
+		}
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex // guards left
+	for _, list := range byShard {
+		for len(list) > 0 {
+			n, bytes := 0, 0
+			for ; n < len(list) && n < eachItems; n++ {
+				if bytes += proto.Size(list[n]); n > 0 && bytes > callBytes {
+					break
+				}
+			}
+			part := list[:n]
+			list = list[n:]
+			wg.Go(func() {
+				for i, result := range f.call(ctx, part) {
+					if result != chatv1.AppendResult_APPEND_RESULT_DONE {
+						mu.Lock()
+						left = append(left, part[i].UserId)
+						mu.Unlock()
+					}
+				}
+			})
+		}
+	}
+	wg.Wait()
+	return left
+}
+
+func (f *fanout) call(ctx context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult {
 	start := time.Now()
 	select {
 	case f.calls <- struct{}{}:
 		f.wait.Observe(time.Since(start).Seconds())
 	case <-ctx.Done():
-		return make([]chatv1.AppendResult, len(users))
+		return make([]chatv1.AppendResult, len(items))
 	}
 	defer func() { <-f.calls }()
 	ctx, cancel := context.WithTimeout(ctx, callLimit)
 	defer cancel()
-	items := make([]*chatv1.AppendItem, len(users))
-	for i, u := range users {
-		items[i] = &chatv1.AppendItem{UserId: u, Entry: entry, AfterMessageId: after}
-	}
 	return f.logs.Append(ctx, items)
 }
 

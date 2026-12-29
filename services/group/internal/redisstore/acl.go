@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 
@@ -15,6 +16,10 @@ const (
 	fieldSend    = "_send"
 	asMember     = "m"
 	asAdmin      = "a"
+
+	// joinedPrefix and the id of a member make the field with the time in ms when
+	// he joined. Readers that do not know it skip fields that begin with "_".
+	joinedPrefix = "_j:"
 )
 
 func aclKey(id group.ID) string { return "acl:group:" + id.String() }
@@ -45,7 +50,7 @@ return have and 0 or 1`)
 // before. After a failed try it is true as well: that try may have filled the
 // gap without an answer.
 func (s *Store) PutAcl(ctx context.Context, acl group.Acl) (filled bool, err error) {
-	args := make([]any, 0, 2+2*len(acl.Members))
+	args := make([]any, 0, 2+2*len(acl.Members)+2*len(acl.JoinedMs))
 	args = append(args, acl.Version, string(acl.SendPolicy))
 	for u, role := range acl.Members {
 		letter := asMember
@@ -53,6 +58,9 @@ func (s *Store) PutAcl(ctx context.Context, acl group.Acl) (filled bool, err err
 			letter = asAdmin
 		}
 		args = append(args, u.String(), letter)
+	}
+	for u, ms := range acl.JoinedMs {
+		args = append(args, joinedPrefix+u.String(), ms)
 	}
 	keys := []string{aclKey(acl.Group)}
 	tries := 0
@@ -115,12 +123,20 @@ func (s *Store) Acls(ctx context.Context, ids []group.ID) ([]group.Acl, error) {
 }
 
 // parseAcl keeps what it cannot understand as a member without a role; the
-// comparison then sees a difference.
+// comparison then sees a difference. The same goes for a time.
 func parseAcl(id group.ID, fields map[string]string) group.Acl {
 	acl := group.Acl{Group: id, SendPolicy: group.Policy(fields[fieldSend]), Members: make(map[group.UserID]group.Role, len(fields))}
 	acl.Version, _ = strconv.ParseInt(fields[fieldVersion], 10, 64)
 	for name, letter := range fields {
 		if name == fieldVersion || name == fieldSend {
+			continue
+		}
+		if user, ok := strings.CutPrefix(name, joinedPrefix); ok {
+			if acl.JoinedMs == nil {
+				acl.JoinedMs = map[group.UserID]int64{}
+			}
+			u, _ := group.ParseID[group.UserID](user)
+			acl.JoinedMs[u], _ = strconv.ParseInt(letter, 10, 64)
 			continue
 		}
 		u, _ := group.ParseID[group.UserID](name)

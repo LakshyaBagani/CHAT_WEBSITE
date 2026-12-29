@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,13 +52,43 @@ func (w *world) person(online, web bool, ack delay) *person {
 // say sends the next message of a person's phone in a chat.
 func (w *world) say(p *person, chat *commonv1.ChatRef) *message {
 	id := w.newID()
-	if _, saved := w.send(p.phone, chat, id, p.phone.last[chat.Id]); !saved {
-		w.t.Errorf("message %s has nothing before it", id)
+	if last, saved := w.send(p.phone, chat, id, p.phone.last[chat.Id]); !saved {
+		if !w.replacedMasters() {
+			w.t.Errorf("message %s has nothing before it", id)
+		}
+		// A master that does not know that it was replaced has not seen the last
+		// messages. The app sends everything after the last one that it knows again.
+		// If one of them was really gone, it would get a second time now.
+		w.add("sent again to an old master", 1)
+		ids := append(w.sentBy(p.phone, chat), id)
+		w.sendFrom(p.phone, chat, ids, slices.Index(ids, last)+1, func() time.Duration { return 100 * time.Millisecond })
 	}
 	p.phone.last[chat.Id] = id
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.sent[id]
+	if m := w.sent[id]; m != nil {
+		return m
+	}
+	return &message{id: id, sender: p.user, chat: chat.Id} // send has complained
+}
+
+// sentBy returns the messages that a device has sent in a chat, in order.
+func (w *world) sentBy(d *device, chat *commonv1.ChatRef) (ids []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, m := range w.order[tick{chat: chat.Id, from: d.user}] {
+		if m.from == d.id {
+			ids = append(ids, m.id)
+		}
+	}
+	return ids
+}
+
+// replacedMasters tells whether some shard has had a second master.
+func (w *world) replacedMasters() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.epochs) > 0
 }
 
 func (w *world) counted() counts { w.mu.Lock(); defer w.mu.Unlock(); return maps.Clone(w.n) }
@@ -212,8 +244,31 @@ func TestCostOfOneMessage(t *testing.T) {
 			if c.name == chats[0].name && now.per("conditional") > 2.05 {
 				t.Errorf("%.2f conditional writes for a message, want 2", now.per("conditional"))
 			}
+			if !journalWritten() {
+				return
+			}
+			with := play(t, 1, journal, c.run(ack))
+			t.Log("journal " + compare(c.name, old, with))
+			t.Logf("journal: heavy writes %v", with.heavy())
+			// One for each message, and a claim whenever somebody was away for so long
+			// that his actor has stopped.
+			if rare := with.n["claim"] + with.n["heavy: numbers"]; with.n["heavy: message"] != with.messages || with.n["heavy: other"] > 0 ||
+				with.n["conditional"] > with.messages+rare+with.n["heavy: daily check"] || rare > 0 && c.every < idleOut {
+				t.Error("the journal makes a heavy write that is neither a message nor rare")
+			}
 		})
 	}
+}
+
+// heavy returns the conditional writes by their reason.
+func (r result) heavy() counts {
+	some := counts{"claim": r.n["claim"]}
+	for what, n := range r.n {
+		if strings.HasPrefix(what, "heavy: ") {
+			some[what] = n
+		}
+	}
+	return some
 }
 
 func compare(name string, old, now result) string {

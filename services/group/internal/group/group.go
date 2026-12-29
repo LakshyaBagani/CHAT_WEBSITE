@@ -120,13 +120,16 @@ type Acl struct {
 	Version    int64
 	SendPolicy Policy
 	Members    map[UserID]Role // empty when the group is deleted
+	// JoinedMs is when each member joined. nil: the copy does not say it.
+	JoinedMs map[UserID]int64
 }
 
 // Acl returns the part of the snapshot that goes to Redis.
 func (s Snapshot) Acl() Acl {
-	acl := Acl{Group: s.ID, Version: s.Version, SendPolicy: s.SendPolicy, Members: make(map[UserID]Role, len(s.Members))}
+	acl := Acl{Group: s.ID, Version: s.Version, SendPolicy: s.SendPolicy,
+		Members: make(map[UserID]Role, len(s.Members)), JoinedMs: make(map[UserID]int64, len(s.Members))}
 	for _, m := range s.Members {
-		acl.Members[m.User] = m.Role
+		acl.Members[m.User], acl.JoinedMs[m.User] = m.Role, m.JoinedAt.UnixMilli()
 	}
 	return acl
 }

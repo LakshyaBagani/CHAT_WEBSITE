@@ -71,7 +71,7 @@ func (w *world) nothingLeft(conn string) {
 	if w.actors.Has(w.owner) {
 		w.t.Error("the actor still runs")
 	}
-	if messages, ticks, tasks := len(w.store.Entries(w.owner)), len(w.store.Ticking(w.owner)), w.tasksLeft(); messages+ticks+tasks > 0 {
+	if messages, ticks, tasks := len(w.store.InLog(w.owner)), len(w.store.Ticking(w.owner)), w.tasksLeft(); messages+ticks+tasks > 0 {
 		w.t.Errorf("left: %d messages, %d ticks, %d tasks", messages, ticks, tasks)
 	}
 }

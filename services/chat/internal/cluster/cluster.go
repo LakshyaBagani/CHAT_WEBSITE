@@ -5,6 +5,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -18,7 +19,7 @@ import (
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
-	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/clients"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
@@ -28,6 +29,7 @@ const (
 	maxHops    = 2
 
 	forwardFor = 3 * time.Second
+	answerFor  = 250 * time.Millisecond // the way back of an answer
 )
 
 var (
@@ -45,18 +47,28 @@ type Shard interface {
 // Table has the masters: a *shardroute.Watcher.
 type Table interface{ Table() *shardroute.Table }
 
-// Router reaches the actor of any user.
+// Peers calls other Chat servers: a *clients.Pool.
+type Peers interface {
+	Try(ctx context.Context, addr string, within time.Duration, call func(context.Context, grpc.ClientConnInterface) error) error
+}
+
+// Router reaches the actor of any user. Close it after the last Settle.
 type Router struct {
 	self   string
 	shards map[shardroute.ShardID]Shard
 	table  Table
-	peers  *clients.Pool
+	peers  Peers
 	trace  func(context.Context) map[string]string
+
+	reports *reports
+	// Metrics counts the reports about tasks. nil: they are not counted.
+	Metrics *metrics.Metrics
 }
 
 // NewRouter makes a router. trace returns the headers of the current trace.
-func NewRouter(self string, shards []Shard, table Table, peers *clients.Pool, trace func(context.Context) map[string]string) *Router {
+func NewRouter(self string, shards []Shard, table Table, peers Peers, trace func(context.Context) map[string]string) *Router {
 	r := &Router{self: self, shards: map[shardroute.ShardID]Shard{}, table: table, peers: peers, trace: trace}
+	r.reports = newReports(r.report, r.countReports)
 	for _, s := range shards {
 		r.shards[s.ID()] = s
 	}
@@ -73,7 +85,7 @@ func Just(op actor.Op) Prepare { return func(context.Context) (actor.Op, error) 
 // Do prepares and runs an operation if this server is the master of the user.
 // Otherwise it calls the master with forward, and here is false. An operation
 // that was not checked here is never run here. Its errors have a gRPC status.
-func (r *Router) Do(ctx context.Context, u userlog.UserID, prepare Prepare, forward func(context.Context, *grpc.ClientConn) error) (answer any, here bool, err error) {
+func (r *Router) Do(ctx context.Context, u userlog.UserID, prepare Prepare, forward func(context.Context, grpc.ClientConnInterface) error) (answer any, here bool, err error) {
 	if actors, ok := r.local(u); ok {
 		op, err := prepare(ctx)
 		if err != nil {
@@ -99,7 +111,7 @@ func (r *Router) local(u userlog.UserID) (*actor.Registry, bool) {
 }
 
 // forward calls the master once; only the first caller repeats calls.
-func (r *Router) forward(ctx context.Context, m shardroute.Master, call func(context.Context, *grpc.ClientConn) error) error {
+func (r *Router) forward(ctx context.Context, m shardroute.Master, call func(context.Context, grpc.ClientConnInterface) error) error {
 	if m.Addr == r.self {
 		return ErrNoMaster // this server is about to become master, or was it until now
 	}
@@ -153,7 +165,7 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 				part.Items = append(part.Items, items[i])
 			}
 			var resp *chatv1.AppendResponse
-			err := r.forward(ctx, master, func(ctx context.Context, conn *grpc.ClientConn) (err error) {
+			err := r.forward(ctx, master, func(ctx context.Context, conn grpc.ClientConnInterface) (err error) {
 				resp, err = chatv1.NewChatServiceClient(conn).Append(ctx, part)
 				return err
 			})
@@ -181,6 +193,23 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 	return results
 }
 
+// AppendFor is Append for another server. It answers a moment before that one stops
+// waiting: one log that takes long must not hide that the others are done, or all of
+// them would be asked again. If none is done, it fails, for the breaker over there.
+func (r *Router) AppendFor(ctx context.Context, items []*chatv1.AppendItem) ([]chatv1.AppendResult, error) {
+	if end, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-answerFor))
+		defer cancel()
+	}
+	results := r.Append(ctx, items)
+	none := !slices.ContainsFunc(results, func(r chatv1.AppendResult) bool { return r != chatv1.AppendResult_APPEND_RESULT_RETRY })
+	if none && ctx.Err() != nil {
+		return nil, statusOf(ctx.Err())
+	}
+	return results, nil
+}
+
 // ShardOf returns the shard of a user; false while the ring is not known.
 func (r *Router) ShardOf(user string) (shardroute.ShardID, bool) {
 	u, err := uuid.Parse(user)
@@ -197,7 +226,7 @@ func (r *Router) UserEvent(ctx context.Context, e *userv1.UserEvent) error {
 	if err != nil {
 		return status.Error(codes.InvalidArgument, "user_id is not a UUID")
 	}
-	_, _, err = r.Do(ctx, u, Just(actor.UserEvent{Event: e, Trace: r.trace(ctx)}), func(ctx context.Context, conn *grpc.ClientConn) error {
+	_, _, err = r.Do(ctx, u, Just(actor.UserEvent{Event: e, Trace: r.trace(ctx)}), func(ctx context.Context, conn grpc.ClientConnInterface) error {
 		return forwardUserEvent(ctx, conn, e)
 	})
 	return err

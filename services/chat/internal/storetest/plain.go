@@ -32,9 +32,21 @@ type cell struct {
 }
 
 type deletion[K cmp.Ordered] struct {
-	upTo K
-	all  bool // the whole partition
-	at   int64
+	covers func(K) bool
+	at     int64
+}
+
+func everything[K cmp.Ordered](K) bool { return true }
+
+func upTo[K cmp.Ordered](last K) func(K) bool { return func(key K) bool { return key <= last } }
+
+func between(g userlog.Gap) func(int64) bool {
+	return func(seq int64) bool { return seq > g.After && seq < g.Before }
+}
+
+// hidden reports whether a delete covers a value that was written at a time.
+func hidden[K cmp.Ordered](deletes []deletion[K], key K, at int64) bool {
+	return slices.ContainsFunc(deletes, func(d deletion[K]) bool { return d.at >= at && d.covers(key) })
 }
 
 func (t *cells[K]) put(key K, c cell) {
@@ -65,13 +77,8 @@ func (t *cells[K]) delete(d deletion[K]) { t.deletes = append(t.deletes, d) }
 // older ones like a delete, so it is not removed.
 func (t *cells[K]) get(key K, now time.Time) (cell, bool) {
 	c, exists := t.values[key]
-	if !exists || !c.expires.IsZero() && !now.Before(c.expires) {
+	if !exists || !c.expires.IsZero() && !now.Before(c.expires) || hidden(t.deletes, key, c.at) {
 		return cell{}, false
-	}
-	for _, d := range t.deletes {
-		if (d.all || key <= d.upTo) && d.at >= c.at {
-			return cell{}, false
-		}
 	}
 	return c, true
 }
@@ -90,7 +97,9 @@ func (t *cells[K]) keys(now time.Time) []K {
 
 // plain is what one user has in the tables.
 type plain struct {
-	receipts cells[int64]
+	entries  cells[int64]
+	ids      cells[string]
+	tasks    cells[string]
 	finished cells[string]
 	progress cells[string]
 }
@@ -111,31 +120,20 @@ func (c cell) entry() (*chatv1.LogEntry, error) {
 	return e, proto.Unmarshal(c.value, e)
 }
 
-// LoadPlain implements actor.PlainStore.
+// LoadPlain implements actor.PlainStore. As in Cassandra, the entries are read
+// after the numbers.
 func (m *Memory) LoadPlain(_ context.Context, u userlog.UserID) (rows userlog.PlainRows, err error) {
 	err = m.call("load_plain", func(now time.Time) (err error) {
-		rows, err = m.loadPlain(u, now)
+		rows, err = m.loadNumbers(u, now)
 		return err
-	})
+	}, func(now time.Time) error { return m.loadEntries(u, now, &rows) })
 	return rows, err
 }
 
-func (m *Memory) loadPlain(u userlog.UserID, now time.Time) (userlog.PlainRows, error) {
-	rows := userlog.PlainRows{Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}}
+// loadNumbers reads everything but the entries.
+func (m *Memory) loadNumbers(u userlog.UserID, now time.Time) (userlog.PlainRows, error) {
+	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}, Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}}
 	p := m.plainOf(u)
-	seqs := p.receipts.keys(now)
-	if n := len(seqs); n > loadMessages {
-		seqs = seqs[n-loadMessages:]
-		rows.ReceiptsFrom = seqs[0] - 1
-	}
-	for _, seq := range seqs {
-		c, _ := p.receipts.get(seq, now)
-		e, err := c.entry()
-		if err != nil {
-			return rows, err
-		}
-		rows.Receipts = append(rows.Receipts, userlog.Message{Entry: e, TTL: c.expires.Sub(now)})
-	}
 	for _, work := range p.finished.keys(now) {
 		c, _ := p.finished.get(work, now)
 		rows.Finished[userlog.Work(work)] = c.number()
@@ -144,19 +142,47 @@ func (m *Memory) loadPlain(u userlog.UserID, now time.Time) (userlog.PlainRows, 
 		c, _ := p.progress.get(device, now)
 		rows.Confirmed[device] = c.number()
 	}
+	for _, key := range p.tasks.keys(now) {
+		c, _ := p.tasks.get(key, now)
+		t := &chatv1.TaskRow{}
+		if err := proto.Unmarshal(c.value, t); err != nil {
+			return rows, err
+		}
+		rows.Tasks[key] = t
+	}
 	return rows, nil
 }
 
-// Ticks implements actor.PlainStore.
-func (m *Memory) Ticks(_ context.Context, u userlog.UserID, after, upTo int64, limit int) (list []*chatv1.LogEntry, err error) {
-	err = m.call("ticks", func(now time.Time) error {
+func (m *Memory) loadEntries(u userlog.UserID, now time.Time, rows *userlog.PlainRows) error {
+	rows.Entries, rows.EntriesFrom = nil, 0
+	p, size := m.plainOf(u), 0
+	for _, seq := range slices.Backward(p.entries.keys(now)) {
+		c, _ := p.entries.get(seq, now)
+		e, err := c.entry()
+		if err != nil {
+			return err
+		}
+		if enough := len(rows.Entries) >= loadMessages || size >= loadBytes; enough && !userlog.MustLoad(e, rows.Finished[userlog.WorkIDs]) {
+			rows.EntriesFrom = seq
+			break
+		}
+		rows.Entries = append(rows.Entries, userlog.Message{Entry: e, TTL: c.expires.Sub(now)})
+		size += len(c.value)
+	}
+	slices.Reverse(rows.Entries)
+	return nil
+}
+
+// Entries implements actor.PlainStore.
+func (m *Memory) Entries(_ context.Context, u userlog.UserID, after, upTo int64, limit int) (list []*chatv1.LogEntry, err error) {
+	err = m.call("entries", func(now time.Time) error {
 		list = nil
 		p := m.plainOf(u)
-		for _, seq := range p.receipts.keys(now) {
+		for _, seq := range p.entries.keys(now) {
 			if seq <= after || seq > upTo || len(list) == limit {
 				continue
 			}
-			c, _ := p.receipts.get(seq, now)
+			c, _ := p.entries.get(seq, now)
 			e, err := c.entry()
 			if err != nil {
 				return err
@@ -168,27 +194,84 @@ func (m *Memory) Ticks(_ context.Context, u userlog.UserID, after, upTo int64, l
 	return list, err
 }
 
-// WritePlain implements actor.PlainStore. The time until a value expires counts
-// from the call, also if a test lets it arrive later.
+// IDs implements actor.PlainStore.
+func (m *Memory) IDs(_ context.Context, u userlog.UserID, ids []string) (map[string]*chatv1.IdRow, error) {
+	var found map[string]*chatv1.IdRow
+	err := m.call("ids", func(now time.Time) error {
+		found = map[string]*chatv1.IdRow{}
+		for _, id := range ids {
+			var body []byte
+			if r, ok := m.user(u).get(userlog.RowKey{Kind: userlog.KindID, Sort: id}, now); ok {
+				body = r.body
+			} else if c, ok := m.plainOf(u).ids.get(id, now); ok {
+				body = c.value
+			} else {
+				continue
+			}
+			found[id] = &chatv1.IdRow{}
+			if err := proto.Unmarshal(body, found[id]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return found, err
+}
+
+// WritePlain implements actor.PlainStore. The timestamps, and the time until a
+// value expires, count from the call, also if a test lets it arrive later.
 func (m *Memory) WritePlain(_ context.Context, u userlog.UserID, w userlog.PlainWrite) error {
 	called := m.now()
+	at, ahead := called.UnixMicro(), called.Add(userlog.DeleteAhead).UnixMicro()
+	for _, e := range w.Entries {
+		if userlog.EntryTTL(e, called) <= 0 {
+			return fmt.Errorf("entry %d: %w", e.Seq, actor.ErrExpired)
+		}
+	}
 	return m.call("write_plain", func(time.Time) error {
 		p := m.plainOf(u)
-		for _, e := range w.Receipts {
+		for _, e := range w.Entries {
 			body, err := proto.Marshal(e)
 			if err != nil {
 				return fmt.Errorf("encode: %w", err)
 			}
-			p.receipts.put(e.Seq, cell{body, e.Seq, called.Add(userlog.TickTTL)})
+			p.entries.put(e.Seq, cell{body, at, called.Add(userlog.EntryTTL(e, called))})
 		}
-		for work, seq := range w.Finished {
-			p.finished.put(string(work), cell{number(seq), seq, time.Time{}})
+		for _, t := range w.Tasks {
+			body, err := proto.Marshal(t.Row)
+			if err != nil {
+				return fmt.Errorf("encode: %w", err)
+			}
+			p.tasks.put(t.Key, cell{body, at, time.Time{}})
+		}
+		for _, id := range w.IDs {
+			body, err := proto.Marshal(id.Row)
+			if err != nil {
+				return fmt.Errorf("encode: %w", err)
+			}
+			p.ids.put(id.ID, cell{body, at, called.Add(userlog.IDTTL)})
+		}
+		for work, n := range w.Finished {
+			p.finished.put(string(work), cell{number(n), n, time.Time{}})
 		}
 		for device, seq := range w.Confirmed {
 			p.progress.put(device, cell{number(seq), seq, called.Add(userlog.ProgressTTL)})
 		}
-		if upTo := w.DeleteReceiptsTo; upTo > 0 {
-			p.receipts.delete(deletion[int64]{upTo: upTo, at: upTo})
+		for _, g := range w.Burnt {
+			p.entries.delete(deletion[int64]{between(g), ahead})
+		}
+		if last := w.DeleteEntriesTo; last > 0 {
+			p.entries.delete(deletion[int64]{upTo(last), ahead})
+		}
+		if last := w.DeleteTasksTo; last != "" {
+			p.tasks.delete(deletion[string]{upTo(last), ahead})
+		}
+		log := m.user(u).deletes
+		if last := w.DeleteMessagesTo; last > 0 {
+			log[userlog.KindMessage] = append(log[userlog.KindMessage], deletion[string]{upTo(userlog.SeqKey(last)), ahead})
+		}
+		if last := w.DeleteLogTasksTo; last != "" {
+			log[userlog.KindTask] = append(log[userlog.KindTask], deletion[string]{upTo(last), ahead})
 		}
 		return nil
 	})
@@ -196,11 +279,13 @@ func (m *Memory) WritePlain(_ context.Context, u userlog.UserID, w userlog.Plain
 
 // DropPlain implements actor.PlainStore.
 func (m *Memory) DropPlain(_ context.Context, u userlog.UserID) error {
-	return m.call("drop_plain", func(now time.Time) error {
-		p, at := m.plainOf(u), now.UnixMicro()
-		p.receipts.delete(deletion[int64]{all: true, at: at})
-		p.finished.delete(deletion[string]{all: true, at: at})
-		p.progress.delete(deletion[string]{all: true, at: at})
+	ahead := m.now().Add(userlog.DeleteAhead).UnixMicro()
+	return m.call("drop_plain", func(time.Time) error {
+		p := m.plainOf(u)
+		p.entries.delete(deletion[int64]{everything, ahead})
+		for _, t := range []*cells[string]{&p.ids, &p.tasks, &p.finished, &p.progress} {
+			t.delete(deletion[string]{everything, ahead})
+		}
 		return nil
 	})
 }
@@ -216,13 +301,38 @@ func (m *Memory) Ticking(u userlog.UserID) (list []*chatv1.LogEntry) {
 		}
 	}
 	p := m.plainOf(u)
-	for _, seq := range p.receipts.keys(m.now()) {
-		c, _ := p.receipts.get(seq, m.now())
+	for _, seq := range p.entries.keys(m.now()) {
+		c, _ := p.entries.get(seq, m.now())
 		if e, err := c.entry(); err == nil {
 			list = append(list, e)
 		}
 	}
 	return list
+}
+
+// Plain returns what a user has in the tables of plain writes, without calling
+// Around.
+func (m *Memory) Plain(u userlog.UserID) userlog.PlainRows {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows, err := m.loadNumbers(u, m.now())
+	if err == nil {
+		err = m.loadEntries(u, m.now(), &rows)
+	}
+	if err != nil {
+		panic(err)
+	}
+	return rows
+}
+
+// Knows reports whether a user has a row for an id in any table, without calling
+// Around.
+func (m *Memory) Knows(u userlog.UserID, id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, inLog := m.user(u).get(userlog.RowKey{Kind: userlog.KindID, Sort: id}, m.now())
+	_, plain := m.plainOf(u).ids.get(id, m.now())
+	return inLog || plain
 }
 
 // Unfinished returns the number of tasks that a new master would send, without
@@ -235,7 +345,10 @@ func (m *Memory) Unfinished(u userlog.UserID) int {
 	if err != nil {
 		panic(err)
 	}
-	rows, err := m.loadPlain(u, now)
+	rows, err := m.loadNumbers(u, now)
+	if err == nil {
+		err = m.loadEntries(u, now, &rows)
+	}
 	if err != nil {
 		panic(err)
 	}

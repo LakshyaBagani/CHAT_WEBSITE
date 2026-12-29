@@ -56,12 +56,19 @@ func (o *outside) connect(d userlog.DeviceID, to actor.Route) {
 	o.route[d] = to
 }
 
-func (o *outside) Send(_ context.Context, _ userlog.UserID, tasks []userlog.Task) (done []string, err error) {
+func (o *outside) Send(_ context.Context, _ userlog.UserID, tasks []userlog.Task) (taken map[string]actor.Place, err error) {
+	taken = map[string]actor.Place{}
 	for _, t := range tasks {
-		done = append(done, t.Key)
+		taken[t.Key] = actor.Place{}
 	}
-	return done, nil
+	return taken, nil
 }
+
+func (o *outside) Give(context.Context, userlog.UserID, userlog.Task) ([]string, error) {
+	return nil, nil
+}
+
+func (o *outside) Passed(actor.Place) (passed, known bool) { return true, true }
 
 func (o *outside) Devices(context.Context, userlog.UserID) ([]userlog.Listed, error) {
 	return nil, errors.New("user is down")
@@ -104,7 +111,7 @@ func newServer(id shardroute.ShardID, epoch int64, ring *shardroute.Ring, l user
 }
 
 func (s *server) do(ctx context.Context, u userlog.UserID, prepare cluster.Prepare) error {
-	_, _, err := s.router.Do(ctx, u, prepare, func(context.Context, *grpc.ClientConn) error { return errors.New("passed on") })
+	_, _, err := s.router.Do(ctx, u, prepare, func(context.Context, grpc.ClientConnInterface) error { return errors.New("passed on") })
 	return err
 }
 
@@ -137,6 +144,7 @@ func TestLateRequestAfterAChangeOfTheRing(t *testing.T) {
 // nobody checks the shard: then the test shows that the fault is there.
 func eachSetting(t *testing.T, test func(t *testing.T, l userlog.Limits, covered bool)) {
 	all := userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true}
+	journal := userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true}
 	for _, tt := range []struct {
 		name    string
 		split   userlog.Split
@@ -149,6 +157,7 @@ func eachSetting(t *testing.T, test func(t *testing.T, l userlog.Limits, covered
 		{"all plain writes", all, userlog.Fixes{}, true},
 		{"skips are confirmed", userlog.Split{}, userlog.Fixes{ConfirmSkips: true}, true},
 		{"all of it", all, userlog.Fixes{ConfirmSkips: true}, true},
+		{"journal", journal, userlog.Fixes{BlockedTicks: true}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

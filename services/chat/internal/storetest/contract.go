@@ -37,7 +37,7 @@ type user struct {
 
 func (u *user) load() {
 	u.t.Helper()
-	st, err := u.store.Claim(u.t.Context(), u.id, u.epoch)
+	st, err := u.store.Claim(u.t.Context(), u.id, u.epoch, actor.ClaimOptions{})
 	if err != nil {
 		u.t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func (u *user) load() {
 	if err != nil {
 		u.t.Fatal(err)
 	}
-	u.state = userlog.NewState(u.id, userlog.Limits{MaxTasks: 100, PushWait: time.Second}, st, loaded, time.Now())
+	u.state = userlog.NewState(u.id, userlog.Limits{MaxTasks: 100, PushWait: time.Second}, st.Static, loaded, time.Now())
 }
 
 // batch returns a batch with one message and its id.
@@ -147,11 +147,11 @@ func Run(t *testing.T, store Store) {
 		if err := old.write(b); !errors.Is(err, actor.ErrConflict) {
 			t.Errorf("write: %v", err)
 		}
-		if _, err := store.Claim(t.Context(), old.id, 5); !errors.Is(err, actor.ErrNewerMaster) {
+		if _, err := store.Claim(t.Context(), old.id, 5, actor.ClaimOptions{}); !errors.Is(err, actor.ErrNewerMaster) {
 			t.Errorf("claim: %v", err)
 		}
 		newer.save(newer.batch(uuid.NewString()))
-		if _, err := store.Claim(t.Context(), old.id, 6); err != nil {
+		if _, err := store.Claim(t.Context(), old.id, 6, actor.ClaimOptions{}); err != nil {
 			t.Errorf("a claim cannot be repeated: %v", err)
 		}
 	})
@@ -295,6 +295,37 @@ func Run(t *testing.T, store Store) {
 		}
 	})
 
+	t.Run("only the newest 1 MiB is loaded", func(t *testing.T) {
+		u := fresh(t)
+		for range 6 {
+			b := u.state.NewBatch(time.Now())
+			for range 15 { // 210 KB
+				id, from := uuid.NewString(), uuid.NewString()
+				err := u.state.PlanAppend(b, &chatv1.LogEntry{EntryId: id, Body: &chatv1.LogEntry_Message{Message: &chatv1.Message{
+					MessageId: id, SenderId: from, SenderDeviceId: uuid.NewString(), Chat: userlog.Direct(from), SavedAtMs: 1,
+					Content: &chatv1.Content{Kind: &chatv1.Content_Text{Text: &chatv1.Text{Text: strings.Repeat("x", 14<<10)}}},
+				}}}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			u.save(b)
+		}
+		l, err := store.Load(t.Context(), u.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := 0
+		for _, m := range l.Messages {
+			size += proto.Size(m.Entry)
+		}
+		n := len(l.Messages)
+		if n == 0 || size > loadBytes || size < loadBytes-15<<10 || l.Messages[0].Entry.Seq != l.MessagesFrom+1 || l.Messages[n-1].Entry.Seq != u.state.LogSeq {
+			t.Errorf("%d messages of %d bytes above %d", n, size, l.MessagesFrom)
+		}
+	})
+
+	runClaim(t, store, fresh)
 	runPlain(t, store, fresh)
 
 	t.Run("hints", func(t *testing.T) {

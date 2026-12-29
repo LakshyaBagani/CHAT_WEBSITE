@@ -30,6 +30,9 @@ enum Policy {
 message Member {
   string user_id = 1;
   Role role = 2;
+  // Set only with GROUP_SEND_JOIN_TIMES. A message from before that time is not
+  // for this member.
+  int64 joined_at_ms = 3;
 }
 
 message LoadGroupAclRequest {

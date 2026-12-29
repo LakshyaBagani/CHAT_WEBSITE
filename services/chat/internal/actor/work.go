@@ -9,7 +9,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
-	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/logging"
 )
@@ -19,8 +18,6 @@ const (
 	pushBytes      = 256 << 10
 	maxUnconfirmed = 512
 	resendAfter    = 30 * time.Second
-
-	sendTasks = 100
 )
 
 // route is a connected device.
@@ -49,6 +46,16 @@ func (r *route) resendAt() time.Time {
 	return r.oldest.Add(resendAfter)
 }
 
+// unconfirmed reports whether a connected device has not confirmed everything yet.
+func (a *Actor) unconfirmed() bool {
+	for _, r := range a.routes {
+		if len(r.unconfirmed) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Actor) pushing() bool {
 	for _, r := range a.routes {
 		if r.pushing {
@@ -68,6 +75,11 @@ func (a *Actor) startWork() {
 	if a.state == nil {
 		return
 	}
+	if a.split().Journal {
+		if a.advance(now); a.state == nil {
+			return // it must be loaded again
+		}
+	}
 	if !a.checkAt.IsZero() && !a.checking && !now.Before(a.checkAt) {
 		a.checkDevices()
 	}
@@ -77,7 +89,13 @@ func (a *Actor) startWork() {
 		}
 		a.push(device, r, now)
 	}
-	a.sendTasks(now)
+	a.startTasks(now)
+	if a.split().Journal {
+		if a.startTicks(now) {
+			a.startTasks(now)
+		}
+		a.restLater(now)
+	}
 }
 
 // push sends the next entries to a device.
@@ -98,15 +116,16 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 		upTo = list[len(list)-1].Seq
 	}
 	r.pushing = true
-	to, user, deps, both := r.Route, a.user, a.registry.deps, a.split().Read
+	to, user, deps := r.Route, a.user, a.registry.deps
+	var gaps []userlog.Gap
+	if !inMemory && a.split().Journal {
+		gaps = a.state.GapsIn(from, upTo)
+	}
 	a.help(func(ctx context.Context) func() {
 		ctx, cancel := context.WithTimeout(ctx, helperLimit)
 		defer cancel()
 		if !inMemory {
-			page, err := deps.Log.Messages(ctx, user, from, upTo, room)
-			if err == nil && both {
-				page, err = withTicks(ctx, deps.Plain, user, page, from, upTo, room)
-			}
+			page, next, err := a.page(ctx, from, upTo, room, gaps)
 			if err != nil {
 				a.log.Warn("cannot read waiting messages", "err", err)
 				return func() { a.pushed(device, to, nil, from, PushFailed) }
@@ -120,7 +139,7 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 				}
 				list = append(list, userlog.Entry{LogEntry: e, Size: size})
 			}
-			if len(list) == room || bytes > pushBytes {
+			if upTo = next; bytes > pushBytes {
 				upTo = list[len(list)-1].Seq // there is more
 			}
 			if len(list) == 0 {
@@ -153,7 +172,7 @@ func withTicks(ctx context.Context, plain PlainStore, u userlog.UserID, page []*
 	if len(page) == limit {
 		upTo = page[limit-1].Seq // the page says nothing about what comes later
 	}
-	ticks, err := plain.Ticks(ctx, u, after, upTo, limit)
+	ticks, err := plain.Entries(ctx, u, after, upTo, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +181,12 @@ func withTicks(ctx context.Context, plain PlainStore, u userlog.UserID, page []*
 	return page[:min(limit, len(page))], nil
 }
 
-// forDevice leaves out the content for the device that sent it.
+// forDevice leaves out the content for the device that sent it, and what only
+// masters need.
 func forDevice(u userlog.UserID, device userlog.DeviceID, e *chatv1.LogEntry) *chatv1.LogEntry {
 	m := e.GetMessage()
 	if m == nil || m.SenderId != u.String() || m.SenderDeviceId != device.String() {
-		return e
+		return userlog.WithoutPrev(e)
 	}
 	return &chatv1.LogEntry{Seq: e.Seq, EntryId: e.EntryId, Own: true, Body: &chatv1.LogEntry_Message{Message: &chatv1.Message{
 		MessageId: m.MessageId, Chat: m.Chat, SenderId: m.SenderId, SenderDeviceId: m.SenderDeviceId,
@@ -209,10 +229,14 @@ func (a *Actor) attach(device userlog.DeviceID, to Route, saved int64) {
 	if d.GetState() != chatv1.DeviceRowState_DEVICE_ROW_STATE_ACTIVE {
 		return // removed in the same batch
 	}
-	if saved > d.AckedSeq {
+	cursor := d.AckedSeq
+	if a.split().Journal {
+		cursor = a.state.Cursor(device)
+	}
+	if saved > cursor {
 		a.confirmed(device, saved)
 	}
-	start := max(d.AckedSeq, min(a.acks[device], a.state.Settled()))
+	start := max(cursor, min(a.acks[device], a.state.Settled()))
 	a.routes[device] = &route{Route: to, acked: start, sent: start}
 }
 
@@ -233,7 +257,11 @@ func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
 	if patient { // it may stay here for long, and must not confirm what comes later
 		seq = min(seq, a.state.Settled())
 	}
-	if seq > a.acks[device] {
+	if a.registry.deps.Acks != nil {
+		if !a.batchAck(device, seq) {
+			return
+		}
+	} else if seq > a.acks[device] && !(a.split().Journal && seq <= a.state.Cursor(device)) {
 		a.acks[device] = seq
 		if !patient || !a.state.OnlyTicks(device, seq) {
 			a.flushSoon()
@@ -348,86 +376,6 @@ func (a *Actor) checkDevices() {
 				return
 			}
 			a.own = append(a.own, &job{op: devicesChecked{noted: noted, listed: listed}})
-		}
-	})
-}
-
-// phoneConnected reports whether a push can wait for an ack.
-func (a *Actor) phoneConnected() bool {
-	for device := range a.routes {
-		if a.state.Device(device).GetKind() == commonv1.DeviceKind_DEVICE_KIND_PHONE {
-			return true
-		}
-	}
-	return false
-}
-
-// dueAt says when a task may be sent.
-func (a *Actor) dueAt(t *chatv1.TaskRow, phone bool) time.Time {
-	push := t.GetPush()
-	if push == nil || push.NotBeforeMs == 0 || a.routesKnown && !phone {
-		return time.Time{}
-	}
-	return time.UnixMilli(push.NotBeforeMs)
-}
-
-// nextSend is when the next task is due.
-func (a *Actor) nextSend() time.Time {
-	if a.state == nil {
-		return time.Time{}
-	}
-	var next time.Time
-	phone := a.phoneConnected()
-	for _, t := range a.state.Tasks() {
-		if a.done[t.Key] {
-			continue
-		}
-		at := a.dueAt(t.TaskRow, phone)
-		if at.Before(a.sendAt) {
-			at = a.sendAt
-		}
-		if at.IsZero() {
-			return time.Now()
-		}
-		next = earliest(next, at)
-	}
-	return next
-}
-
-// sendTasks sends the tasks that are due to Kafka, in order.
-func (a *Actor) sendTasks(now time.Time) {
-	if a.sending || a.state.TaskCount() == 0 || now.Before(a.sendAt) {
-		return
-	}
-	var due []userlog.Task
-	phone := a.phoneConnected()
-	for _, t := range a.state.Tasks() {
-		if !a.done[t.Key] && !now.Before(a.dueAt(t.TaskRow, phone)) {
-			if due = append(due, t); len(due) == sendTasks {
-				break
-			}
-		}
-	}
-	if len(due) == 0 {
-		return
-	}
-	a.sending = true
-	a.help(func(ctx context.Context) func() {
-		done, err := a.registry.deps.Tasks.Send(ctx, a.user, due)
-		return func() {
-			a.sending = false
-			for _, key := range done {
-				a.done[key] = true
-				a.markSoon()
-			}
-			if err == nil {
-				a.sendAt, a.sendWait = time.Time{}, 0
-				return
-			}
-			var wait time.Duration
-			a.sendWait, wait = longer(a.sendWait)
-			a.sendAt = time.Now().Add(wait)
-			a.log.Warn("tasks wait for Kafka", "tasks", len(due), "err", err)
 		}
 	})
 }

@@ -379,3 +379,35 @@ func TestDeletedAccounts(t *testing.T) {
 		t.Errorf("a deleted account creates a group: %v", err)
 	}
 }
+
+// With join times the copy says when each member joined, together with the role.
+// Copies from before the switch are found by the daily comparison.
+func TestJoinTimes(t *testing.T) {
+	w := newWorld(t)
+	if acl := w.redis.get(w.id); acl.JoinedMs != nil {
+		t.Errorf("without the switch the copy has %v", acl.JoinedMs)
+	}
+	w.acl.JoinTimes = true
+	if err := w.acl.Compare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[group.UserID]int64{admin: start.UnixMilli(), second: start.UnixMilli(), member: start.UnixMilli()}
+	acl := w.redis.get(w.id)
+	if !maps.Equal(acl.JoinedMs, want) || acl.Version != 2 {
+		t.Errorf("version %d, joined %v", acl.Version, acl.JoinedMs)
+	}
+	w.remove(t, member)
+	delete(want, member)
+	if acl = w.redis.get(w.id); !maps.Equal(acl.JoinedMs, want) || len(acl.Members) != 2 {
+		t.Errorf("after a removal: %v, joined %v", acl.Members, acl.JoinedMs)
+	}
+	for _, on := range []bool{true, false} { // nothing to correct, also after the switch is off again
+		w.acl.JoinTimes = on
+		if err := w.acl.Compare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if v := w.redis.get(w.id).Version; v != acl.Version {
+			t.Errorf("join times %v: the comparison made version %d of %d", on, v, acl.Version)
+		}
+	}
+}

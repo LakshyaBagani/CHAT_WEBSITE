@@ -535,14 +535,6 @@ func unknown(operation string, err error) error {
 
 func (s store) name(u userlog.UserID) string { return s.m.w.names.replace(u.String()) }
 
-func (s store) Claim(_ context.Context, u userlog.UserID, epoch int64) (st userlog.Static, err error) {
-	err = s.m.w.query(s.name(u), "claim", writeTakes, func(ctx context.Context) (err error) {
-		st, err = s.m.w.db.Claim(ctx, u, epoch)
-		return err
-	})
-	return st, unknown("claim", err)
-}
-
 func (s store) Load(_ context.Context, u userlog.UserID) (l userlog.Loaded, err error) {
 	err = s.m.w.query(s.name(u), "load", loadTakes, func(ctx context.Context) (err error) {
 		l, err = s.m.w.db.Load(ctx, u)

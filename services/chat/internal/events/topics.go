@@ -56,6 +56,7 @@ func decodeCopy(value []byte) (*chatv1.CopyTask, error) {
 // copies puts messages into the logs of everyone who gets a copy.
 type copies struct {
 	fanout   *fanout
+	settler  Settler
 	members  Members
 	producer Producer
 	tel      *telemetry.Telemetry
@@ -64,41 +65,50 @@ type copies struct {
 
 // Copies handles new messages.
 func Copies(d FanoutDeps, p Producer, tel *telemetry.Telemetry) Topic[*chatv1.CopyTask] {
-	c := &copies{newFanout(d, topicCopies), d.Members, p, tel, moveOnAfter}
-	return Topic[*chatv1.CopyTask]{Name: topicCopies, Group: "chat-copies", Decode: decodeCopy, Handle: c.handle}
+	c := &copies{newFanout(d, topicCopies), d.Settler, d.Members, p, tel, moveOnAfter}
+	return Topic[*chatv1.CopyTask]{Name: topicCopies, Group: groupCopies, Decode: decodeCopy, Handle: c.handle}
 }
 
 // CopyRetries handles the copies that took too long.
 func CopyRetries(d FanoutDeps, tel *telemetry.Telemetry) Topic[*chatv1.CopyTask] {
-	c := &copies{fanout: newFanout(d, topicCopyRetry), members: d.Members, tel: tel}
+	c := &copies{fanout: newFanout(d, topicCopyRetry), settler: d.Settler, members: d.Members, tel: tel}
 	return Topic[*chatv1.CopyTask]{Name: topicCopyRetry, Group: "chat-copies-retry", Decode: decodeCopy, Handle: c.handle}
 }
 
 func (c *copies) handle(ctx context.Context, tasks []*chatv1.CopyTask) error {
 	for _, t := range tasks {
-		if err := c.copy(ctx, t); err != nil {
+		do := c.copy
+		if t.Report {
+			do = c.report
+		}
+		if err := do(ctx, t); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
+// copyEntry is what the logs get.
+func copyEntry(t *chatv1.CopyTask) *chatv1.LogEntry {
 	m := proto.CloneOf(t.Message)
-	group := t.GetGroup().GetGroupId()
-	if group != "" {
+	if group := t.GetGroup().GetGroupId(); group != "" {
 		m.Chat = userlog.Group(group)
 	} else {
 		m.Chat = userlog.Direct(t.GetDirect().GetReceiverId())
 	}
-	entry := &chatv1.LogEntry{EntryId: m.MessageId, Body: &chatv1.LogEntry_Message{Message: m}}
+	return &chatv1.LogEntry{EntryId: m.MessageId, Body: &chatv1.LogEntry_Message{Message: m}}
+}
+
+func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
+	group, sender := t.GetGroup().GetGroupId(), t.Message.SenderId
+	entry := copyEntry(t)
 	later := func(users []string) error { return c.later(ctx, t, users) }
 	left, err := c.fanout.giveInOrder(ctx, entry, t.AfterMessageId, c.limit, func(ctx context.Context) ([]string, error) {
 		if group == "" {
-			return []string{m.SenderId}, nil // for the sender's other devices
+			return []string{sender}, nil // for the sender's other devices
 		}
 		// The list as it is now, not when the message was sent.
-		users, err := membersOf(ctx, c.members, group, 0, m.SenderId)
+		users, err := membersOf(ctx, c.members, group, 0, sender)
 		if len(t.OnlyUserIds) > 0 {
 			users = slices.DeleteFunc(users, func(u string) bool { return !slices.Contains(t.OnlyUserIds, u) })
 		}
@@ -130,7 +140,7 @@ func (c *copies) later(ctx context.Context, t *chatv1.CopyTask, users []string) 
 func Receipts(d FanoutDeps) Topic[*chatv1.ReceiptBatch] {
 	f := newFanout(d, topicReceipts)
 	return Topic[*chatv1.ReceiptBatch]{
-		Name: topicReceipts, Group: "chat-receipts", Collect: collectReceipts,
+		Name: topicReceipts, Group: groupReceipts, Collect: collectReceipts, Together: d.TicksTogether,
 		Decode: func(value []byte) (*chatv1.ReceiptBatch, error) {
 			b := &chatv1.ReceiptBatch{}
 			if err := decode(value, b); err != nil {
@@ -142,19 +152,33 @@ func Receipts(d FanoutDeps) Topic[*chatv1.ReceiptBatch] {
 			return b, nil
 		},
 		Handle: func(ctx context.Context, batches []*chatv1.ReceiptBatch) error {
-			receipts := merge(batches)
-			if len(receipts) == 0 {
-				return nil
+			// First those with one try: the others can take long.
+			var once, repeat []*chatv1.ReceiptBatch
+			for _, b := range batches {
+				if b.Report {
+					once = append(once, b)
+				} else {
+					repeat = append(repeat, b)
+				}
 			}
-			entry := &chatv1.LogEntry{EntryId: batches[0].Meta.GetEventId(),
-				Body: &chatv1.LogEntry_Receipts{Receipts: &chatv1.Receipts{Receipts: receipts}}}
-			if d.Fixes.TickIDs {
-				entry.EntryId = ticksID(batches)
+			if err := reportTicks(ctx, f, d.Settler, once); err != nil {
+				return err
 			}
-			_, err := f.give(ctx, entry, 0, func(context.Context) ([]string, error) {
-				return []string{batches[0].ToUserId}, nil
-			})
-			return err
+			for _, batches := range byReader(repeat) {
+				entry := ticksEntry(batches)
+				if entry == nil {
+					continue
+				}
+				if !d.Fixes.TickIDs {
+					entry.EntryId = batches[0].Meta.GetEventId()
+				}
+				if _, err := f.give(ctx, entry, 0, func(context.Context) ([]string, error) {
+					return []string{batches[0].ToUserId}, nil
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 }

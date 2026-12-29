@@ -19,21 +19,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
-	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/cluster"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/events"
-	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/grpcapi"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/telemetry"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit/oracle"
 )
 
 var (
@@ -48,35 +46,49 @@ var (
 
 	today = setting{}
 	split = setting{Split: userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true}}
+	// journal: one conditional write for each message, and copies and ticks count as
+	// finished only when every log has them.
+	journal = setting{Split: userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true}}
 )
 
 // setting has the switches of a Chat service. All fixes are on, except those in
 // off.
 type setting struct {
 	userlog.Split
+	acks  bool          // each server has one batcher for the acks of all its users
 	kafka time.Duration // that a confirmation takes; 0: 2 ms
 	off   func(*userlog.Fixes)
 }
 
 func (s setting) fixes() userlog.Fixes {
-	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: true, ConfirmSkips: true}
+	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: !s.Journal, ConfirmSkips: true}
 	if s.off != nil {
 		s.off(&f)
 	}
 	return f
 }
 
+// configOf returns the settings of the actors on a server with these switches.
+func configOf(s setting) actor.Config {
+	return actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
+		Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes()}}
+}
+
 const shardCount = 6
 
 // world is one Chat service with everything around it.
 type world struct {
-	t      testing.TB
-	store  *storetest.Memory
-	config actor.Config
-	ring   *shardroute.Ring
-	api    chatv1.ChatServiceServer
-	topics map[string]*topicLog
-	faults *faults // nil: nothing fails
+	t       testing.TB
+	setting setting // the switches of all servers
+	store   *storetest.Memory
+	ring    *shardroute.Ring
+	api     chatv1.ChatServiceClient
+	servers []*server
+	topics  map[string]*topicLog
+	faults  *faults // nil: nothing fails
+	seen    *oracle.Log
+	began   time.Time
+	members *access.Checker
 
 	ctx     context.Context // ends the consumers
 	stop    context.CancelFunc
@@ -96,9 +108,25 @@ type world struct {
 	blocked  map[[2]string]bool       // the first one has blocked the second one
 	holdBack string                   // records of this topic wait in held
 	held     []*kgo.Record
-	tearOff  int // the next push breaks the connection after so many entries, less 1
+	dropped  map[*kgo.Record]bool // Kafka has confirmed these, and lost them
+	loseNext map[string]int       // so many of a topic will be lost
+	lose     func(*device, []*chatv1.LogEntry) bool
+	past     []lists       // the lists of blocks and members as they were
+	staleBy  time.Duration // an answer about them can be as old as this
+	versions map[string]int64
+	logSeq   map[userlog.UserID]int64 // as it was saved last
+	story    []event
+	suspects map[string]bool // ids in complaints
+	badTimes []time.Time     // when they happened, if that is known
+	tearOff  int             // the next push breaks the connection after so many entries, less 1
 	n        counts
+	used     map[userlog.UserID]map[int64]use // journal: who got which number
+	noRedis  time.Time                        // Redis has lost everything, and is filled again from then on
+	noLists  time.Time                        // until then nobody can read who is in a group
+	stuck    map[string]time.Time             // the writes for a user take until then
+	slowAt   map[string]time.Duration         // each call to a server takes so much longer
 	owned    map[userlog.UserID]int64
+	epochs   map[shardroute.ShardID]int64 // the last number of each shard
 	masters  map[shardroute.ShardID]*master
 	old      map[shardroute.ShardID]*master // a master that was replaced and does not know it
 	all      []*master
@@ -139,68 +167,86 @@ func (w *world) reach(point string, m *master) {
 	w.mu.Lock()
 	f := w.points[point]
 	delete(w.points, point)
+	if f != nil {
+		at := ""
+		if m != nil {
+			at = m.at.addr
+		}
+		w.n["reached "+point]++
+		w.noted(event{server: at, what: point, fault: "here the scenario does something"})
+	}
 	w.mu.Unlock()
 	if f != nil {
-		w.add("reached "+point, 1)
 		f(m)
 	}
 }
-
-type registrar map[string]any
-
-func (r registrar) RegisterService(d *grpc.ServiceDesc, impl any) { r[d.ServiceName] = impl }
 
 // newWorld starts a Chat service. If rare is not 0, one of so many calls to the
 // world outside goes wrong, until heal.
 func newWorld(t testing.TB, seed uint64, s setting, rare int) *world {
 	ctx, stop := context.WithCancel(context.Background())
 	w := &world{
-		t: t, store: storetest.NewMemory(time.Now), ctx: ctx, stop: stop, topics: map[string]*topicLog{},
-		config: actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
-			Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes()}},
+		t: t, setting: s, store: storetest.NewMemory(time.Now), seen: oracle.New(time.Now), began: time.Now(), ctx: ctx, stop: stop, topics: map[string]*topicLog{},
 		metrics: metrics.New(prometheus.NewRegistry()), kafkaTakes: 2 * time.Millisecond,
 		ids: rand.New(rand.NewPCG(seed, 1)), rnd: rand.New(rand.NewPCG(seed, 2)), n: counts{},
 		points: map[string]func(*master){}, blocked: map[[2]string]bool{},
-		owned: map[userlog.UserID]int64{}, masters: map[shardroute.ShardID]*master{}, old: map[shardroute.ShardID]*master{},
+		owned: map[userlog.UserID]int64{}, epochs: map[shardroute.ShardID]int64{}, masters: map[shardroute.ShardID]*master{}, old: map[shardroute.ShardID]*master{},
 		devices: map[string]*device{}, conns: map[string]*device{}, groups: map[string][]string{},
 		copies: map[userlog.UserID]*userlog.State{}, savedBy: map[got]time.Time{}, readBy: map[got]bool{},
 		sent: map[string]*message{}, order: map[tick][]*message{},
+		dropped: map[*kgo.Record]bool{}, loseNext: map[string]int{}, versions: map[string]int64{}, logSeq: map[userlog.UserID]int64{}, suspects: map[string]bool{},
+		used: map[userlog.UserID]map[int64]use{}, stuck: map[string]time.Time{}, slowAt: map[string]time.Duration{},
 	}
 	if s.kafka > 0 {
 		w.kafkaTakes = s.kafka
+	}
+	if s.acks {
+		w.metrics.Acks = metrics.NewAcks(prometheus.NewRegistry())
 	}
 	if rare > 0 {
 		w.faults = &faults{w: w, rare: rare, busy: map[shardroute.ShardID]bool{}}
 		w.wg.Go(w.sweeps)
 	}
 	w.store.Around = w.database
-	var parts []cluster.Shard
+	if s.Journal {
+		w.store.Applied = w.applied
+		w.store.Between = w.amidLoad
+	}
 	var ids []shardroute.ShardID
 	for i := range shardCount {
-		id := shardroute.ShardID(fmt.Sprintf("s%d", i))
-		ids, parts = append(ids, id), append(parts, shard{w, id})
+		ids = append(ids, shardID(i))
 	}
 	w.ring, _ = shardroute.NewRing(1, shardroute.DefaultVNodes, ids)
-	for _, id := range ids {
-		w.masters[id] = w.newMaster(id, 1)
+	checker := access.NewChecker(redis{w}, directory{w}, directory{w}, func(string, bool) {})
+	w.members = checker
+	for i := range serverCount {
+		w.servers = append(w.servers, w.newServer(i, ids, checker))
 	}
-	noTrace := func(context.Context) map[string]string { return nil }
-	router := cluster.NewRouter("self", parts, noTable{}, nil, noTrace)
-	checker := access.NewChecker(w, nil, nil, func(string, bool) {})
-	r := registrar{}
-	grpcapi.Register(r, grpcapi.Deps{Router: router, Access: checker, Trace: noTrace, Metrics: w.metrics, Log: discard})
-	w.api = r["chat.v1.ChatService"].(chatv1.ChatServiceServer)
-	deps := events.FanoutDeps{Logs: logs{w, router}, Members: checker, Calls: 16, Fixes: s.fixes(), Metrics: w.metrics, Log: discard}
+	for i, id := range ids {
+		m := w.newMaster(id, 1, w.servers[i%serverCount])
+		w.masters[id] = m
+		w.hearOf(id, m)
+	}
+	w.api = w.front()
+	deps := w.fanout(logs{w})
 	consume(w, events.Copies(deps, &producer{w: w}, tel()))
 	consume(w, events.CopyRetries(deps, tel()))
 	consume(w, events.Receipts(deps))
 	return w
 }
 
+func (w *world) fanout(l events.Logs) events.FanoutDeps {
+	return events.FanoutDeps{Logs: l, Members: w.members, Calls: 16, Fixes: w.setting.fixes(), Settler: settler{w}, TicksTogether: w.setting.Journal,
+		Metrics: w.metrics, Log: discard}
+}
+
 // end stops everything and waits for it.
 func (w *world) end() {
 	w.stop()
 	w.wg.Wait()
+	for _, s := range w.servers {
+		s.router.Close()
+	}
 	w.mu.Lock()
 	masters := slices.Clone(w.all)
 	w.mu.Unlock()
@@ -208,11 +254,13 @@ func (w *world) end() {
 		m.registry.Close()
 	}
 	w.calls.Wait()
+	w.tellStory()
 }
 
 // master is one server's term as master of a shard.
 type master struct {
 	w        *world
+	at       *server
 	epoch    int64
 	registry *actor.Registry
 
@@ -224,8 +272,8 @@ type master struct {
 
 var errDead = errors.New("the process is gone")
 
-func (w *world) newMaster(id shardroute.ShardID, epoch int64) *master {
-	m := &master{w: w, epoch: epoch}
+func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *master {
+	m := &master{w: w, epoch: epoch, at: at}
 	// ZooKeeper knows who took the last number, whatever this server thinks.
 	look := func() error {
 		w.mu.Lock()
@@ -237,28 +285,41 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64) *master {
 		}
 		return nil
 	}
-	confirm := func(_ context.Context, asked int64) error {
-		return outsideErr(m, func() error {
-			w.sleep(time.Millisecond, 20*time.Millisecond)
-			if asked != epoch {
-				w.t.Errorf("master %d asks for %d", epoch, asked)
-			}
-			if w.faults == nil {
-				return look()
-			}
-			return w.faults.carry("zookeeper", false, look)
+	confirm := func(ctx context.Context, asked int64) error {
+		w.reach("before confirm", m)
+		if asked != epoch {
+			w.t.Errorf("master %d asks for %d", epoch, asked)
+		}
+		answer := make(chan error, 1) // room for the one that comes too late
+		w.calls.Go(func() {
+			answer <- outsideErr(m, func() error {
+				defer w.reach("after confirm", m)
+				w.sleep(time.Millisecond, 20*time.Millisecond)
+				return w.faults.carryIf("zookeeper", look)
+			})
 		})
+		select {
+		case err := <-answer:
+			return err
+		case <-ctx.Done():
+			if err := m.step(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 	}
-	m.registry = actor.NewRegistry(w.config, actor.Deps{
-		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: events.NewTasks(&producer{w: w, m: m}, tel()), Users: m, Slaves: m,
-		Metrics: w.metrics, Logger: discard,
+	tasks := events.NewTasks(&producer{w: w, m: m}, tel())
+	tasks.Connect(w.fanout(at.router), at.offsets)
+	m.registry = actor.NewRegistry(configOf(w.setting), actor.Deps{
+		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: sender{tasks, m}, Users: m, Slaves: m,
+		Metrics: w.metrics, Logger: discard, Acks: at.acks,
 	}, actor.Mastership{
 		Current: func() (int64, bool) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			return m.epoch, !m.over
 		},
-		Warm:    w.warm,
+		Warm:    func(u userlog.UserID) *userlog.State { return w.warm(u) },
 		Confirm: confirm,
 		Owns:    func(userlog.UserID, int64) bool { return true }, // the ring never changes
 	}, actor.NewBudget(1<<30, w.metrics))
@@ -272,6 +333,9 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64) *master {
 // world outside. A paused process stops there, and a dead one gets no further.
 func (m *master) step() error {
 	for {
+		if err := m.at.step(); err != nil {
+			return err
+		}
 		m.w.mu.Lock()
 		dead, paused := m.dead, m.paused
 		m.w.mu.Unlock()
@@ -303,28 +367,32 @@ func outsideErr(m *master, call func() error) error {
 }
 
 // Cassandra. A claim is one SERIAL read, and a conditional write if the owner is
-// new. Each of the two loads is three reads.
+// new or numbers are set aside. A load of the log is three reads, one of the plain
+// tables four, and with the journal five.
 
-func (m *master) Claim(ctx context.Context, u userlog.UserID, epoch int64) (userlog.Static, error) {
+func (m *master) Claim(ctx context.Context, u userlog.UserID, epoch int64, o actor.ClaimOptions) (userlog.Claimed, error) {
 	m.w.mu.Lock()
 	m.w.n["read"]++
-	if m.w.owned[u] < epoch {
+	if m.w.owned[u] < epoch || o.Reserve > 0 {
 		m.w.n["conditional"]++
 		m.w.n["claim"]++
-		m.w.owned[u] = epoch
+		m.w.owned[u] = max(m.w.owned[u], epoch)
 	}
 	m.w.mu.Unlock()
-	return outside(m, func() (userlog.Static, error) { return m.w.store.Claim(ctx, u, epoch) })
+	return through(m, u.String(), []string{pointClaim}, func() (userlog.Claimed, error) { return m.w.store.Claim(ctx, u, epoch, o) })
 }
 
 func (m *master) Load(ctx context.Context, u userlog.UserID) (userlog.Loaded, error) {
 	m.w.add("read", 3)
-	return outside(m, func() (userlog.Loaded, error) { return m.w.store.Load(ctx, u) })
+	return through(m, u.String(), []string{pointLoad}, func() (userlog.Loaded, error) { return m.w.store.Load(ctx, u) })
 }
 
 func (m *master) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainRows, error) {
-	m.w.add("read", 3)
-	return outside(m, func() (userlog.PlainRows, error) { return m.w.store.LoadPlain(ctx, u) })
+	m.w.add("read", 4)
+	if m.w.setting.Journal {
+		m.w.add("read", 1)
+	}
+	return through(m, u.String(), []string{pointLoad}, func() (userlog.PlainRows, error) { return m.w.store.LoadPlain(ctx, u) })
 }
 
 func (m *master) Row(ctx context.Context, u userlog.UserID, k userlog.RowKey) (proto.Message, error) {
@@ -337,23 +405,33 @@ func (m *master) Messages(ctx context.Context, u userlog.UserID, a, b int64, lim
 	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.w.store.Messages(ctx, u, a, b, limit) })
 }
 
-func (m *master) Ticks(ctx context.Context, u userlog.UserID, a, b int64, limit int) ([]*chatv1.LogEntry, error) {
+func (m *master) Entries(ctx context.Context, u userlog.UserID, a, b int64, limit int) ([]*chatv1.LogEntry, error) {
 	m.w.add("read", 1)
-	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.w.store.Ticks(ctx, u, a, b, limit) })
+	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.w.store.Entries(ctx, u, a, b, limit) })
+}
+
+func (m *master) IDs(ctx context.Context, u userlog.UserID, ids []string) (map[string]*chatv1.IdRow, error) {
+	m.w.add("read", 2)
+	return outside(m, func() (map[string]*chatv1.IdRow, error) { return m.w.store.IDs(ctx, u, ids) })
 }
 
 func (m *master) Write(ctx context.Context, u userlog.UserID, epoch int64, b *userlog.Batch) error {
-	what := contentOf(b)
-	m.w.reach("before "+what, m)
 	rows := 1 + len(b.Puts) + len(b.Deletes)
 	if b.DeleteMessagesUpTo > 0 {
 		rows++
 	}
 	m.w.add("conditional", 1)
 	m.w.add("rows, conditional", rows)
-	return outsideErr(m, func() error {
-		defer m.w.reach("after "+what, m)
-		return m.w.store.Write(ctx, u, epoch, b)
+	return throughErr(m, u.String(), pointsOf(b, m.w.refills(u, b)), func() error {
+		err := m.w.store.Write(ctx, u, epoch, b)
+		if err == nil {
+			m.w.set(func() { m.w.logSeq[u] = b.Static.LogSeq })
+		}
+		if err == nil && b.AddsTasks() && m.w.store.Hints(u) == 0 {
+			// After a crash no sweep would find the user.
+			m.w.t.Errorf("work is left for %s, and no hint says so", u)
+		}
+		return err
 	})
 }
 
@@ -377,23 +455,27 @@ func contentOf(b *userlog.Batch) string {
 }
 
 func (m *master) WritePlain(ctx context.Context, u userlog.UserID, w userlog.PlainWrite) error {
-	rows := len(w.Receipts) + len(w.Finished) + len(w.Confirmed)
-	if w.DeleteReceiptsTo > 0 {
-		rows++
+	rows := len(w.Entries) + len(w.Finished) + len(w.Confirmed) + len(w.Tasks) + len(w.IDs) + len(w.Burnt)
+	for _, deletes := range []bool{w.DeleteEntriesTo > 0, w.DeleteTasksTo != "", w.DeleteMessagesTo > 0, w.DeleteLogTasksTo != ""} {
+		if deletes {
+			rows++
+		}
 	}
 	m.w.add("ordinary", 1)
 	m.w.add("rows, ordinary", rows)
-	what := "progress"
-	switch {
-	case len(w.Receipts) > 0:
-		what = "ticks"
-	case len(w.Finished) > 0:
-		what = "tasks"
+	if m.w.setting.Journal {
+		m.w.numbered(u, w)
 	}
-	m.w.add("ordinary, "+what, 1)
-	m.w.reach("before "+what, m)
-	return outsideErr(m, func() error {
-		defer m.w.reach("after "+what, m)
+	names := pointsOfPlain(w, m.w.setting.Journal)
+	m.w.add("ordinary, "+names[0], 1)
+	return throughErr(m, u.String(), names, func() error {
+		m.w.mu.Lock()
+		until := m.w.stuck[u.String()]
+		m.w.mu.Unlock()
+		time.Sleep(time.Until(until))
+		if m.w.scatters() {
+			return m.w.scatter(u, w)
+		}
 		return m.w.store.WritePlain(ctx, u, w)
 	})
 }
@@ -406,13 +488,13 @@ func (m *master) DropPlain(ctx context.Context, u userlog.UserID) error {
 func (m *master) PutHint(ctx context.Context, u userlog.UserID, epoch int64) error {
 	m.w.add("ordinary", 1)
 	m.w.add("ordinary, hints", 1)
-	return outsideErr(m, func() error { return m.w.store.PutHint(ctx, u, epoch) })
+	return throughErr(m, u.String(), []string{pointHint}, func() error { return m.w.store.PutHint(ctx, u, epoch) })
 }
 
 func (m *master) DeleteHints(ctx context.Context, u userlog.UserID, epoch int64) error {
 	m.w.add("ordinary", 1)
 	m.w.add("ordinary, hints", 1)
-	return outsideErr(m, func() error { return m.w.store.DeleteHints(ctx, u, epoch) })
+	return throughErr(m, u.String(), []string{"end of the hint"}, func() error { return m.w.store.DeleteHints(ctx, u, epoch) })
 }
 
 // database gives each call to Cassandra its time, and perhaps a failure.
@@ -439,14 +521,6 @@ func (w *world) database(operation string, do func() error) error {
 
 // Slaves.
 
-func (w *world) warm(u userlog.UserID) *userlog.State {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	copied := w.copies[u]
-	delete(w.copies, u)
-	return copied
-}
-
 func (m *master) Publish(s *userlog.State, b *userlog.Batch, _ uint64) uint64 {
 	w := m.w
 	w.mu.Lock()
@@ -463,7 +537,7 @@ func (m *master) Publish(s *userlog.State, b *userlog.Batch, _ uint64) uint64 {
 		w.t.Error(err)
 		return 1
 	}
-	copied, err := userlog.ApplyUpdate(old, s.Owner(), w.config.Limits, u, time.Now())
+	copied, err := userlog.ApplyUpdate(old, s.Owner(), configOf(w.setting).Limits, u, time.Now())
 	if err != nil {
 		w.t.Error(err)
 	}
@@ -471,36 +545,25 @@ func (m *master) Publish(s *userlog.State, b *userlog.Batch, _ uint64) uint64 {
 	return 1
 }
 
-// Redis and the User service.
-
-func (w *world) Pair(_ context.Context, one, other string) (a, b access.UserAcl, err error) {
+// warm takes the copy that a slave has of a user.
+func (w *world) warm(u userlog.UserID) *userlog.State {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	acl := func(u, other string) access.UserAcl {
-		return access.UserAcl{Known: true, Active: true, Blocked: w.blocked[[2]string{u, other}]}
-	}
-	return acl(one, other), acl(other, one), nil
+	copied := w.copies[u]
+	delete(w.copies, u)
+	return copied
 }
 
-func (w *world) Members(ctx context.Context, group string, _ []string) (access.GroupAcl, error) {
-	return w.AllMembers(ctx, group)
-}
-
-func (w *world) AllMembers(_ context.Context, group string) (access.GroupAcl, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	g := access.GroupAcl{Known: true, Version: 1, Roles: map[string]access.Role{}}
-	for _, u := range w.groups[group] {
-		g.Roles[u] = access.Member
-	}
-	return g, nil
-}
+// Redis and the User service. Blocks and members are in lists_test.go.
 
 func (m *master) Routes(_ context.Context, u userlog.UserID) (map[userlog.DeviceID]actor.Route, error) {
 	return outside(m, func() (map[userlog.DeviceID]actor.Route, error) {
 		m.w.mu.Lock()
 		defer m.w.mu.Unlock()
 		found := map[userlog.DeviceID]actor.Route{}
+		if m.w.redisIsEmpty() {
+			return found, nil
+		}
 		for conn, d := range m.w.conns {
 			if d.user == u.String() {
 				id, _ := userlog.ParseID[userlog.DeviceID](d.id)
@@ -529,6 +592,7 @@ func (m *master) Devices(_ context.Context, u userlog.UserID) ([]userlog.Listed,
 type shard struct {
 	w  *world
 	id shardroute.ShardID
+	at *server
 }
 
 func (s shard) ID() shardroute.ShardID { return s.id }
@@ -543,31 +607,13 @@ func (s shard) Actors(u userlog.UserID) (*actor.Registry, bool) {
 	}
 	s.w.mu.Lock()
 	defer s.w.mu.Unlock()
-	if old := s.w.old[s.id]; old != nil && s.w.rnd.IntN(3) == 0 {
-		return old.registry, true // the caller has not heard of the new master
+	// The old master does not know it for a while. Both can say that they are it.
+	for _, m := range []*master{s.w.old[s.id], s.w.masters[s.id]} {
+		if m != nil && m.at == s.at && !m.dead && !m.over {
+			return m.registry, true
+		}
 	}
-	m := s.w.masters[s.id]
-	if m == nil || m.dead {
-		return nil, false
-	}
-	return m.registry, true
-}
-
-type noTable struct{}
-
-func (noTable) Table() *shardroute.Table { return &shardroute.Table{} }
-
-type logs struct {
-	w      *world
-	router *cluster.Router
-}
-
-func (l logs) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult {
-	return l.router.Append(ctx, items)
-}
-
-func (l logs) ShardOf(user string) (shardroute.ShardID, bool) {
-	return l.w.ring.Owner(shardroute.SlotOf(uuid.MustParse(user))), true
+	return nil, false
 }
 
 // Kafka: a log for each topic. Records with the same key are in one partition.
@@ -580,6 +626,7 @@ type partition struct {
 	// guarded by world.mu
 	records []*kgo.Record
 	more    chan struct{} // closed when there are new records
+	taken   int           // a consumer has read up to here
 	marked  int           // handled up to here
 	saved   int           // the committed offset
 	stop    context.CancelFunc
@@ -643,14 +690,18 @@ func (p *producer) Produce(_ context.Context, r *kgo.Record, promise func(*kgo.R
 }
 
 func (p *producer) write(r *kgo.Record) error {
-	if p.m != nil {
-		p.w.reach("before kafka "+r.Topic, p.m)
+	names := []string{"kafka " + r.Topic, pointPublish}
+	reach := func(when string) {
+		for _, name := range names {
+			if p.m != nil {
+				p.w.reach(when+name, p.m)
+			}
+		}
 	}
+	reach("before ")
 	write := func() error {
 		p.w.append(r)
-		if p.m != nil {
-			p.w.reach("after kafka "+r.Topic, p.m)
-		}
+		reach("after ")
 		return nil
 	}
 	if p.w.faults != nil {
@@ -668,15 +719,24 @@ func (w *world) append(r *kgo.Record) {
 	defer w.mu.Unlock()
 	w.n["kafka"]++
 	w.n["kafka "+r.Topic]++
-	if w.holdBack == r.Topic {
-		w.held = append(w.held, r)
-		return
+	r.Timestamp = time.Now()
+	if w.loseNext[r.Topic] > 0 {
+		w.loseNext[r.Topic]--
+		w.dropped[r] = true
+		w.n["forgotten by Kafka"]++
+		w.noted(event{what: "kafka", fault: "loses a record of " + r.Topic})
 	}
 	topic := w.topics[r.Topic]
 	if topic == nil {
 		return // another service reads it
 	}
 	p := topic.parts[partitionOf(r.Key)]
+	r.Partition, r.Offset = int32(partitionOf(r.Key)), int64(len(p.records))
+	if w.holdBack == r.Topic { // it has a place, but Kafka does not show it there
+		again := *r
+		w.held = append(w.held, &again)
+		return
+	}
 	p.records = append(p.records, r)
 	close(p.more)
 	p.more = make(chan struct{})
@@ -685,7 +745,7 @@ func (w *world) append(r *kgo.Record) {
 // consume starts a consumer for each partition of a topic.
 func consume[T any](w *world, topic events.Topic[T]) {
 	t := &topicLog{}
-	w.topics[topic.Name] = t
+	w.set(func() { w.topics[topic.Name] = t })
 	for i := range t.parts {
 		p := &partition{more: make(chan struct{})}
 		t.parts[i] = p
@@ -702,36 +762,45 @@ func consume[T any](w *world, topic events.Topic[T]) {
 }
 
 func read[T any](ctx context.Context, w *world, topic events.Topic[T], p *partition, next int) {
-	available := func() ([]*kgo.Record, chan struct{}) {
+	available := func(all bool) ([]*kgo.Record, chan struct{}) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		return p.records[next:], p.more
+		list := p.records[next:]
+		if !all {
+			list = list[:min(1, len(list))]
+		}
+		p.taken = max(p.taken, next+len(list))
+		return list, p.more
 	}
 	for {
-		list, more := available()
+		list, more := available(false)
 		for len(list) == 0 {
 			select {
 			case <-more:
 			case <-ctx.Done():
 				return
 			}
-			list, more = available()
+			list, more = available(false)
 		}
 		w.sleep(2*time.Millisecond, 4*time.Millisecond) // until the consumer has it
 		if topic.Collect > 0 {
 			time.Sleep(topic.Collect)
-			list, _ = available()
-		} else {
-			list = list[:1]
+			list, _ = available(true)
 		}
+		w.mu.Lock()
+		kept := w.kept(list)
+		w.mu.Unlock()
 		var order []string
 		byKey := map[string][]T{}
-		for _, r := range list {
+		for _, r := range kept {
 			event, err := topic.Decode(r.Value)
 			if err != nil {
 				w.t.Error(err)
 			}
 			key := string(r.Key)
+			if topic.Together {
+				key = ""
+			}
 			if byKey[key] == nil {
 				order = append(order, key)
 			}

@@ -161,7 +161,7 @@ func (s *Store) AllMembers(ctx context.Context, group string) (g access.GroupAcl
 }
 
 func groupAcl(fields map[string]string) access.GroupAcl {
-	g := access.GroupAcl{Roles: map[string]access.Role{}}
+	g := access.GroupAcl{Roles: map[string]access.Role{}, JoinedMs: map[string]int64{}}
 	version, exists := fields["_v"]
 	if !exists {
 		return g
@@ -172,6 +172,12 @@ func groupAcl(fields map[string]string) access.GroupAcl {
 	}
 	g.Known, g.Version, g.AdminsOnly = true, n, fields["_send"] == "admins"
 	for user, role := range fields {
+		if joined, ok := strings.CutPrefix(user, "_j:"); ok {
+			if ms, err := strconv.ParseInt(role, 10, 64); err == nil {
+				g.JoinedMs[joined] = ms
+			}
+			continue
+		}
 		switch {
 		case strings.HasPrefix(user, "_"):
 		case role == "a":

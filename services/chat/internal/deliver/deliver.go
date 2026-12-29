@@ -28,7 +28,7 @@ func New(servers *clients.Pool) *Deliverer { return &Deliverer{servers} }
 // Push implements actor.Deliverer.
 func (d *Deliverer) Push(ctx context.Context, to actor.Route, device userlog.DeviceID, entries []*chatv1.LogEntry) (actor.PushOutcome, error) {
 	var resp *connectionv1.PushResponse
-	err := d.servers.Try(ctx, to.Server, tryFor, func(ctx context.Context, conn *grpc.ClientConn) (err error) {
+	err := d.servers.Try(ctx, to.Server, tryFor, func(ctx context.Context, conn grpc.ClientConnInterface) (err error) {
 		resp, err = connectionv1.NewConnectionServiceClient(conn).Push(ctx, &connectionv1.PushRequest{
 			DeviceId: device.String(), ConnId: to.Conn,
 			Event: &connectionv1.ServerEvent{Event: &connectionv1.ServerEvent_LogBatch{LogBatch: &connectionv1.LogBatch{Entries: entries}}},
@@ -53,7 +53,7 @@ func (d *Deliverer) Close(ctx context.Context, to actor.Route, device userlog.De
 	if loggedOut {
 		reason = connectionv1.CloseReason_CLOSE_REASON_LOGGED_OUT
 	}
-	err := d.servers.Try(ctx, to.Server, tryFor, func(ctx context.Context, conn *grpc.ClientConn) error {
+	err := d.servers.Try(ctx, to.Server, tryFor, func(ctx context.Context, conn grpc.ClientConnInterface) error {
 		_, err := connectionv1.NewConnectionServiceClient(conn).CloseDevice(ctx, &connectionv1.CloseDeviceRequest{
 			DeviceId: device.String(), ConnId: to.Conn, Reason: reason,
 		})

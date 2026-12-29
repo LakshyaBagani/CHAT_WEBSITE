@@ -49,6 +49,7 @@ func TestGroup(t *testing.T) {
 		"an old list comes late":              testOldList,
 		"a standby must have the list":        testStandby,
 		"member lists are corrected":          testCompare,
+		"join times":                          testJoinTimes,
 		"unknown and deleted accounts":        testAccounts,
 		"list of groups":                      testList,
 		"internal API":                        testRPC,
@@ -462,6 +463,45 @@ func testCompare(t *testing.T, e *env) {
 	}
 	same(t, "version of a right copy", e.aclField(t, ids[3], "_v"), "1")
 	same(t, "version above the wrong one", e.aclField(t, ids[1], "_v"), "1001")
+}
+
+// The time when somebody joined comes and goes together with the role.
+func testJoinTimes(t *testing.T, e *env) {
+	a, b, c := newUser(), newUser(), newUser()
+	id, path := e.newGroup(t, a, b)
+	old, _ := e.newGroup(t, a, b)
+	first := e.clock.Now().UnixMilli()
+	e.acl.JoinTimes = true
+	want := func(id string, joined map[string]int64) {
+		t.Helper()
+		have := e.raw.HGetAll(t.Context(), "acl:group:"+id).Val()
+		same(t, "fields in Redis", len(have), 2+2*len(joined))
+		for u, ms := range joined {
+			same(t, "join time in Redis", have["_j:"+u], fmt.Sprint(ms))
+		}
+		acl, err := e.rpc.LoadGroupAcl(t.Context(), &groupv1.LoadGroupAclRequest{GroupId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		same(t, "members of LoadGroupAcl", len(acl.Members), len(joined))
+		for _, m := range acl.Members {
+			same(t, "joined_at_ms", m.JoinedAtMs, joined[m.UserId])
+		}
+	}
+	e.clock.Advance(time.Hour)
+	second := e.clock.Now().UnixMilli()
+	e.send(a, "POST", path+"/members", dict{"user_ids": []string{c}}).want(t, 200, "")
+	want(id, map[string]int64{a: first, b: first, c: second})
+	e.send(a, "DELETE", path+"/members/"+b, nil).want(t, 204, "")
+	want(id, map[string]int64{a: first, c: second})
+	e.clock.Advance(time.Hour)
+	e.send(a, "POST", path+"/members", dict{"user_ids": []string{b}}).want(t, 200, "")
+	want(id, map[string]int64{a: first, b: e.clock.Now().UnixMilli(), c: second}) // he was not there in between
+	if err := e.acl.Compare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want(old, map[string]int64{a: first, b: first})
+	same(t, "version of a right copy", e.aclField(t, id, "_v"), "4")
 }
 
 func testAccounts(t *testing.T, e *env) {

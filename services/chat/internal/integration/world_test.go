@@ -247,6 +247,7 @@ type device struct {
 	wakeAck  chan struct{}
 	ackAfter time.Duration
 	seen     func(*chatv1.LogEntry) // called for each new entry
+	forget   bool                   // keeps no entries, for long tests
 
 	chains map[string]*chain
 }
@@ -303,8 +304,11 @@ func (d *device) receive(entries []*chatv1.LogEntry) {
 		if first, twice := d.seqs[e.EntryId]; twice && e.GetReceipts() == nil {
 			d.problems = append(d.problems, fmt.Sprintf("entry %s has the seqs %d and %d", e.EntryId, first, e.Seq))
 		}
-		d.seqs[e.EntryId], d.saved = e.Seq, e.Seq
-		d.log = append(d.log, e)
+		d.saved = e.Seq
+		if !d.forget {
+			d.seqs[e.EntryId] = e.Seq
+			d.log = append(d.log, e)
+		}
 		if d.seen != nil {
 			d.seen(e)
 		}

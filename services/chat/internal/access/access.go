@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -42,6 +43,26 @@ type GroupAcl struct {
 	Version    int64
 	AdminsOnly bool
 	Roles      map[string]Role
+	// JoinedMs is when members joined. Those whose time is not known are not in it.
+	JoinedMs map[string]int64
+}
+
+// clockSlack is how much the clocks of the Group and the Chat servers can differ.
+// Without it, the first message of a new group could be for nobody.
+const clockSlack = 10_000 // ms
+
+// Receivers are the members who get a message that sender sent to the group at a
+// time, in order: those who had joined before and are still there. One whose time
+// is not known counts too.
+func (g GroupAcl) Receivers(sender string, sentAtMs int64) []string {
+	users := make([]string, 0, len(g.Roles))
+	for u := range g.Roles {
+		if u != sender && g.JoinedMs[u] <= sentAtMs+clockSlack {
+			users = append(users, u)
+		}
+	}
+	slices.Sort(users)
+	return users
 }
 
 // Copies are the lists in Redis.
@@ -139,8 +160,12 @@ func (c *Checker) loadGroup(ctx context.Context, group string) (GroupAcl, error)
 	if err != nil {
 		return GroupAcl{}, fmt.Errorf("load members: %w", notFound(err))
 	}
-	g := GroupAcl{Known: true, Version: resp.Version, AdminsOnly: resp.SendPolicy == groupv1.Policy_POLICY_ADMINS, Roles: map[string]Role{}}
+	g := GroupAcl{Known: true, Version: resp.Version, AdminsOnly: resp.SendPolicy == groupv1.Policy_POLICY_ADMINS,
+		Roles: map[string]Role{}, JoinedMs: map[string]int64{}}
 	for _, m := range resp.Members {
+		if m.JoinedAtMs > 0 {
+			g.JoinedMs[m.UserId] = m.JoinedAtMs
+		}
 		g.Roles[m.UserId] = Member
 		if m.Role == groupv1.Role_ROLE_ADMIN {
 			g.Roles[m.UserId] = Admin

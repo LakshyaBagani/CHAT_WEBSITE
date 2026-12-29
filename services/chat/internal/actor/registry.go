@@ -11,12 +11,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ackbatch"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
 
 var (
-	// ErrBusy means that the user's inbox or task list is full. Try again.
+	// ErrBusy means that the user's inbox or task list is full, or that acks take
+	// too much memory. Try again.
 	ErrBusy = userlog.ErrBusy
 	// ErrUnavailable means that the request may or may not have been carried
 	// out. Try again, perhaps at another master.
@@ -43,6 +45,10 @@ type Deps struct {
 	Slaves  Publisher
 	Metrics *metrics.Metrics
 	Logger  *slog.Logger
+	// Acks decides for all shards of this server together when acks are saved, and
+	// needs Metrics.Acks. It works only with Split.Journal. nil: each actor waits
+	// for its own FlushDelay.
+	Acks *ackbatch.Scheduler
 }
 
 // Budget limits the memory of all cached logs of one server, in all shards.
@@ -69,7 +75,8 @@ type Mastership struct {
 	Current func() (epoch int64, ok bool)
 	// Confirm returns nil if nobody had replaced this master, whose number was
 	// epoch, at some moment after the call. It is used only with Split.Receipts
-	// and Fixes.ConfirmSkips.
+	// and Fixes.ConfirmSkips. shardroute.ErrReplaced: somebody may have; any other
+	// error says nothing about it.
 	Confirm func(ctx context.Context, epoch int64) error
 	// Owns reports whether a user belongs to this shard in the ring that the
 	// number epoch was given under. When the ring changes, actors of users that
@@ -126,6 +133,10 @@ func (r *Registry) Do(ctx context.Context, u userlog.UserID, op Op) (any, error)
 // carried out in the order of the calls, but ticks can get a place after later
 // ones. wait must be called for the answer.
 func (r *Registry) Start(ctx context.Context, u userlog.UserID, op Op) (wait func() (any, error), err error) {
+	if _, isSend := op.(Send); isSend && r.deps.Acks.Throttled() {
+		r.deps.Metrics.Acks.SendsRefused.Inc()
+		return nil, ErrBusy
+	}
 	j := &job{op: op, gone: ctx.Done(), reply: make(chan reply, 1)}
 	if err := r.submit(u, j); err != nil {
 		return nil, err
@@ -135,6 +146,11 @@ func (r *Registry) Start(ctx context.Context, u userlog.UserID, op Op) (wait fun
 		case answer := <-j.reply:
 			return answer.answer, answer.err
 		case <-ctx.Done():
+		}
+		select { // whoever waits for several actors comes here late, also for a ready answer
+		case answer := <-j.reply:
+			return answer.answer, answer.err
+		default:
 			return nil, ctx.Err()
 		}
 	}, nil
@@ -189,9 +205,12 @@ func (r *Registry) leave(a *Actor, force bool) bool {
 		delete(r.actors, a.user)
 		r.order.Remove(a.place)
 		r.deps.Metrics.Actors.Dec()
-		if a.state != nil && r.config.Limits.Split.Receipts {
+		if a.state != nil && r.config.Limits.Split.Receipts && (!r.config.Limits.Split.Journal || a.state.Room() >= fewSeqs) {
 			if len(r.numbers) == maxNumbers {
-				clear(r.numbers) // their next ticks cost a batch
+				for u := range r.numbers { // any one: it only costs him another batch
+					delete(r.numbers, u)
+					break
+				}
 			}
 			r.numbers[a.user] = numbers{a.epoch, a.state.LastSeq()}
 		}

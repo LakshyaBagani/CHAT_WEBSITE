@@ -30,6 +30,7 @@ type Send struct {
 	Hidden bool
 	// Admin and AdminsOnly are about a group.
 	Admin, AdminsOnly bool
+	GroupVersion      int64 // the member list that allowed a group message
 	Trace             map[string]string
 }
 
@@ -74,11 +75,11 @@ func (s *State) PlanSend(b *Batch, r Send) (*chatv1.SendResponse, error) {
 	if refusal != 0 {
 		return refuse(refusal), nil
 	}
-	if b.busy() {
+	if b.busyForOthers() {
 		return nil, ErrBusy
 	}
 	after := ""
-	if s.limits.Fixes.CopyOrder && r.group() {
+	if s.limits.Fixes.CopyOrder && r.group() && !s.journaled() { // there it is found when the task is sent
 		if after, err = s.lastInGroup(b, r.Chat, last); err != nil {
 			return nil, err
 		}
@@ -114,8 +115,14 @@ func (s *State) PlanSend(b *Batch, r Send) (*chatv1.SendResponse, error) {
 		if r.group() {
 			task.Target = &chatv1.CopyTask_Group{Group: &chatv1.GroupCopy{GroupId: r.Chat.Id}}
 			task.AfterMessageId = after
+			if s.journaled() {
+				task.GetGroup().Version = r.GroupVersion
+			}
 		} else {
 			task.Target = &chatv1.CopyTask_Direct{Direct: &chatv1.DirectCopy{ReceiverId: s.owner.String()}}
+			if s.limits.Fixes.CopyOrder {
+				task.AfterMessageId = r.PrevId // for the sender's other devices
+			}
 		}
 		return &chatv1.TaskRow{Work: &chatv1.TaskRow_Copy{Copy: task}}
 	})

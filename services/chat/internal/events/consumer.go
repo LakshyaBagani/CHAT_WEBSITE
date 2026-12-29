@@ -47,6 +47,9 @@ type Topic[T any] struct {
 	// Collect is how long to wait for more records with the same key, which are
 	// then handled together. 0: each record alone.
 	Collect time.Duration
+	// Together gives Handle all records that were collected, of any keys but of one
+	// partition. Otherwise it gets those of each key, one key after the other.
+	Together bool
 	// Decode checks a record. An error means that it can never be handled.
 	Decode func(value []byte) (T, error)
 	// Handle is repeated until it succeeds, or its error is hopeless.
@@ -69,11 +72,12 @@ type Consumer[T any] struct {
 
 // NewConsumer makes a consumer. It connects in the background, so the server
 // also starts while Kafka is away. Run must be called, and closes the client.
-// lanes is how many records with different keys are handled at the same time.
-func NewConsumer[T any](brokers []string, instance string, lanes int, topic Topic[T], tel *telemetry.Telemetry, log *slog.Logger) (*Consumer[T], error) {
+// lanes is how many records with different keys are handled at the same time. more
+// changes the client.
+func NewConsumer[T any](brokers []string, instance string, lanes int, topic Topic[T], tel *telemetry.Telemetry, log *slog.Logger, more ...kgo.Opt) (*Consumer[T], error) {
 	c := &Consumer[T]{topic: topic, tel: tel, log: log.With("topic", topic.Name), lanes: lanes,
 		unfinished: make(chan struct{}, lanes*unfinishedPerLane), partitions: map[int32]*partition{}}
-	client, err := kgo.NewClient(
+	client, err := kgo.NewClient(append([]kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.ClientID(instance),
 		kgo.ConsumerGroup(topic.Group),
@@ -97,12 +101,19 @@ func NewConsumer[T any](brokers []string, instance string, lanes int, topic Topi
 		}),
 		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, gone map[string][]int32) { c.drop(gone[topic.Name]) }),
 		kgo.RecordDeliveryTimeout(produceWait),
-	)
+	}, more...)...)
 	if err != nil {
 		return nil, fmt.Errorf("kafka consumer: %w", err)
 	}
 	c.client = client
 	return c, nil
+}
+
+// MissedSoon makes Kafka give the partitions of a server that was killed to the
+// others after 10 seconds, as ZooKeeper does with its shards. Without it, their
+// records wait for 45 seconds.
+func MissedSoon() []kgo.Opt {
+	return []kgo.Opt{kgo.SessionTimeout(10 * time.Second), kgo.HeartbeatInterval(3 * time.Second)}
 }
 
 // Close is only for a consumer whose Run was never called.
@@ -142,9 +153,11 @@ type delivery[T any] struct {
 func (c *Consumer[T]) Run(ctx context.Context) error {
 	defer c.client.CloseAllowingRebalance()
 	var wg sync.WaitGroup
-	queues := make([]chan delivery[T], c.lanes)
+	queues := make([]chan *delivery[T], c.lanes)
 	for i := range queues {
-		queue := make(chan delivery[T], cap(c.unfinished)) // never full
+		// Never full. All of them have places for lanes times lanes records, so a place
+		// is only a pointer: with 256 lanes that is 8 MB for each topic, and not 48.
+		queue := make(chan *delivery[T], cap(c.unfinished))
 		queues[i] = queue
 		wg.Go(func() { c.lane(queue) })
 	}
@@ -163,7 +176,7 @@ func (c *Consumer[T]) Run(ctx context.Context) error {
 	return nil
 }
 
-func (c *Consumer[T]) poll(ctx context.Context, queues []chan delivery[T]) {
+func (c *Consumer[T]) poll(ctx context.Context, queues []chan *delivery[T]) {
 	for {
 		fetches := c.client.PollRecords(ctx, maxPoll)
 		if ctx.Err() != nil {
@@ -188,7 +201,7 @@ func (c *Consumer[T]) poll(ctx context.Context, queues []chan delivery[T]) {
 			}
 			// The record counts as unfinished while it waits in the lane.
 			traced, finish := c.tel.StartConsume(p.ctx, r)
-			queues[laneOf(r.Key, c.lanes)] <- delivery[T]{ctx: traced, partition: p, record: r, finish: finish}
+			queues[laneOf(r.Key, c.lanes)] <- &delivery[T]{ctx: traced, partition: p, record: r, finish: finish}
 		}
 	}
 }
@@ -209,22 +222,32 @@ func (c *Consumer[T]) begin(r *kgo.Record) *partition {
 	return p
 }
 
-func (c *Consumer[T]) lane(queue <-chan delivery[T]) {
+func (c *Consumer[T]) lane(queue <-chan *delivery[T]) {
 	for first := range queue {
 		if c.topic.Collect == 0 {
-			c.process([]delivery[T]{first})
+			c.process([]delivery[T]{*first})
 			continue
 		}
-		var order []string
-		byKey := map[string][]delivery[T]{}
-		add := func(d delivery[T]) {
-			key := string(d.record.Key)
-			if byKey[key] == nil {
-				order = append(order, key)
-			}
-			byKey[key] = append(byKey[key], d)
+		// Not the number of the partition: it can leave and come back while its records
+		// wait here. Together with the old ones, whose context has ended, the new ones
+		// would never be finished, and the offset would stand still.
+		type group struct {
+			partition *partition
+			key       string
 		}
-		add(first)
+		var order []group
+		records := map[group][]delivery[T]{}
+		add := func(d delivery[T]) {
+			g := group{partition: d.partition}
+			if !c.topic.Together {
+				g.key = string(d.record.Key)
+			}
+			if records[g] == nil {
+				order = append(order, g)
+			}
+			records[g] = append(records[g], d)
+		}
+		add(*first)
 		clients.Sleep(first.ctx, c.topic.Collect)
 	collect:
 		for {
@@ -233,18 +256,27 @@ func (c *Consumer[T]) lane(queue <-chan delivery[T]) {
 				if !open {
 					break collect
 				}
-				add(d)
+				add(*d)
 			default:
 				break collect
 			}
 		}
-		for _, key := range order {
-			c.process(byKey[key])
+		if !c.topic.Together {
+			for _, g := range order {
+				c.process(records[g])
+			}
+			continue
 		}
+		var wg sync.WaitGroup
+		for _, g := range order {
+			wg.Go(func() { c.process(records[g]) })
+		}
+		wg.Wait() // the order of the records of one key
 	}
 }
 
-// process handles records with the same key.
+// process handles records of one partition, all with the same key unless the topic
+// has Together.
 func (c *Consumer[T]) process(list []delivery[T]) {
 	var good []delivery[T]
 	for _, d := range list {

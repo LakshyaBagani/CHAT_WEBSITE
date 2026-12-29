@@ -41,8 +41,12 @@ func TestNoGroupMessagePassesOneInTheRetryTopic(t *testing.T) {
 				w.calls.Go(away.registry.Close)
 				first := w.say(sc.asha, userlog.Group(group))
 				time.Sleep(100 * time.Second)
-				if n := w.counted()["kafka "+retries]; n != 1 {
-					t.Fatalf("%d records in the retry topic, want 1", n)
+				moved := 1
+				if s.Journal { // the master of the sender keeps it instead
+					moved = 0
+				}
+				if n := w.counted()["kafka "+retries]; n != moved {
+					t.Fatalf("%d records in the retry topic, want %d", n, moved)
 				}
 				w.takeOver(id)
 				time.Sleep(5 * time.Second)
@@ -60,7 +64,9 @@ func TestNoGroupMessagePassesOneInTheRetryTopic(t *testing.T) {
 				sc.wantTick(sc.asha.phone, first, sc.ravi, delivered, hasFirst)
 				sc.wantTick(sc.asha.phone, first, sc.ravi, wasRead, hasFirst && hasSecond)
 
-				sc.release()
+				if moved > 0 {
+					sc.release()
+				}
 				time.Sleep(time.Minute)
 				sc.wantMessage(sc.ravi, first, true)
 				sc.wantMessage(sc.ravi, second, true)
@@ -76,11 +82,12 @@ func TestNoGroupMessagePassesOneInTheRetryTopic(t *testing.T) {
 }
 
 // Shards are away for one to four minutes, one after the other and at the same
-// time, while three people write to a group from two devices each, and consumers
-// start again. Nobody gets a message before an earlier one of the same person.
+// time, while three people write to a group and to one person each, from two
+// devices each, and consumers start again. Nobody gets a message before an
+// earlier one of the same person.
 func TestGroupCopiesStayInOrder(t *testing.T) {
 	t.Parallel()
-	for _, s := range settings[:2] {
+	for _, s := range modes {
 		for seed := *firstSeed; seed < *firstSeed+*rounds; seed++ {
 			t.Run(fmt.Sprintf("%s/%d", s.name, seed), func(t *testing.T) {
 				t.Parallel()
@@ -105,7 +112,7 @@ func copiesStayInOrder(t *testing.T, seed uint64, s setting) {
 	}
 	group := w.group(users...)
 	time.Sleep(time.Second)
-	for _, p := range people[:3] {
+	for i, p := range people[:3] {
 		for _, d := range p.devices {
 			w.connectIfOffline(d)
 			var ids []string
@@ -114,6 +121,13 @@ func copiesStayInOrder(t *testing.T, seed uint64, s setting) {
 			}
 			w.calls.Go(func() {
 				w.outbox(d, userlog.Group(group), ids, func() time.Duration { return w.between(0, 20*time.Second) })
+			})
+			var direct []string
+			for range 40 {
+				direct = append(direct, w.newID())
+			}
+			w.calls.Go(func() {
+				w.outbox(d, userlog.Direct(people[3+i].user), direct, func() time.Duration { return w.between(0, 20*time.Second) })
 			})
 		}
 	}

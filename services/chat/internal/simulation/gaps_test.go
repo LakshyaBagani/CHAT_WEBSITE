@@ -81,6 +81,9 @@ func TestGaps(t *testing.T) {
 		for _, c := range gaps {
 			for _, fixed := range []bool{true, false} {
 				want, setting := c.right, s.setting
+				if s.Journal && fixed {
+					continue // the journal cannot have this fix
+				}
 				if !fixed {
 					want, setting.off = c.old, func(f *userlog.Fixes) { f.ExpiredTicks = false }
 				}

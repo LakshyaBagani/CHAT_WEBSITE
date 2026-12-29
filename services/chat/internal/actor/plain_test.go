@@ -277,7 +277,7 @@ func TestLoad(t *testing.T) {
 				w.set(func() { w.alive["c1"] = false; w.routes = map[userlog.DeviceID]actor.Route{} })
 				var warm *userlog.State
 				note := func() {
-					st, err := w.store.Claim(t.Context(), w.owner, 1)
+					st, err := w.store.Claim(t.Context(), w.owner, 1, actor.ClaimOptions{})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -285,7 +285,7 @@ func TestLoad(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					warm = userlog.NewState(w.owner, w.config.Limits, st, log, time.Now())
+					warm = userlog.NewState(w.owner, w.config.Limits, st.Static, log, time.Now())
 				}
 				if tt.copied == "too early" {
 					note()
@@ -408,7 +408,7 @@ func TestLateTickOfAPausedMaster(t *testing.T) {
 		if left := w.store.Ticking(w.owner); len(left) != 0 {
 			t.Errorf("%d ticks are left, also the late one", len(left))
 		}
-		if left := w.store.Entries(w.owner); len(left) != 0 {
+		if left := w.store.InLog(w.owner); len(left) != 0 {
 			t.Errorf("%d messages are left", len(left))
 		}
 		first.Close()
@@ -591,7 +591,7 @@ func TestMessagesDoNotWaitForPlainWrites(t *testing.T) {
 		}
 		w.ackAll("c1")
 		time.Sleep(time.Second)
-		if n := len(w.store.Entries(w.owner)); n != 0 {
+		if n := len(w.store.InLog(w.owner)); n != 0 {
 			t.Errorf("%d confirmed messages are left", n)
 		}
 	})
@@ -684,7 +684,7 @@ func TestDeletedAccountHasNoPlainRows(t *testing.T) {
 			t.Errorf("%d ticks of a deleted account", n)
 		}
 		rows, err := w.store.LoadPlain(context.Background(), w.owner)
-		if err != nil || len(rows.Finished)+len(rows.Confirmed)+len(rows.Receipts) != 0 {
+		if err != nil || len(rows.Finished)+len(rows.Confirmed)+len(rows.Entries) != 0 {
 			t.Errorf("rows %+v, %v", rows, err)
 		}
 	})

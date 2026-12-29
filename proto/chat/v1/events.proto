@@ -24,9 +24,15 @@ message CopyTask {
   // Only on topic chat.copies.retry: the members still without a copy.
   repeated string only_user_ids = 7;
   // The message that the sender had sent to this group before this one, from any
-  // device. A member's log takes this message only after that one. Empty if
-  // there is none, and on topic chat.copies.retry, whose order is enough.
+  // device; for a direct message, the one that the same device had sent before
+  // to this person. The log of a member, or of the sender with another device,
+  // takes this message only after that one. Empty if there is none, and on
+  // topic chat.copies.retry, whose order is enough.
   string after_message_id = 8;
+  // Set by a server with CHAT_JOURNAL. The worker then tries once for each
+  // user, does not use chat.copies.retry, and tells the master of
+  // source_user_id with a Settled who is left.
+  bool report = 9;
 }
 
 message DirectCopy {
@@ -35,6 +41,9 @@ message DirectCopy {
 
 message GroupCopy {
   string group_id = 1;
+  // Version of the member list that allowed the message. A worker must not use
+  // an older list. Set only with CHAT_JOURNAL.
+  int64 version = 2;
 }
 
 // ReceiptBatch is the value on topic chat.receipts, keyed by to_user_id.
@@ -42,6 +51,23 @@ message ReceiptBatch {
   common.v1.EventMeta meta = 1;
   string to_user_id = 2;
   repeated Receipt receipts = 3;
+  // As in CopyTask. The log that has the task is that of from_user_id, which is
+  // the same in all receipts.
+  bool report = 4;
+}
+
+// Settled tells the master of a log what became of one of its tasks.
+message Settled {
+  // The owner of the log that has the task.
+  string user_id = 1;
+  // EventMeta.event_id of the task.
+  string event_id = 2;
+  // The users whose logs do not have it yet. Empty: everybody has it.
+  repeated string left_user_ids = 3;
+}
+
+message SettleRequest {
+  repeated Settled settled = 1;
 }
 
 enum MediaLinkOp {

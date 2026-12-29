@@ -121,9 +121,12 @@ func (Policy) EnumDescriptor() ([]byte, []int) {
 }
 
 type Member struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	Role          Role                   `protobuf:"varint,2,opt,name=role,proto3,enum=group.v1.Role" json:"role,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	UserId string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	Role   Role                   `protobuf:"varint,2,opt,name=role,proto3,enum=group.v1.Role" json:"role,omitempty"`
+	// Set only with GROUP_SEND_JOIN_TIMES. A message from before that time is not
+	// for this member.
+	JoinedAtMs    int64 `protobuf:"varint,3,opt,name=joined_at_ms,json=joinedAtMs,proto3" json:"joined_at_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -170,6 +173,13 @@ func (x *Member) GetRole() Role {
 		return x.Role
 	}
 	return Role_ROLE_UNSPECIFIED
+}
+
+func (x *Member) GetJoinedAtMs() int64 {
+	if x != nil {
+		return x.JoinedAtMs
+	}
+	return 0
 }
 
 type LoadGroupAclRequest struct {
@@ -370,10 +380,12 @@ var File_group_v1_group_proto protoreflect.FileDescriptor
 
 const file_group_v1_group_proto_rawDesc = "" +
 	"\n" +
-	"\x14group/v1/group.proto\x12\bgroup.v1\"E\n" +
+	"\x14group/v1/group.proto\x12\bgroup.v1\"g\n" +
 	"\x06Member\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\"\n" +
-	"\x04role\x18\x02 \x01(\x0e2\x0e.group.v1.RoleR\x04role\"0\n" +
+	"\x04role\x18\x02 \x01(\x0e2\x0e.group.v1.RoleR\x04role\x12 \n" +
+	"\fjoined_at_ms\x18\x03 \x01(\x03R\n" +
+	"joinedAtMs\"0\n" +
 	"\x13LoadGroupAclRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\"\x8f\x01\n" +
 	"\x14LoadGroupAclResponse\x12\x18\n" +

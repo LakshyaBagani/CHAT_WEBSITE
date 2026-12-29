@@ -93,12 +93,12 @@ func TestNumbersOfAFailedWriteAreGone(t *testing.T) {
 	lost := u.s.PlanPlain([]*chatv1.LogEntry{tick(alice)}, nil, nil)
 	u.s.PlainFailed(lost)
 	again := u.plain(nil, nil, tick(alice))
-	if lost.Receipts[0].Seq != 1 || again.Receipts[0].Seq != 2 {
-		t.Errorf("seqs %d and %d", lost.Receipts[0].Seq, again.Receipts[0].Seq)
+	if lost.Entries[0].Seq != 1 || again.Entries[0].Seq != 2 {
+		t.Errorf("seqs %d and %d", lost.Entries[0].Seq, again.Entries[0].Seq)
 	}
 	// Perhaps it was saved after all. It goes with the others.
-	if w := u.plain(acked(bobPhone, 2), nil); w.DeleteReceiptsTo != 2 {
-		t.Errorf("deleted up to %d", w.DeleteReceiptsTo)
+	if w := u.plain(acked(bobPhone, 2), nil); w.DeleteEntriesTo != 2 {
+		t.Errorf("deleted up to %d", w.DeleteEntriesTo)
 	}
 }
 
@@ -146,8 +146,8 @@ func TestTicksOnTheirWayBelowTheMemory(t *testing.T) {
 	if got := u.seqs(0); u.s.TailFrom() < 1 || got[0] != u.s.TailFrom()+1 || len(got) != maxTail {
 		t.Errorf("%d in memory from %d on, the first is %d", len(got), u.s.TailFrom(), got[0])
 	}
-	if w := u.plain(acked(bobPhone, u.s.LastSeq()), nil); w.DeleteReceiptsTo != u.s.LastSeq() {
-		t.Errorf("deleted up to %d", w.DeleteReceiptsTo)
+	if w := u.plain(acked(bobPhone, u.s.LastSeq()), nil); w.DeleteEntriesTo != u.s.LastSeq() {
+		t.Errorf("deleted up to %d", w.DeleteEntriesTo)
 	}
 }
 
@@ -284,13 +284,13 @@ func TestTicksAreDeletedWhenAllDevicesHaveThem(t *testing.T) {
 	u := newSplitUser(t)
 	u.register(bobWeb, web, "")
 	u.plain(nil, nil, tick(alice), tick(alice), tick(alice)) // 1 to 3
-	if w := u.plain(acked(bobPhone, 3), nil); w.Confirmed[bobPhone] != 3 || w.DeleteReceiptsTo != 0 {
+	if w := u.plain(acked(bobPhone, 3), nil); w.Confirmed[bobPhone] != 3 || w.DeleteEntriesTo != 0 {
 		t.Errorf("the website does not have them: %+v", w)
 	}
 	if got := u.seqs(0); len(got) != 3 {
 		t.Errorf("left for the website: %v", got)
 	}
-	if w := u.plain(acked(bobWeb, 2), nil); w.DeleteReceiptsTo != 2 || len(w.Confirmed) != 1 {
+	if w := u.plain(acked(bobWeb, 2), nil); w.DeleteEntriesTo != 2 || len(w.Confirmed) != 1 {
 		t.Errorf("both have 2: %+v", w)
 	}
 	if got := u.seqs(0); !slices.Equal(got, []int64{3}) {
@@ -303,7 +303,7 @@ func TestTicksAreDeletedWhenAllDevicesHaveThem(t *testing.T) {
 		t.Errorf("confirmed %v", u.s.Confirmed())
 	}
 	_ = u.do(func(b *Batch) error { u.s.setDevice(b, bobWeb, removed); return nil })
-	if w := u.plain(nil, nil); w.DeleteReceiptsTo != 3 {
+	if w := u.plain(nil, nil); w.DeleteEntriesTo != 3 {
 		t.Errorf("only the phone is left: %+v", w)
 	}
 }
@@ -358,9 +358,9 @@ func TestLoadingBothTables(t *testing.T) {
 		for _, seq := range tt.messages {
 			l.Messages = append(l.Messages, message(seq))
 		}
-		rows := PlainRows{ReceiptsFrom: tt.ticksFrom}
+		rows := PlainRows{EntriesFrom: tt.ticksFrom}
 		for _, seq := range tt.ticks {
-			rows.Receipts = append(rows.Receipts, receipt(seq))
+			rows.Entries = append(rows.Entries, receipt(seq))
 		}
 		if tt.confirmed > 0 {
 			rows.Confirmed = map[string]int64{bobPhone: tt.confirmed}
@@ -371,8 +371,8 @@ func TestLoadingBothTables(t *testing.T) {
 		if got := u.seqs(0); !slices.Equal(got, tt.want) || u.s.TailFrom() != tt.tailFrom {
 			t.Errorf("%s: %v from %d, want %v from %d", tt.name, got, u.s.TailFrom(), tt.want, tt.tailFrom)
 		}
-		if w := u.s.PlanPlain(nil, nil, nil); w.DeleteReceiptsTo != tt.deletes {
-			t.Errorf("%s: deletes up to %d, want %d", tt.name, w.DeleteReceiptsTo, tt.deletes)
+		if w := u.s.PlanPlain(nil, nil, nil); w.DeleteEntriesTo != tt.deletes {
+			t.Errorf("%s: deletes up to %d, want %d", tt.name, w.DeleteEntriesTo, tt.deletes)
 		}
 		size := 0
 		for _, it := range u.s.tail {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit/oracle"
 )
 
 // People block each other and take it back while they write, are away and mark
@@ -52,7 +53,10 @@ func blockEachOther(t *testing.T, seed uint64, s setting) {
 		switch w.random(4) {
 		case 0, 1:
 			key := [2]string{readers[w.random(2)].user, writers[w.random(2)].user}
-			w.set(func() { w.blocked[key] = !w.blocked[key] })
+			w.mu.Lock()
+			on := !w.blocked[key]
+			w.mu.Unlock()
+			w.block(key[0], key[1], on)
 		case 2:
 			if d := all[w.random(4)].devices[w.random(2)]; w.offline(d) {
 				w.connect(d)
@@ -66,7 +70,11 @@ func blockEachOther(t *testing.T, seed uint64, s setting) {
 			w.changeConsumer(part)
 		}
 	}
-	w.set(func() { clear(w.blocked) })
+	for _, r := range readers {
+		for _, s := range writers {
+			w.block(r.user, s.user, false)
+		}
+	}
 	for _, p := range all {
 		for _, d := range p.devices {
 			w.connectIfOffline(d)
@@ -76,6 +84,7 @@ func blockEachOther(t *testing.T, seed uint64, s setting) {
 	if !w.settled() {
 		t.Error("Kafka still has work")
 	}
+	w.judge(oracle.Rules{Deadline: time.Minute})
 	hidden, false2, lost := 0, 0, 0
 	w.mu.Lock()
 	for _, m := range w.sent {

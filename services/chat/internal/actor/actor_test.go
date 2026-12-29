@@ -2,6 +2,7 @@ package actor_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
 // world has everything around the actors of one server.
@@ -44,7 +46,9 @@ type world struct {
 	listed  func() ([]userlog.Listed, error)
 	delay   time.Duration // of a look into Redis
 	actors  *actor.Registry
+	masters []*actor.Registry // all that there were; they get reports
 	config  actor.Config
+	memory  int64                                        // for all actors of a master; 0: enough
 	newest  int64                                        // the number that a master took last
 	confirm func(ctx context.Context, epoch int64) error // instead of ZooKeeper's answer
 }
@@ -79,18 +83,36 @@ func (w *world) Routes(context.Context, userlog.UserID) (map[userlog.DeviceID]ac
 	return found, nil
 }
 
-func (w *world) Send(_ context.Context, _ userlog.UserID, tasks []userlog.Task) (done []string, err error) {
+func (w *world) Send(_ context.Context, u userlog.UserID, tasks []userlog.Task) (taken map[string]actor.Place, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.down {
 		return nil, errors.New("kafka is down")
 	}
+	taken = map[string]actor.Place{}
 	for _, t := range tasks {
+		taken[t.Key] = actor.Place{Topic: "tasks", Offset: int64(len(w.kafka))}
 		w.kafka = append(w.kafka, t)
-		done = append(done, t.Key)
+		if t.Report { // a worker reaches everybody
+			masters, report := slices.Clone(w.masters), actor.Report{EventID: try{Task: t}.event()}
+			time.AfterFunc(time.Millisecond, func() {
+				for _, m := range masters {
+					m.Settle(u, []actor.Report{report})
+				}
+			})
+		}
 	}
-	return done, nil
+	return taken, nil
 }
+
+// Give and Passed are used only with the journal.
+func (w *world) Give(_ context.Context, _ userlog.UserID, t userlog.Task) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.kafka = append(w.kafka, t)
+	return nil, nil
+}
+func (w *world) Passed(actor.Place) (passed, known bool) { return false, false }
 
 func (w *world) Devices(context.Context, userlog.UserID) ([]userlog.Listed, error) {
 	w.mu.Lock()
@@ -132,12 +154,16 @@ func (w *world) sent(kind string) (n int) {
 
 // modes are the settings that every test here runs with.
 var modes = map[string]userlog.Split{
-	"off":      {},
-	"read":     {Read: true},
-	"receipts": {Read: true, Receipts: true},
-	"tasks":    {Read: true, Tasks: true},
-	"progress": {Read: true, Progress: true},
-	"all":      {Read: true, Receipts: true, Tasks: true, Progress: true},
+	"off":                   {},
+	"read":                  {Read: true},
+	"receipts":              {Read: true, Receipts: true},
+	"tasks":                 {Read: true, Tasks: true},
+	"progress":              {Read: true, Progress: true},
+	"receipts and tasks":    {Read: true, Receipts: true, Tasks: true},
+	"receipts and progress": {Read: true, Receipts: true, Progress: true},
+	"tasks and progress":    {Read: true, Tasks: true, Progress: true},
+	"all":                   {Read: true, Receipts: true, Tasks: true, Progress: true},
+	"journal":               {Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true},
 }
 
 func newWorld(t testing.TB, split userlog.Split) *world {
@@ -146,6 +172,11 @@ func newWorld(t testing.TB, split userlog.Split) *world {
 		config: actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
 			Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: split}}}
 }
+
+func (w *world) journal() bool { return w.config.Limits.Split.Journal }
+
+// saved is the number of entries in both tables.
+func (w *world) saved() int { return len(w.store.InLog(w.owner)) + len(w.store.Ticking(w.owner)) }
 
 // tasksLeft is the number of tasks that are not finished. Without the switch,
 // finished ones have no row any more.
@@ -165,7 +196,7 @@ func (w *world) askZooKeeper(ctx context.Context, epoch int64) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if epoch != w.newest {
-			return errors.New("replaced")
+			return shardroute.ErrReplaced
 		}
 		return nil
 	}
@@ -191,10 +222,12 @@ func (w *world) master(epoch int64) *actor.Registry { return w.serve(w.mastershi
 
 func (w *world) serve(term actor.Mastership) *actor.Registry {
 	m := metrics.New(prometheus.NewRegistry())
-	return actor.NewRegistry(w.config, actor.Deps{
+	r := actor.NewRegistry(w.config, actor.Deps{
 		Log: w.store, Plain: w.store, Hints: w.store, Devices: w, Routes: w, Tasks: w, Users: w, Slaves: w, Metrics: m,
 		Logger: slog.New(slog.NewJSONHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-	}, term, actor.NewBudget(64<<20, m))
+	}, term, actor.NewBudget(cmp.Or(w.memory, 64<<20), m))
+	w.set(func() { w.masters = append(w.masters, r) })
+	return r
 }
 
 type lockedBuffer struct {
@@ -303,8 +336,8 @@ func TestSameMessageTwiceAtOnce(t *testing.T) {
 				t.Error("different times")
 			}
 		}
-		if saved != 1 || len(w.store.Entries(w.owner)) != 1 {
-			t.Errorf("saved %d times, %d entries", saved, len(w.store.Entries(w.owner)))
+		if saved != 1 || len(w.store.InLog(w.owner)) != 1 {
+			t.Errorf("saved %d times, %d entries", saved, len(w.store.InLog(w.owner)))
 		}
 	})
 }
@@ -329,8 +362,11 @@ func TestDelivery(t *testing.T) {
 		}
 		w.must(actor.Ack{Device: w.phone, Seq: 2})
 		time.Sleep(time.Second)
+		if w.journal() { // deletes wait for the next write
+			time.Sleep(2 * time.Minute)
+		}
 		synctest.Wait()
-		if len(w.store.Entries(w.owner)) != 0 {
+		if len(w.store.InLog(w.owner)) != 0 {
 			t.Error("confirmed messages are still there")
 		}
 		if n := w.sent("Receipts"); n != 1 {
@@ -467,7 +503,8 @@ func TestTooManyUnfinishedTasks(t *testing.T) {
 			}
 			s.last = id
 		}
-		if n := w.store.Rows(w.owner, userlog.KindTask); n < 1000 || n > 1001 {
+		// With the journal, copies do not count here, and need no Kafka.
+		if n := w.store.Rows(w.owner, userlog.KindTask); n < 1000 || n > 1001 && !w.journal() {
 			t.Errorf("%d tasks", n)
 		}
 		w.set(func() { w.down = false })
@@ -600,7 +637,7 @@ func TestLateWrites(t *testing.T) {
 				}
 				s.last = id
 				w.send(s)
-				if list := w.store.Entries(w.owner); len(list) != 2 || list[0].EntryId != id || list[0].Seq == list[1].Seq {
+				if list := w.store.InLog(w.owner); len(list) != 2 || list[0].EntryId != id || list[0].Seq == list[1].Seq {
 					t.Errorf("entries %v", list)
 				}
 			})
@@ -720,7 +757,7 @@ func chaos(t *testing.T, seed uint64, split userlog.Split) {
 
 	got := map[string][]string{}
 	seen := map[int64]bool{}
-	for _, e := range w.store.Entries(w.owner) {
+	for _, e := range w.store.InLog(w.owner) {
 		m := e.GetMessage()
 		got[m.SenderId] = append(got[m.SenderId], m.MessageId)
 		if seen[e.Seq] {

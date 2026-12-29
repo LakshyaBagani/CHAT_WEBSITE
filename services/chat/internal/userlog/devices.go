@@ -1,8 +1,6 @@
 package userlog
 
 import (
-	"cmp"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -65,23 +63,7 @@ func (t Ticks) Add(owner UserID, e *chatv1.LogEntry) {
 
 // addTicks adds one task for each sender.
 func (s *State) addTicks(b *Batch, ticks Ticks, kind chatv1.ReceiptKind, trace map[string]string) {
-	receipts := map[string][]*chatv1.Receipt{}
-	keys := make([]tickKey, 0, len(ticks))
-	for key := range ticks {
-		keys = append(keys, key)
-	}
-	slices.SortFunc(keys, func(a, b tickKey) int {
-		return cmp.Or(cmp.Compare(a.sender, b.sender), cmp.Compare(a.kind, b.kind), cmp.Compare(a.chat, b.chat))
-	})
-	for _, key := range keys {
-		chat := Group(key.chat)
-		if key.kind == commonv1.ChatKind_CHAT_KIND_DIRECT {
-			chat = Direct(s.owner.String()) // as the sender sees it
-		}
-		receipts[key.sender] = append(receipts[key.sender], &chatv1.Receipt{
-			Chat: chat, FromUserId: s.owner.String(), Kind: kind, UpTo: ticks[key], Except: b.exceptions(key, ticks[key]),
-		})
-	}
+	receipts := receiptsOf(s.owner, ticks, kind, b.exceptions)
 	for _, sender := range sortedKeys(receipts) {
 		b.addTask(trace, func(meta *commonv1.EventMeta) *chatv1.TaskRow {
 			return &chatv1.TaskRow{Work: &chatv1.TaskRow_Receipts{
@@ -188,14 +170,16 @@ func (s *State) PlanRegister(b *Batch, id string, kind commonv1.DeviceKind, inhe
 	d := &chatv1.DeviceRow{Kind: kind, State: active}
 	if kind == commonv1.DeviceKind_DEVICE_KIND_WEB {
 		d.AckedSeq = b.lastSeq // older chats come from the phone
-		if s.limits.Fixes.LinkedWebsite {
+		if s.journaled() {
+			d.AckedSeq = min(s.deliveredTo(), b.phoneCursor())
+		} else if s.limits.Fixes.LinkedWebsite {
 			// It also gets what no device has yet: its first ack would otherwise count
 			// as an ack for that too. And it gets what only the phone does not have
 			// yet, because that can be missing in the copy of the chats.
 			d.AckedSeq = min(b.Static.DeliveredSeq, b.phoneCursor())
 		}
 	} else if inheritFrom != "" {
-		d.AckedSeq = b.device(inheritFrom).GetAckedSeq()
+		d.AckedSeq = b.cursor(inheritFrom, b.device(inheritFrom))
 	}
 	if s.limits.Fixes.ExpiredTicks {
 		d.CompleteUntilMs = b.completeUntil()
@@ -262,6 +246,9 @@ func (s *State) PlanDeleteAccount(b *Batch) error {
 		if t.GetPush() == nil {
 			return ErrBusy
 		}
+	}
+	if s.journaled() && s.journal.rounds.toldTo() < s.deliveredTo() {
+		return ErrBusy // these ticks are not made yet
 	}
 	b.Static.Deleted = true
 	return nil

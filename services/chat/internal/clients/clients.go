@@ -227,7 +227,7 @@ func (p *Pool) Conn(addr string) (conn *grpc.ClientConn, release func(), err err
 }
 
 // Try makes one call to a server.
-func (p *Pool) Try(ctx context.Context, addr string, within time.Duration, call func(context.Context, *grpc.ClientConn) error) error {
+func (p *Pool) Try(ctx context.Context, addr string, within time.Duration, call func(context.Context, grpc.ClientConnInterface) error) error {
 	server, err := p.get(addr)
 	if err != nil {
 		return status.Error(codes.Unavailable, err.Error())

@@ -68,6 +68,9 @@ func (s *Server) LoadGroupAcl(ctx context.Context, req *groupv1.LoadGroupAclRequ
 		Members: make([]*groupv1.Member, len(loaded.Members))}
 	for i, m := range loaded.Members {
 		resp.Members[i] = &groupv1.Member{UserId: m.User.String(), Role: m.Role.Proto()}
+		if s.acl.JoinTimes {
+			resp.Members[i].JoinedAtMs = m.JoinedAt.UnixMilli()
+		}
 	}
 	return resp, nil
 }
