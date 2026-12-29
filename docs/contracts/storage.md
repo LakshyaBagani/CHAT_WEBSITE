@@ -19,11 +19,11 @@ Everything Chat knows about one user is one partition, so every change is one at
 ```sql
 CREATE TABLE chat.user_log (
   user_id          uuid,
-  kind             text,      -- 'dev' | 'id' | 'last' | 'msg' | 'task'
+  kind             text,      -- 'dev' | 'hid' | 'id' | 'last' | 'msg' | 'task'
   sort_key         text,
   owner_epoch      bigint  static,  -- number of the master that owns this user
   rev              bigint  static,  -- grows by 1 with every batch
-  log_seq          bigint  static,  -- last seq given out
+  log_seq          bigint  static,  -- last seq given out; with CHAT_SPLIT_RECEIPTS up to 1,000 higher, see 1.3
   last_saved_at_ms bigint  static,  -- last save time given out in this partition
   delivered_seq    bigint  static,  -- highest seq confirmed by any device
   deleted          boolean static,  -- account deleted: refuse and discard
@@ -40,9 +40,12 @@ CREATE TABLE chat.user_log (
 | `id` | message id or entry id | `IdRow` | 60 days |
 | `last` | `<d or g>:<chat id>:<device id>` | `LastRow` | none |
 | `task` | `<seq, 16 hex digits>:<n, 2 digits>` | `TaskRow`, with the trace headers of its request | none |
-| `dev` | device id | `DeviceRow` | none; 60 days once REMOVED |
+| `dev` | device id | `DeviceRow`; `complete_until_ms` only with `CHAT_FIX_EXPIRED_TICKS` | none; 60 days once REMOVED |
+| `hid` | the sender, or `*` for all | `HiddenRow`; only with `CHAT_FIX_BLOCKED_TICKS` or `CHAT_FIX_EXPIRED_TICKS` | none |
 
 `<d or g>:<chat id>`: `d` and the other person's user id, or `g` and the group id, from the view of the log's owner.
+
+**`hid` rows** say which messages no device ever got, so that a tick does not cover them: `except` in the [WebSocket contract](websocket.md#4-the-log). Both settings are off by default. Before one is turned on, Connection needs a version that knows the field, and then every Chat server one that knows the row: an older slave refuses it. The apps can follow later; until then they show what they show today. The settings can be turned off again at any time. The rows then stay, also when the account is deleted, and nothing reads them.
 
 **Every write is one batch of this form.** There are no other writes to this table.
 
@@ -66,7 +69,7 @@ Rules:
 - Static columns are always written without a TTL, so the epoch and counters survive when every row has expired.
 - An expired `id` row counts as "not exists".
 - Never set `USING TIMESTAMP`: conditional batches do not allow it, and Paxos already gives later writes later timestamps.
-- Never mix in an unconditional write to this table: its timestamp would come from another clock.
+- Never mix in an unconditional write to this table: its timestamp would come from another clock. Plain writes have tables of their own (1.3).
 - The driver must not retry or speculatively repeat these batches. Chat handles unknown results itself ([LLD section 4.5](../LLD.md#45-unknown-results)).
 
 **Claim**, before the first write of a master to a user:
@@ -95,6 +98,53 @@ CREATE TABLE chat.task_hints (
 ```
 
 Plain writes at `LOCAL_QUORUM`. A hint is written **before** the batch that adds the first task. A master deletes hints only with its own epoch or lower. A hint without tasks is harmless.
+
+### 1.3 `user_receipts`, `finished_tasks`, `receipt_progress`
+
+A conditional batch costs four round trips between the replicas, a plain write one. These tables take what is safe without a condition. They are used only with the settings `CHAT_SPLIT_*`, which are off by default.
+
+```sql
+CREATE TABLE chat.user_receipts (     -- ticks for the user who wrote the messages
+  user_id uuid, seq bigint, body blob,       -- LogEntry
+  PRIMARY KEY ((user_id), seq));
+CREATE TABLE chat.finished_tasks (    -- all tasks of this kind up to this seq are finished
+  user_id uuid, work text, up_to bigint,     -- 'copy' | 'receipts' | 'media_link' | 'push'
+  PRIMARY KEY ((user_id), work));
+CREATE TABLE chat.receipt_progress (  -- the device has everything up to this seq
+  user_id uuid, device_id text, up_to bigint,
+  PRIMARY KEY ((user_id), device_id));
+```
+
+| Table | Timestamp of a write | TTL | Rows of a user |
+|---|---|---|---|
+| `user_receipts` | the `seq` | 30 days | one for each tick that a device has not confirmed; deleted by range |
+| `finished_tasks` | the `up_to` | none | at most 4 |
+| `receipt_progress` | the `up_to` | 60 days, longer than the ticks | one for each device |
+
+All writes for a user at one moment go into one `UNLOGGED` batch. The tables have the same partition key, so for Cassandra this is one write. `LOCAL_QUORUM`.
+
+```sql
+BEGIN UNLOGGED BATCH
+  INSERT INTO chat.user_receipts (user_id, seq, body) VALUES (:u, :seq, :b) USING TTL 2592000 AND TIMESTAMP :seq;
+  INSERT INTO chat.finished_tasks (user_id, work, up_to) VALUES (:u, :work, :n) USING TIMESTAMP :n;
+  INSERT INTO chat.receipt_progress (user_id, device_id, up_to) VALUES (:u, :d, :n) USING TTL 5184000 AND TIMESTAMP :n;
+  DELETE FROM chat.user_receipts USING TIMESTAMP :n WHERE user_id = :u AND seq <= :n;
+APPLY BATCH;
+```
+
+Rules:
+
+- **The database does not refuse an old master here.** So only facts that stay true go in: a tick never changes, and the other numbers only grow. The timestamp is the number itself, so the highest number stays, in whatever order the writes arrive.
+- **Numbers for ticks.** Each conditional batch keeps `log_seq` 500 to 1,000 ahead. A plain tick takes one of these numbers. A new master starts above `log_seq`, so it never gives out a number twice.
+- **After ticks are saved, and before the caller gets its answer, the master asks ZooKeeper whether it still is the master.** The question begins after the write was confirmed. It is a transaction that checks the version of `/chat/epoch`. A new master first takes a number there, then claims the user, then reads. So if nobody had taken one for this shard, the next master finds the ticks. If somebody had, or if ZooKeeper does not answer, the caller gets an error, this master reads the log again, and Kafka's consumer gives the ticks to whoever is the master then. A device can get such ticks twice, with one `entry_id`. All ticks that wait share one question, and a shard asks at most every 20 ms.
+- **These tables are read after the claim**, at the same time as `user_log`. A server that was a slave reads them too: its copy of the log does not have what plain writes have saved.
+- **A master does not claim a user of another shard.** After a change of the ring, actors of users that have moved still run for a moment, and their shard has a new number already. ZooKeeper would confirm that number, although the other shard's master has read the log. Such an actor stops instead. This rule holds with `CHAT_SPLIT_RECEIPTS` or `CHAT_FIX_CONFIRM_SKIPS`.
+- **Plain writes run beside conditional batches, one at a time for each user.** Until a tick has its result, no device gets anything with its number or a higher one: an ack would confirm the tick, too. A conditional batch that is saved meanwhile takes the ticks along with new numbers. Then they exist twice with one `entry_id`, and the app skips the second one. After a conditional batch with an unknown result, the log is read again only when the plain write has its result.
+- **A task counts as finished only if all earlier ones of its kind are.** The number would name them too. The rows go away with the user's next conditional batch. They have the text of messages, so if there is none within 5 minutes, or if the actor stops because it is idle, they get a batch of their own. When the server stops, the next master does it. The user's hint stays until then.
+- **After a conditional batch whose result is not known, the next batch is written even if it is empty.** It keeps the unknown one out, or collides with it. Without plain writes the batch that deletes finished tasks did this by the way.
+- Never write or delete here with a normal timestamp: it would hide everything that the service writes afterwards. Only the deletion of an account does this, on purpose.
+
+**Switching on:** run the migration, then `CHAT_SPLIT_READ=true` on every Chat server, and only when all of them read the tables the other three. **Switching off:** the other three first. `CHAT_SPLIT_READ` stays on until `user_receipts` is empty, at most 30 days later, and until no row of a finished task is left, about 6 minutes later. Without it nobody gets the ticks that wait, and the finished tasks are sent again. The service does not check this. Only then may an older version run again.
 
 ---
 

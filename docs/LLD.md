@@ -289,7 +289,7 @@ If entries stay unconfirmed for 30 seconds on a connected device, they are sent 
 
 | Device | Cursor starts at | Why |
 |---|---|---|
-| Website | The current `log_seq` | Older chats come from the phone |
+| Website | The current `delivered_seq` | Older chats come from the phone. It also gets what no device has confirmed yet: otherwise its first ack would give those messages a false double tick |
 | Phone, with a previous phone | The previous phone's cursor | Everything the old phone had not confirmed goes to the new one |
 | First phone | 0 | |
 
