@@ -18,6 +18,7 @@ import (
 // all rows of the user.
 type Batch struct {
 	FromRev, ToRev     int64
+	FromLogSeq         int64 // only with the journal: LogSeq must still be this; 0: no condition
 	Static             Static
 	At                 time.Time
 	Puts               []Row
@@ -27,6 +28,8 @@ type Batch struct {
 	s         *State
 	put       map[RowKey]proto.Message // the rows of Puts, for the plans that follow
 	lastSeq   int64                    // the highest that was given out
+	prev      int64                    // the last real entry; only with the journal
+	opened    openWork                 // how much more there is with this batch
 	taskSeq   int64                    // seq that the last task got
 	taskCount int                      // tasks with this seq
 	deleted   map[string]bool          // tasks in Deletes
@@ -41,6 +44,9 @@ func (s *State) NewBatch(now time.Time) *Batch {
 	b := &Batch{FromRev: s.Rev, ToRev: s.Rev + 1, Static: s.Static, At: now, s: s, lastSeq: s.lastSeq,
 		put: map[RowKey]proto.Message{}, deleted: map[string]bool{}}
 	b.Static.Rev = b.ToRev
+	if s.journaled() {
+		b.prev, b.FromLogSeq = s.journal.top, s.LogSeq
+	}
 	return b
 }
 
@@ -91,7 +97,9 @@ func (b *Batch) Seal() {
 	if b.Static.Deleted {
 		return
 	}
-	if lowest, ok := lowestCursor(b.devices()); ok && lowest > b.s.deletedTo {
+	if b.s.journaled() {
+		b.sealJournal()
+	} else if lowest, ok := lowestCursor(b.devices()); ok && lowest > b.s.deletedTo {
 		b.DeleteMessagesUpTo = lowest
 	}
 	if b.s.limits.Split.Receipts && !b.Empty() && b.Static.LogSeq-b.lastSeq < reserve/2 {
@@ -112,6 +120,9 @@ func (b *Batch) add(r Row) {
 
 // id returns the record of a message id. NeedError: it is not in memory.
 func (b *Batch) id(id string) (*chatv1.IdRow, error) {
+	if row := b.s.journal.due[id]; row != nil {
+		return row, nil
+	}
 	row, err := b.lookup(RowKey{KindID, id}, b.s.ids)
 	found, _ := row.(*chatv1.IdRow)
 	return found, err
@@ -172,12 +183,20 @@ func (b *Batch) otherDevice(than string, phoneOnly bool) bool {
 // phone it is the highest number there is.
 func (b *Batch) phoneCursor() int64 {
 	lowest := int64(math.MaxInt64)
-	for _, d := range b.devices() {
+	for id, d := range b.devices() {
 		if d.State != removed && isPhone(d) {
-			lowest = min(lowest, d.AckedSeq)
+			lowest = min(lowest, b.cursor(id, d))
 		}
 	}
 	return lowest
+}
+
+// cursor is what a device has confirmed. With the journal, that is not in its row.
+func (b *Batch) cursor(id string, d *chatv1.DeviceRow) int64 {
+	if b.s.journaled() {
+		return b.s.cursor(id, d)
+	}
+	return d.GetAckedSeq()
 }
 
 func (b *Batch) nextSeq() int64 {
@@ -199,6 +218,9 @@ func (b *Batch) putID(id string, row *chatv1.IdRow) {
 // putEntry gives the entry its seq and adds it.
 func (b *Batch) putEntry(e *chatv1.LogEntry) int64 {
 	e.Seq = b.nextSeq()
+	if b.s.journaled() {
+		e.PrevSeq, b.prev = proto.Int64(b.prev), e.Seq
+	}
 	b.add(Row{RowKey: RowKey{KindMessage, SeqKey(e.Seq)}, Body: e, TTL: messageTTL})
 	return e.Seq
 }
@@ -214,7 +236,21 @@ func (b *Batch) tasksWaiting() int {
 	return n
 }
 
-func (b *Batch) busy() bool { return b.tasksWaiting() >= b.s.limits.MaxTasks }
+// busy reports whether nothing may be added that makes a task for this user's phone.
+func (b *Batch) busy() bool {
+	if b.s.journaled() {
+		return b.busyWith(false)
+	}
+	return b.tasksWaiting() >= b.s.limits.MaxTasks
+}
+
+// busyForOthers reports whether nothing may be added that others must get.
+func (b *Batch) busyForOthers() bool {
+	if b.s.journaled() {
+		return b.busyWith(true)
+	}
+	return b.busy()
+}
 
 // addTask adds work. build gets the metadata of the event, whose id is always
 // the same for one task.
@@ -233,6 +269,7 @@ func (b *Batch) addTask(trace map[string]string, build func(*commonv1.EventMeta)
 		OccurredAtMs: b.At.UnixMilli(),
 	})
 	t.Trace = trace
+	b.opened.add(t, 1)
 	b.add(Row{RowKey: RowKey{KindTask, key}, Body: t})
 }
 
@@ -252,12 +289,14 @@ func (b *Batch) tasks(f func(key string, t *chatv1.TaskRow)) {
 
 func (b *Batch) dropTask(key string) {
 	row := RowKey{KindTask, key}
-	if b.put[row] != nil {
+	if t, ok := b.put[row].(*chatv1.TaskRow); ok {
+		b.opened.add(t, -1)
 		delete(b.put, row)
 		b.Puts = slices.DeleteFunc(b.Puts, func(r Row) bool { return r.RowKey == row })
 		return
 	}
-	if b.s.tasks[key] != nil && !b.deleted[key] {
+	if t := b.s.tasks[key]; t != nil && !b.deleted[key] {
+		b.opened.add(t, -1)
 		b.deleted[key] = true
 		b.Deletes = append(b.Deletes, row)
 		if !b.s.finished[key] {

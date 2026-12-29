@@ -17,13 +17,16 @@ var (
 	ErrConflict = errors.New("the log has changed")
 	// ErrUnknown means that the write may have happened, or may still happen.
 	ErrUnknown = errors.New("the result of the write is not known")
+	// ErrExpired means that an entry must not be saved any more; see
+	// userlog.EntryTTL.
+	ErrExpired = errors.New("the time of the entry is over")
 )
 
 // LogStore is the table user_log.
 type LogStore interface {
 	// Claim makes the master with this number the owner of the user and returns
 	// the static columns. ErrNewerMaster: someone else is, and nothing changed.
-	Claim(ctx context.Context, u userlog.UserID, epoch int64) (userlog.Static, error)
+	Claim(ctx context.Context, u userlog.UserID, epoch int64, o ClaimOptions) (userlog.Claimed, error)
 	// Load reads devices, tasks and the newest messages. Call it after Claim.
 	Load(ctx context.Context, u userlog.UserID) (userlog.Loaded, error)
 	// Row reads one row; nil if it does not exist.
@@ -35,14 +38,30 @@ type LogStore interface {
 	Write(ctx context.Context, u userlog.UserID, epoch int64, b *userlog.Batch) error
 }
 
+// ClaimOptions say what a claim changes beside the owner, in the same step. With
+// the zero value nothing.
+type ClaimOptions struct {
+	// Reserve raises LogSeq by this much, also if the user has this owner already.
+	// The numbers are new only if this very claim is known to be saved: then
+	// LastSeq is the old LogSeq, and otherwise the new one.
+	Reserve int64
+}
+
 // PlainStore has the tables that are written without a condition. A write that
-// comes late or twice changes nothing newer there.
+// comes late or twice changes nothing newer there. Each delete also covers what
+// comes later: no seq and no key is used twice.
 type PlainStore interface {
 	// LoadPlain reads what the user has in them. Call it after Claim.
 	LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainRows, error)
-	// Ticks reads ticks with after < seq <= upTo, in order.
-	Ticks(ctx context.Context, u userlog.UserID, after, upTo int64, limit int) ([]*chatv1.LogEntry, error)
-	// WritePlain saves w. After an error it can still be saved, now or later.
+	// Entries reads entries with after < seq <= upTo, in order. Fewer than limit
+	// means that there are no more. Some can be left over from failed writes; see
+	// userlog.Judge.
+	Entries(ctx context.Context, u userlog.UserID, after, upTo int64, limit int) ([]*chatv1.LogEntry, error)
+	// IDs looks for entries with these ids in both tables that have them, entry_ids
+	// and user_log. An id without a row is not in the map.
+	IDs(ctx context.Context, u userlog.UserID, ids []string) (map[string]*chatv1.IdRow, error)
+	// WritePlain saves w as a whole. After an error it can still be saved, now or
+	// later. ErrExpired: it has an entry whose time is over, and nothing is saved.
 	WritePlain(ctx context.Context, u userlog.UserID, w userlog.PlainWrite) error
 	// DropPlain deletes everything of a deleted account, also what comes later.
 	DropPlain(ctx context.Context, u userlog.UserID) error
@@ -82,10 +101,32 @@ type RouteSource interface {
 	Routes(ctx context.Context, u userlog.UserID) (map[userlog.DeviceID]Route, error)
 }
 
-// TaskSender sends tasks to Kafka in order. It returns the keys of those that
-// Kafka has confirmed, also together with an error.
+// Place is where Kafka has a record.
+type Place struct {
+	Topic     string
+	Partition int32
+	Offset    int64
+}
+
+// TaskSender does the tasks, or passes them on.
 type TaskSender interface {
-	Send(ctx context.Context, u userlog.UserID, tasks []userlog.Task) (done []string, err error)
+	// Send gives tasks to Kafka in order. It returns the places of those that
+	// Kafka has confirmed, by key, also together with an error.
+	Send(ctx context.Context, u userlog.UserID, tasks []userlog.Task) (taken map[string]Place, err error)
+	// Give tries once to bring a copy or ticks to the logs of t.Left, without
+	// Kafka. nil means everybody. It returns who is still without. It can wait for
+	// long before it begins, if there is much to do, so ctx should have no time limit.
+	Give(ctx context.Context, u userlog.UserID, t userlog.Task) (left []string, err error)
+	// Passed reports whether the workers have read past a record. known is false if
+	// Kafka does not say. It never blocks.
+	Passed(p Place) (passed, known bool)
+}
+
+// Report says what became of the task with an event id: these users are still
+// without it, or nobody.
+type Report struct {
+	EventID string
+	Left    []string
 }
 
 // DeviceLister asks the User service for the devices of a user.

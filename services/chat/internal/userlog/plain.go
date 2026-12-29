@@ -18,6 +18,7 @@ type Split struct {
 	Receipts bool // ticks for the owner of the log
 	Tasks    bool // tasks that Kafka has
 	Progress bool // ticks that a device has confirmed
+	Journal  bool // everything but what a user sends: one conditional batch for each message
 }
 
 // reserve is how many numbers a batch sets aside for ticks. A number may only
@@ -31,9 +32,14 @@ const (
 	TickTTL = messageTTL
 	// ProgressTTL is longer than TickTTL: the number must outlive the ticks.
 	ProgressTTL = 60 * 24 * time.Hour
+	// IDTTL is that of rows in entry_ids, the same as in user_log.
+	IDTTL = idTTL
+	// DeleteAhead is how far the timestamp of a delete without a condition is ahead
+	// of the clock, so that it also covers what an old master writes later.
+	DeleteAhead = 24 * time.Hour
 )
 
-// Work is a kind of task.
+// Work is a kind of task, or something else that is finished up to a number.
 type Work string
 
 const (
@@ -41,6 +47,15 @@ const (
 	WorkReceipts  Work = "receipts"
 	WorkMediaLink Work = "media_link"
 	WorkPush      Work = "push"
+
+	// WorkDelivered: the senders of all entries up to this seq have their double
+	// ticks, or a saved task has them.
+	WorkDelivered Work = "delivered"
+	// WorkIDs: all plain entries up to this seq have a row in entry_ids, and none
+	// of a failed write is left.
+	WorkIDs Work = "ids"
+	// WorkReal: the entry with this seq is real, and all masters know it.
+	WorkReal Work = "real"
 )
 
 func workOf(t *chatv1.TaskRow) Work {
@@ -69,24 +84,46 @@ func taskSeq(key string) int64 {
 
 // PlainWrite is a change that is saved without a condition.
 type PlainWrite struct {
-	Receipts         []*chatv1.LogEntry // new ticks, with their seq
-	Finished         map[Work]int64     // all tasks of this kind up to this seq are finished
-	Confirmed        map[string]int64   // this device has everything up to this seq
-	DeleteReceiptsTo int64              // no device waits for ticks up to here; 0: none
+	Entries   []*chatv1.LogEntry // new, with their seq
+	Tasks     []PlainTask
+	IDs       []IDRow          // of entries that are settled
+	Finished  map[Work]int64   // everything of this kind up to this number is finished
+	Confirmed map[string]int64 // this device has everything up to this seq
+
+	Burnt            []Gap  // their rows in user_entries go
+	DeleteEntriesTo  int64  // rows of user_entries that no device waits for; 0: none
+	DeleteTasksTo    string // rows of plain_tasks, with this key; empty: none
+	DeleteMessagesTo int64  // msg rows of user_log; 0: none
+	DeleteLogTasksTo string // task rows of user_log, with this key; empty: none
+}
+
+// PlainTask is a task that a plain write saves. Keys are those of user_log.
+type PlainTask struct {
+	Key string
+	Row *chatv1.TaskRow
+}
+
+// IDRow says where the entry with an id is.
+type IDRow struct {
+	ID  string
+	Row *chatv1.IdRow
 }
 
 // Empty reports whether there is nothing to save.
 func (w PlainWrite) Empty() bool {
-	return len(w.Receipts) == 0 && len(w.Finished) == 0 && len(w.Confirmed) == 0 && w.DeleteReceiptsTo == 0
+	return len(w.Entries)+len(w.Tasks)+len(w.IDs)+len(w.Finished)+len(w.Confirmed)+len(w.Burnt) == 0 &&
+		w.DeleteEntriesTo == 0 && w.DeleteTasksTo == "" && w.DeleteMessagesTo == 0 && w.DeleteLogTasksTo == ""
 }
 
-// PlainRows is what the tables of plain writes have for a user. Receipts are the
-// newest ones in order, and all of those above ReceiptsFrom.
+// PlainRows is what the tables of plain writes have for a user. Entries are the
+// newest ones in order, and all of those above EntriesFrom. All rows above
+// Finished[WorkIDs] are always there: only Judge can tell which of them count.
 type PlainRows struct {
-	Receipts     []Message
-	ReceiptsFrom int64
-	Finished     map[Work]int64
-	Confirmed    map[string]int64
+	Entries     []Message
+	EntriesFrom int64
+	Tasks       map[string]*chatv1.TaskRow // by key, finished ones too
+	Finished    map[Work]int64
+	Confirmed   map[string]int64
 }
 
 // LastSeq is the highest seq that was given out, or that must count as such.
@@ -96,6 +133,12 @@ func (s *State) LastSeq() int64 { return s.lastSeq }
 // on may still be on their way to the database. A device must not get anything
 // above it: with its ack it would also confirm ticks that it never got.
 func (s *State) Settled() int64 {
+	if s.journal.unsure {
+		return s.journal.sureTo
+	}
+	if s.journaled() {
+		return s.journal.top
+	}
 	if s.open > 0 {
 		return s.open - 1
 	}
@@ -132,16 +175,23 @@ func (s *State) Confirmed() Acks {
 // number again when it connects. So this needs no batch of its own.
 func (s *State) OnlyTicks(id DeviceID, seq int64) bool {
 	d := s.devices[id.String()]
-	if d == nil || d.State == removed || seq <= d.AckedSeq {
+	from := d.GetAckedSeq()
+	if s.journaled() {
+		from = s.Cursor(id)
+	}
+	if d == nil || d.State == removed || seq <= from {
 		return true
 	}
-	if d.AckedSeq < s.tailFrom {
+	if from < s.tailFrom {
 		return false // nobody knows without reading
 	}
-	first, _ := s.find(d.AckedSeq + 1)
+	first, _ := s.find(from + 1)
 	for _, it := range s.tail[first:] {
 		if it.entry.Seq > seq {
 			break
+		}
+		if m := it.entry.GetMessage(); s.journaled() && it.entry.GetMissedCall() == nil && (m == nil || m.SenderId == s.owner.String()) {
+			continue // it causes no tick and has no notification, like ticks
 		}
 		if it.entry.GetReceipts() == nil {
 			return false
@@ -161,12 +211,12 @@ func (s *State) AddPlain(rows PlainRows, now time.Time) {
 	}
 	s.markFinished()
 
-	s.ticksDeleted, s.ticksLeft = 0, rows.ReceiptsFrom
-	from := max(s.tailFrom, rows.ReceiptsFrom)
+	s.ticksDeleted, s.ticksLeft = 0, rows.EntriesFrom
+	from := max(s.tailFrom, rows.EntriesFrom)
 	n, _ := s.find(from + 1)
 	s.dropTail(n, from)
 	lowest, _ := s.lowestConfirmed(nil)
-	for _, m := range rows.Receipts {
+	for _, m := range rows.Entries {
 		if m.Entry.Seq <= max(lowest, from) {
 			s.ticksLeft = max(s.ticksLeft, m.Entry.Seq)
 			continue
@@ -202,10 +252,10 @@ func (s *State) PlanPlain(ticks []*chatv1.LogEntry, acks Acks, done map[string]b
 	}
 	for _, e := range ticks {
 		s.lastSeq++
-		w.Receipts = append(w.Receipts, &chatv1.LogEntry{Seq: s.lastSeq, EntryId: e.EntryId, Body: e.Body})
+		w.Entries = append(w.Entries, &chatv1.LogEntry{Seq: s.lastSeq, EntryId: e.EntryId, Body: e.Body})
 	}
 	if len(ticks) > 0 {
-		s.open = w.Receipts[0].Seq
+		s.open = w.Entries[0].Seq
 	}
 	if s.limits.Split.Tasks {
 		w.Finished = s.newlyFinished(done)
@@ -225,7 +275,7 @@ func (s *State) PlanPlain(ticks []*chatv1.LogEntry, acks Acks, done map[string]b
 		}
 	}
 	if lowest, ok := s.lowestConfirmed(w.Confirmed); ok && s.canDeleteTicks(lowest) {
-		w.DeleteReceiptsTo = lowest
+		w.DeleteEntriesTo = lowest
 	}
 	return w
 }
@@ -289,7 +339,7 @@ func (s *State) ApplyPlain(w PlainWrite, now time.Time) {
 	if s.Deleted {
 		return // the account is gone, and with it what was written
 	}
-	for _, e := range w.Receipts {
+	for _, e := range w.Entries {
 		if e.Seq <= s.tailFrom { // so many messages came meanwhile
 			s.ticksLeft = max(s.ticksLeft, e.Seq)
 			continue
@@ -307,7 +357,7 @@ func (s *State) ApplyPlain(w PlainWrite, now time.Time) {
 	for device, seq := range w.Confirmed {
 		s.confirmed[device] = seq
 	}
-	if upTo := w.DeleteReceiptsTo; upTo > 0 {
+	if upTo := w.DeleteEntriesTo; upTo > 0 {
 		s.ticksDeleted = upTo
 		s.tail = slices.DeleteFunc(s.tail, func(it tailItem) bool {
 			gone := it.plain && it.entry.Seq <= upTo
@@ -323,8 +373,8 @@ func (s *State) ApplyPlain(w PlainWrite, now time.Time) {
 // any more. Its ticks get new numbers when they come again. The old ones are
 // deleted with the others.
 func (s *State) PlainFailed(w PlainWrite) {
-	if n := len(w.Receipts); n > 0 {
-		s.ticksLeft = max(s.ticksLeft, w.Receipts[n-1].Seq)
+	if n := len(w.Entries); n > 0 {
+		s.ticksLeft = max(s.ticksLeft, w.Entries[n-1].Seq)
 		s.open = 0
 	}
 }

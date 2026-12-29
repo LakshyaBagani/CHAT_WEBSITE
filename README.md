@@ -28,6 +28,8 @@ The clients are in [apps](apps): the [website](apps/web), the [phone app](apps/m
 - Each master has a number. Cassandra refuses writes with an old number, so a server that was paused and comes back cannot overwrite anything.
 - The app may send a message again at any time: its id makes sure it is stored once.
 
+**Fewer heavy writes.** A write that Cassandra checks like this is slow, and a message to a group of 100 needed about 300 of them. With the [journal](docs/lld/journal.md) (`CHAT_JOURNAL=true`) it needs one; copies, acks and ticks are plain writes, and the master asks ZooKeeper whether it was replaced. The [report](CASSANDRA_WRITE_OPTIMIZATION_REPORT.md) compares three ways.
+
 The [low-level design](docs/LLD.md) explains each case.
 
 ## Run it
@@ -59,7 +61,7 @@ The [load test](test/load/README.md) plays from 2 to more than 100,000 users, fi
 
 - [Clients](apps/README.md): the website and the phone app
 - [High-level design](docs/HLD.md): requirements, scale and decisions
-- [Low-level design](docs/LLD.md), and one page for [each service](docs/lld)
+- [Low-level design](docs/LLD.md), one page for [each service](docs/lld), and [the journal](docs/lld/journal.md) of Chat
 - Contracts: [HTTP](docs/contracts/http-api.md), [WebSocket](docs/contracts/websocket.md), [events](docs/contracts/events.md), [Redis](docs/contracts/redis.md), [storage](docs/contracts/storage.md)
 
 ## Status

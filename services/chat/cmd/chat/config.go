@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ackbatch"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/config"
@@ -21,6 +24,16 @@ type cassandraSettings struct {
 type zooKeeperSettings struct {
 	Servers []string      `env:"ZOOKEEPER_SERVERS"`
 	Timeout time.Duration `env:"ZK_SESSION_TIMEOUT" default:"10s"`
+}
+
+// ackBatchSettings are for the acks of all shards of this process together. They
+// work only with the journal, which saves acks by plain writes.
+type ackBatchSettings struct {
+	On     bool          `env:"CHAT_ACK_BATCH" default:"false"`
+	Count  int           `env:"CHAT_ACK_BATCH_COUNT" default:"512"`
+	Delay  time.Duration `env:"CHAT_ACK_BATCH_DELAY" default:"200ms"`
+	Bytes  int64         `env:"CHAT_ACK_BATCH_BYTES" default:"67108864"`
+	Writes int           `env:"CHAT_ACK_BATCH_WRITES" default:"64"`
 }
 
 type settings struct {
@@ -51,8 +64,9 @@ type settings struct {
 
 	BalanceAfter time.Duration `env:"CHAT_BALANCE_AFTER" default:"30s"`
 
-	Split splitSettings
-	Fixes fixSettings
+	Split    splitSettings
+	AckBatch ackBatchSettings
+	Fixes    fixSettings
 }
 
 // fixSettings turn on rules that correct wrong ticks. docs/lld/chat.md says which
@@ -73,6 +87,57 @@ type splitSettings struct {
 	Receipts bool `env:"CHAT_SPLIT_RECEIPTS" default:"false"`
 	Tasks    bool `env:"CHAT_SPLIT_TASKS" default:"false"`
 	Progress bool `env:"CHAT_SPLIT_PROGRESS" default:"false"`
+	// Journal saves everything but what a user sends with plain writes. It turns
+	// on what it needs, see loadSettings.
+	Journal bool `env:"CHAT_JOURNAL" default:"false"`
+}
+
+// journalNeeds are the settings without which the journal would be wrong.
+var journalNeeds = []struct {
+	name string
+	on   func(*settings) bool
+}{
+	{"CHAT_SPLIT_READ", func(s *settings) bool { return s.Split.Read }},
+	{"CHAT_SPLIT_RECEIPTS", func(s *settings) bool { return s.Split.Receipts }},
+	{"CHAT_SPLIT_TASKS", func(s *settings) bool { return s.Split.Tasks }},
+	{"CHAT_SPLIT_PROGRESS", func(s *settings) bool { return s.Split.Progress }},
+	{"CHAT_FIX_TICK_IDS", func(s *settings) bool { return s.Fixes.TickIDs }},
+	{"CHAT_FIX_LINKED_WEBSITE", func(s *settings) bool { return s.Fixes.LinkedWebsite }},
+	{"CHAT_FIX_CONFIRM_SKIPS", func(s *settings) bool { return s.Fixes.ConfirmSkips }},
+	{"CHAT_FIX_COPY_ORDER", func(s *settings) bool { return s.Fixes.CopyOrder }},
+}
+
+// loadSettings reads and checks the settings. With the journal, what it needs is
+// on unless it is set to false, which check refuses.
+func loadSettings(lookup func(string) (string, bool)) (settings, error) {
+	defaults := map[string]string{}
+	text, _ := lookup("CHAT_JOURNAL")
+	if on, err := strconv.ParseBool(text); err == nil && on {
+		defaults["CHAT_FANOUT_CALLS"] = "256"       // most copies are plain writes, which wait more than they work
+		defaults["CHAT_FIX_BLOCKED_TICKS"] = "true" // not needed, but no tick is false with it
+		for _, need := range journalNeeds {
+			defaults[need.name] = "true"
+		}
+	}
+	var s settings
+	err := config.LoadFrom(func(name string) (string, bool) {
+		if text, ok := lookup(name); text != "" {
+			return text, ok
+		}
+		text, ok := defaults[name]
+		return text, ok
+	}, &s)
+	if err != nil {
+		return settings{}, err
+	}
+	if err := s.check(); err != nil {
+		return settings{}, fmt.Errorf("config:\n%w", err)
+	}
+	return s, nil
+}
+
+func (s splitSettings) actors() userlog.Split {
+	return userlog.Split{Read: s.Read, Receipts: s.Receipts, Tasks: s.Tasks, Progress: s.Progress, Journal: s.Journal}
 }
 
 func (s *settings) check() error {
@@ -92,6 +157,10 @@ func (s *settings) check() error {
 		{"CHAT_MAX_TASKS_PER_USER", s.MaxTasks > 0},
 		{"CHAT_SWEEP_EVERY", s.SweepEvery > 0},
 		{"ZK_SESSION_TIMEOUT", s.ZooKeeper.Timeout > 0},
+		{"CHAT_ACK_BATCH_COUNT", s.AckBatch.Count > 0},
+		{"CHAT_ACK_BATCH_DELAY", s.AckBatch.Delay > 0},
+		{"CHAT_ACK_BATCH_BYTES", s.AckBatch.Bytes > 0},
+		{"CHAT_ACK_BATCH_WRITES", s.AckBatch.Writes > 0},
 	} {
 		if !c.ok {
 			problems = append(problems, fmt.Errorf("%s: must be more than 0", c.name))
@@ -102,6 +171,32 @@ func (s *settings) check() error {
 	}
 	if s.Split != (splitSettings{}) && !s.Split.Read {
 		problems = append(problems, errors.New("CHAT_SPLIT_READ: must be on with any other CHAT_SPLIT setting"))
+	}
+	if s.Split.Journal {
+		var off []string
+		for _, need := range journalNeeds {
+			if !need.on(s) {
+				off = append(off, need.name)
+			}
+		}
+		if len(off) > 0 {
+			problems = append(problems, fmt.Errorf("CHAT_JOURNAL: needs %s, which must not be false", strings.Join(off, ", ")))
+		}
+		if s.Fixes.ExpiredTicks {
+			problems = append(problems, errors.New("CHAT_JOURNAL: does not work with CHAT_FIX_EXPIRED_TICKS"))
+		}
+	}
+	if s.AckBatch.On {
+		if !s.Split.Journal {
+			problems = append(problems, errors.New("CHAT_ACK_BATCH: works only with CHAT_JOURNAL"))
+		}
+		if s.AckBatch.Bytes < ackbatch.MinBytes || s.AckBatch.Bytes > ackbatch.MaxBytes {
+			problems = append(problems, fmt.Errorf("CHAT_ACK_BATCH_BYTES: must be from %d to %d", ackbatch.MinBytes, ackbatch.MaxBytes))
+		}
+		// Messages and reads need calls too, also while many acks are saved.
+		if s.AckBatch.Writes >= s.CassandraCalls {
+			problems = append(problems, errors.New("CHAT_ACK_BATCH_WRITES: must be less than CHAT_CASSANDRA_CALLS"))
+		}
 	}
 	sorted := slices.Sorted(slices.Values(s.Shards))
 	if len(slices.Compact(sorted)) != len(s.Shards) || slices.Contains(s.Shards, "") {
@@ -120,8 +215,12 @@ func shardIDs(names []string) []shardroute.ShardID {
 	return ids
 }
 
+func (s *ackBatchSettings) config() ackbatch.Config {
+	return ackbatch.Config{Acks: s.Count, Delay: s.Delay, Bytes: s.Bytes, Writes: s.Writes}
+}
+
 func (s *settings) actors() actor.Config {
 	return actor.Config{Inbox: s.Inbox, Idle: s.Idle, FlushDelay: s.FlushDelay,
-		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: userlog.Split(s.Split),
+		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: s.Split.actors(),
 			Fixes: userlog.Fixes(s.Fixes)}}
 }

@@ -54,6 +54,8 @@ type State struct {
 
 	ids   *recent // *chatv1.IdRow, or nil: known not to exist
 	lasts *recent // *chatv1.LastRow, or nil
+
+	journal journal
 }
 
 type tailItem struct {
@@ -87,7 +89,8 @@ type Fixes struct {
 	// not at the end of the log.
 	LinkedWebsite bool
 	// CopyOrder: a member's log takes a group message only after the one that the
-	// sender had sent before it.
+	// sender had sent before it. The same goes for a copy of a direct message in
+	// the sender's own log.
 	CopyOrder bool
 	// ConfirmSkips: an answer that saves nothing, because something is not there,
 	// waits until ZooKeeper has confirmed that this server is still the master.
@@ -148,20 +151,27 @@ func (s *State) clear() {
 	s.finished, s.finishedTo, s.confirmed = map[string]bool{}, map[Work]int64{}, map[string]int64{}
 	s.ticksDeleted, s.ticksLeft, s.open = 0, 0, 0
 	s.ids, s.lasts = newRecent(maxIDs), newRecent(maxLasts)
+	if s.journaled() {
+		s.startJournal(s.journal.since)
+	}
 }
 
 // Bytes is roughly the memory that the state takes.
 func (s *State) Bytes() int {
-	return 1024 + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
+	j := &s.journal
+	return 1024 + j.rounds.bytes() + (len(j.gaps)+len(j.oldGaps)+2*len(j.dueIDs)+len(j.done)+len(j.untold))*rowOverhead + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
 }
 
 // Apply changes the state after the batch was saved. It must be given each batch
 // exactly once, in the order of the revisions.
 func (s *State) Apply(b *Batch) {
+	if s.journaled() {
+		s.Prove() // a batch is refused if there is another master
+	}
 	s.Static, s.lastSeq = b.Static, b.lastSeq
 	if b.Static.Deleted {
 		s.clear()
-		s.tailFrom, s.deletedTo = b.Static.LogSeq, b.Static.LogSeq
+		s.tailFrom, s.deletedTo, s.journal.top = b.Static.LogSeq, b.Static.LogSeq, b.lastSeq
 		return
 	}
 	for _, r := range b.Puts {
@@ -171,19 +181,27 @@ func (s *State) Apply(b *Batch) {
 		case *chatv1.HiddenRow:
 			s.hidden[r.Sort] = body
 		case *chatv1.IdRow:
-			s.ids.put(r.Sort, body)
+			s.putID(r.Sort, body, b.At)
 		case *chatv1.LastRow:
 			s.lasts.put(r.Sort, body)
 		case *chatv1.LogEntry:
 			s.appendTail(newTailItem(body, b.At.Add(messageTTL), b.At))
+			s.journal.top, s.journal.batchTop, s.journal.unsure = max(s.journal.top, body.Seq), body.Seq, false
 		case *chatv1.TaskRow:
 			s.putTask(r.Sort, body)
 		}
 	}
 	for _, key := range b.Deletes {
-		s.deleteTask(key.Sort)
+		if s.journaled() {
+			s.taskDeleted(key.Sort)
+		} else {
+			s.deleteTask(key.Sort)
+		}
 	}
-	if b.DeleteMessagesUpTo > 0 {
+	if b.DeleteMessagesUpTo > 0 && s.journaled() {
+		s.journal.toldDeleted = b.DeleteMessagesUpTo
+		s.rowsDeleted(PlainWrite{DeleteMessagesTo: b.DeleteMessagesUpTo})
+	} else if b.DeleteMessagesUpTo > 0 {
 		s.deletedTo = max(s.deletedTo, b.DeleteMessagesUpTo)
 		n, _ := s.find(b.DeleteMessagesUpTo + 1)
 		s.dropTail(n, b.DeleteMessagesUpTo)
@@ -229,6 +247,8 @@ func (s *State) dropTail(n int, upTo int64) {
 		s.tailBytes -= it.size
 		if it.plain {
 			s.ticksLeft = max(s.ticksLeft, it.entry.Seq)
+		} else {
+			s.journal.messageLeft = max(s.journal.messageLeft, it.entry.Seq)
 		}
 	}
 	s.tail = slices.Delete(s.tail, 0, n)
@@ -239,16 +259,19 @@ func (s *State) putTask(key string, t *chatv1.TaskRow) {
 	i, exists := slices.BinarySearch(s.taskKeys, key)
 	if exists {
 		s.taskBytes -= proto.Size(s.tasks[key]) + rowOverhead
+		s.journal.open.add(s.tasks[key], -1)
 	} else {
 		s.taskKeys = slices.Insert(s.taskKeys, i, key)
 	}
 	s.tasks[key] = t
+	s.journal.open.add(t, 1)
 	s.taskBytes += proto.Size(t) + rowOverhead
 }
 
 func (s *State) deleteTask(key string) {
 	if i, exists := slices.BinarySearch(s.taskKeys, key); exists {
 		s.taskBytes -= proto.Size(s.tasks[key]) + rowOverhead
+		s.journal.open.add(s.tasks[key], -1)
 		s.taskKeys = slices.Delete(s.taskKeys, i, i+1)
 		delete(s.tasks, key)
 		delete(s.finished, key)
@@ -259,7 +282,10 @@ func (s *State) deleteTask(key string) {
 func (s *State) Remember(key RowKey, row proto.Message) {
 	switch key.Kind {
 	case KindID:
-		s.ids.put(key.Sort, row)
+		found, _ := row.(*chatv1.IdRow)
+		if known, _ := s.id(key.Sort); known == nil || found != nil { // it can have come while it was read
+			s.putID(key.Sort, found, time.Time{})
+		}
 	case KindLast:
 		s.lasts.put(key.Sort, row)
 	}
@@ -314,17 +340,22 @@ func (s *State) Entries(after int64, limit, bytes int, now time.Time) []Entry {
 			break
 		}
 		if it.expires.After(now) {
-			list = append(list, Entry{it.entry, it.size, it.savedAt})
+			list = append(list, Entry{WithoutPrev(it.entry), it.size, it.savedAt})
 			bytes -= it.size
 		}
 	}
 	return list
 }
 
-// Task is saved work that was not sent yet.
+// Task is saved work that is not finished.
 type Task struct {
 	Key string
 	*chatv1.TaskRow
+
+	// Only with the journal.
+	Report bool     // copies and ticks: the workers tell this server who is left
+	After  string   // a copy goes only to logs that have this message; empty: to all
+	Left   []string // only these users; nil: everybody
 }
 
 // Tasks returns the unfinished tasks in order.
@@ -332,20 +363,49 @@ func (s *State) Tasks() []Task {
 	list := make([]Task, 0, s.TaskCount())
 	for _, key := range s.taskKeys {
 		if !s.finished[key] {
-			list = append(list, Task{key, s.tasks[key]})
+			t := Task{Key: key, TaskRow: s.tasks[key]}
+			t.Report = s.journaled() && (t.GetCopy() != nil || t.GetReceipts() != nil)
+			list = append(list, t)
 		}
+	}
+	if s.journaled() {
+		list = append(list, s.journal.rounds.open()...)
 	}
 	return list
 }
 
+// Oldest returns the first unfinished task, or nil.
+func (s *State) Oldest() *chatv1.TaskRow {
+	for _, key := range s.taskKeys {
+		if !s.finished[key] {
+			return s.tasks[key]
+		}
+	}
+	if rounds := s.journal.rounds.rounds; len(rounds) > 0 {
+		return rounds[0].open[0].TaskRow
+	}
+	return nil
+}
+
 // TaskCount is the number of unfinished tasks.
-func (s *State) TaskCount() int { return len(s.taskKeys) - len(s.finished) }
+func (s *State) TaskCount() int {
+	n := len(s.taskKeys) - len(s.finished)
+	if s.journaled() {
+		n += s.journal.rounds.count()
+	}
+	return n
+}
 
 // FinishedRows is the number of finished tasks that still have a row.
 func (s *State) FinishedRows() int { return len(s.finished) }
 
 // HasTask reports whether a task is still unfinished.
-func (s *State) HasTask(key string) bool { return s.tasks[key] != nil && !s.finished[key] }
+func (s *State) HasTask(key string) bool {
+	if s.journaled() && s.tasks[key] == nil {
+		return slices.ContainsFunc(s.journal.rounds.open(), func(t Task) bool { return t.Key == key })
+	}
+	return s.tasks[key] != nil && !s.finished[key]
+}
 
 // lowestCursor is the seq that all devices have confirmed. Without a device it
 // is false: then messages wait for the next one.
@@ -366,13 +426,14 @@ func isPhone(d *chatv1.DeviceRow) bool { return d.GetKind() == commonv1.DeviceKi
 // recent is a map that forgets what was not used for the longest time.
 type recent struct {
 	max   int
-	order *list.List // of *recentItem, the newest first
+	order *list.List // of *recentItem, the last used first
 	items map[string]*list.Element
 }
 
 type recentItem struct {
 	key string
 	row proto.Message
+	at  time.Time // when it came; only with the journal
 }
 
 func newRecent(limit int) *recent {
@@ -390,18 +451,26 @@ func (r *recent) get(key string) (row proto.Message, known bool) {
 	return e.Value.(*recentItem).row, true
 }
 
-func (r *recent) put(key string, row proto.Message) {
+func (r *recent) put(key string, row proto.Message) { r.putAt(key, row, time.Time{}) }
+
+// putAt also notes when the row came. If it has to forget a row that exists, it
+// returns the time at which that one came.
+func (r *recent) putAt(key string, row proto.Message, at time.Time) (forgotten time.Time, ok bool) {
 	if e := r.items[key]; e != nil {
-		e.Value.(*recentItem).row = row
+		it := e.Value.(*recentItem)
+		it.row, it.at = row, at
 		r.order.MoveToFront(e)
-		return
+		return forgotten, false
 	}
-	r.items[key] = r.order.PushFront(&recentItem{key, row})
-	if len(r.items) > r.max {
-		oldest := r.order.Back()
-		r.order.Remove(oldest)
-		delete(r.items, oldest.Value.(*recentItem).key)
+	r.items[key] = r.order.PushFront(&recentItem{key, row, at})
+	if len(r.items) <= r.max {
+		return forgotten, false
 	}
+	oldest := r.order.Back()
+	r.order.Remove(oldest)
+	it := oldest.Value.(*recentItem)
+	delete(r.items, it.key)
+	return it.at, it.row != nil
 }
 
 // rows returns what exists, the least recently used first.
@@ -425,7 +494,11 @@ func (s *State) Snapshot(now time.Time) *Batch {
 	for _, sender := range sortedKeys(s.hidden) {
 		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindHidden, sender}, Body: s.hidden[sender]})
 	}
-	b.Puts = append(b.Puts, s.ids.rows(KindID)...)
+	for _, r := range s.ids.rows(KindID) {
+		if !s.journal.unsure || r.Body.(*chatv1.IdRow).Seq <= s.journal.sureTo {
+			b.Puts = append(b.Puts, r)
+		}
+	}
 	b.Puts = append(b.Puts, s.lasts.rows(KindLast)...)
 	for _, it := range s.tail {
 		if !it.plain {
@@ -433,7 +506,12 @@ func (s *State) Snapshot(now time.Time) *Batch {
 		}
 	}
 	for _, key := range s.taskKeys {
-		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindTask, key}, Body: s.tasks[key]})
+		if !s.journal.plainTasks[key] {
+			b.Puts = append(b.Puts, Row{RowKey: RowKey{KindTask, key}, Body: s.tasks[key]})
+		}
+	}
+	for _, key := range sortedKeys(s.journal.untold) { // finished, but the row can exist
+		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindTask, key}, Body: &chatv1.TaskRow{}})
 	}
 	return b
 }

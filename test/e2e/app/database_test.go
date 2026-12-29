@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
@@ -111,4 +112,22 @@ func TestChangesInAnyOrder(t *testing.T) {
 	}
 	try(nil, entries)
 	try(nil, append(slices.Clone(entries[:3]), remove))
+}
+
+// After some crashes Chat saves an entry of ticks without any tick in it.
+func TestTicksWithoutATickAreConfirmed(t *testing.T) {
+	db := NewDatabase("bob")
+	var batch struct {
+		Entries []Entry `json:"entries"`
+	}
+	text := `{"entries":[{"seq":7,"entry_id":"e7","receipts":[]}]}`
+	if err := json.Unmarshal([]byte(text), &batch); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second time as after a lost ack
+		db.Save(batch.Entries, start)
+	}
+	if db.savedSeq != 7 || len(db.complaints) != 0 || len(db.ticks) != 0 {
+		t.Errorf("saved up to %d, complaints %q, ticks %v", db.savedSeq, db.complaints, db.ticks)
+	}
 }

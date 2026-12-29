@@ -18,11 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ackbatch"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/cassandra"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/clients"
@@ -83,12 +85,9 @@ func migrate(ctx context.Context) error {
 // serve runs the service until ctx ends or a part fails, and then stops
 // everything in order.
 func serve(ctx context.Context) (err error) {
-	var s settings
-	if err := config.Load(&s); err != nil {
+	s, err := loadSettings(os.LookupEnv)
+	if err != nil {
 		return err
-	}
-	if err := s.check(); err != nil {
-		return fmt.Errorf("config:\n%w", err)
 	}
 	logOptions := logging.Options{Service: s.Service, Instance: s.Instance, Level: s.LogLevel}
 	tel, err := telemetry.New(ctx, telemetry.Options{Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint},
@@ -160,6 +159,13 @@ func serve(ctx context.Context) (err error) {
 	// The service itself.
 	checker := access.NewChecker(cache, users, groups, tel.SetBreaker)
 	budget := actor.NewBudget(s.CacheBytes, m)
+	tasks := events.NewTasks(producer, tel)
+	var acks *ackbatch.Scheduler // one for all shards; nil: each actor decides alone
+	if s.AckBatch.On {
+		m.Acks = metrics.NewAcks(tel.Registry)
+		acks = ackbatch.New(s.AckBatch.config(), time.Now, m.Acks)
+		metrics.WatchAcks(tel.Registry, acks.Load)
+	}
 	shards := map[shardroute.ShardID]*shard.Shard{}
 	var parts []cluster.Shard
 	for _, id := range s.shards() {
@@ -167,7 +173,7 @@ func serve(ctx context.Context) (err error) {
 			Actors: s.actors(),
 			ActorDeps: actor.Deps{
 				Log: db, Plain: db, Hints: db, Devices: deliver.New(connections), Routes: cache,
-				Tasks: events.NewTasks(producer, tel), Users: checker, Metrics: m, Logger: log,
+				Tasks: tasks, Users: checker, Metrics: m, Logger: log, Acks: acks,
 			},
 			Budget: budget, Hints: db, Peers: peers, Watcher: watcher, SweepEvery: s.SweepEvery,
 			BalanceAfter: s.BalanceAfter, Ready: ready, Metrics: m, Log: log,
@@ -176,8 +182,13 @@ func serve(ctx context.Context) (err error) {
 	}
 	metrics.WatchTasks(tel.Registry, func() (int, float64) { return waitingTasks(shards, time.Now()) })
 	router := cluster.NewRouter(s.Advertise, parts, watcher, peers, tel.TraceHeaders)
+	router.Metrics = m
+	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Fixes: userlog.Fixes(s.Fixes),
+		Settler: router, TicksTogether: s.Split.Journal, Metrics: m, Log: log}
+	offsets := events.NewOffsets(producer, log)
+	tasks.Connect(fanout, offsets)
 
-	consumers, err := newConsumers(s, router, checker, producer, m, tel, log)
+	consumers, err := newConsumers(s, router, fanout, producer, tel, log)
 	if err != nil {
 		return err
 	}
@@ -189,7 +200,7 @@ func serve(ctx context.Context) (err error) {
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
 	)...)
 	grpcapi.Register(rpc, grpcapi.Deps{
-		Router: router, Access: checker, Shards: shards, Trace: tel.TraceHeaders, Metrics: m, Log: log, Stopping: stopping,
+		Router: router, Access: checker, Shards: shards, Trace: tel.TraceHeaders, Metrics: m, Log: log, Stopping: stopping, Journal: s.Split.Journal,
 	})
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.GRPCAddr)
 	if err != nil {
@@ -202,11 +213,15 @@ func serve(ctx context.Context) (err error) {
 	reading, leading, serving, last := group(), group(), group(), group()
 	admin := tel.NewAdmin(db.Ping)
 	last.start("admin", func(ctx context.Context) error { return admin.Run(ctx, s.AdminAddr) })
+	if acks != nil {
+		last.start("acks", acks.Run) // for as long as there are actors
+	}
 	serving.start("grpc", func(context.Context) error { return rpc.Serve(listener) })
 	serving.start("masters", watcher.Run)
 	for id, sh := range shards {
 		leading.start("shard "+string(id), func(ctx context.Context) error { return sh.Run(ctx, zoo) })
 	}
+	leading.start("offsets", offsets.Run)
 	for _, c := range consumers {
 		reading.start("events", c.Run)
 	}
@@ -217,6 +232,7 @@ func serve(ctx context.Context) (err error) {
 	admin.Drain()
 	time.Sleep(drainFor)
 	err = reading.end()
+	router.Close() // what the workers have done, while there are actors to tell
 	// The shards go before the calls: until another server has taken over, this
 	// one can still answer "try again", and afterwards it passes calls on.
 	err = errors.Join(err, leading.end())
@@ -242,8 +258,8 @@ func closeAll(consumers []consumer) {
 }
 
 // newConsumers makes one consumer for each topic.
-func newConsumers(s settings, router *cluster.Router, checker *access.Checker, producer events.Producer,
-	m *metrics.Metrics, tel *telemetry.Telemetry, log *slog.Logger,
+func newConsumers(s settings, router *cluster.Router, fanout events.FanoutDeps, producer events.Producer,
+	tel *telemetry.Telemetry, log *slog.Logger,
 ) (all []consumer, err error) {
 	add := func(c consumer, newErr error) {
 		if newErr != nil {
@@ -253,13 +269,15 @@ func newConsumers(s settings, router *cluster.Router, checker *access.Checker, p
 		all = append(all, c)
 	}
 	brokers, instance, lanes := s.KafkaBrokers, s.Instance, s.EventLanes
-	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Fixes: userlog.Fixes(s.Fixes),
-		Metrics: m, Log: log}
-	add(events.NewConsumer(brokers, instance, lanes, events.Copies(fanout, producer, tel), tel, log))
-	add(events.NewConsumer(brokers, instance, lanes, events.CopyRetries(fanout, tel), tel, log))
-	add(events.NewConsumer(brokers, instance, lanes, events.Receipts(fanout), tel, log))
-	add(events.NewConsumer(brokers, instance, lanes, events.Users(router), tel, log))
-	add(events.NewConsumer(brokers, instance, lanes, events.Groups(fanout), tel, log))
+	var more []kgo.Opt
+	if s.Split.Journal {
+		more = events.MissedSoon()
+	}
+	add(events.NewConsumer(brokers, instance, lanes, events.Copies(fanout, producer, tel), tel, log, more...))
+	add(events.NewConsumer(brokers, instance, lanes, events.CopyRetries(fanout, tel), tel, log, more...))
+	add(events.NewConsumer(brokers, instance, lanes, events.Receipts(fanout), tel, log, more...))
+	add(events.NewConsumer(brokers, instance, lanes, events.Users(router), tel, log, more...))
+	add(events.NewConsumer(brokers, instance, lanes, events.Groups(fanout), tel, log, more...))
 	if err != nil {
 		closeAll(all)
 		return nil, err

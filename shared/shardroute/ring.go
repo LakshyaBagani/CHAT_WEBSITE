@@ -124,6 +124,11 @@ type Table struct {
 	since   time.Time // when the last change was seen
 }
 
+// NewTable makes a table with these masters.
+func NewTable(ring *Ring, masters map[ShardID]Master) *Table {
+	return &Table{ring: ring, masters: masters}
+}
+
 // Ring returns the ring, or nil while it has not been read yet.
 func (t *Table) Ring() *Ring { return t.ring }
 

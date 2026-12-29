@@ -28,6 +28,11 @@ message LogEntry {
     MissedCall missed_call = 10;
     ChatSettings chat_settings = 11;
   }
+  // Only in saved rows and only with CHAT_JOURNAL: the seq of the real entry
+  // before this one, 0 if there is none. Rows in between are left over from
+  // writes that failed. A row of before the journal has no prev_seq. Devices
+  // never get it.
+  optional int64 prev_seq = 12;
 }
 
 message Message {

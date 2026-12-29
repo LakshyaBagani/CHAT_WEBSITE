@@ -27,7 +27,7 @@ func (w *world) fix(f userlog.Fixes) {
 
 func (w *world) ownMessage(id string) actor.Append {
 	return actor.Append{Entry: &chatv1.LogEntry{EntryId: id, Body: &chatv1.LogEntry_Message{Message: &chatv1.Message{
-		MessageId: id, SenderId: w.owner.String(), SenderDeviceId: w.phone.String(), Chat: userlog.Direct(uuid.NewString()), SavedAtMs: 1}}}}
+		MessageId: id, SenderId: w.owner.String(), SenderDeviceId: w.phone.String(), Chat: userlog.Direct(uuid.NewString()), SavedAtMs: time.Now().UnixMilli()}}}}
 }
 
 // A new master has taken over and has linked a website. The old one has not
@@ -43,12 +43,12 @@ func TestAnOldMasterCannotSayThatThereIsNothingToDo(t *testing.T) {
 	}{
 		{"the copy of an own message",
 			func(w *world) actor.Op { return w.ownMessage(uuid.NewString()) },
-			func(w *world) bool { return len(w.store.Entries(w.owner)) == 1 }},
+			func(w *world) bool { return w.saved() == 1 }},
 		{"a chat is deleted",
 			func(w *world) actor.Op {
 				return actor.DeleteChat{Op: uuid.NewString(), Device: w.phone.String(), Chat: userlog.Direct(uuid.NewString()), UpToMs: 5}
 			},
-			func(w *world) bool { return len(w.store.Entries(w.owner)) == 1 }},
+			func(w *world) bool { return w.saved() == 1 }},
 		{"a website logs out",
 			func(w *world) actor.Op {
 				return actor.UserEvent{Event: &userv1.UserEvent{Meta: &commonv1.EventMeta{EventId: uuid.NewString()}, UserId: w.owner.String(),
@@ -77,7 +77,7 @@ func TestAnOldMasterCannotSayThatThereIsNothingToDo(t *testing.T) {
 					}
 					op := c.op(w)
 					_, err := w.actors.Do(t.Context(), w.owner, op)
-					if !asked {
+					if _, copied := op.(actor.Append); !asked && !(copied && w.journal()) { // a plain write always asks
 						if err != nil || c.done(w) {
 							t.Errorf("the old master answers %v: this shows nothing", err)
 						}
@@ -143,6 +143,9 @@ func TestAnActorDoesNotWaitForZooKeeper(t *testing.T) {
 // Two switches need ZooKeeper, and neither turns on the other.
 func TestWhoAsksZooKeeper(t *testing.T) {
 	for mode, split := range modes {
+		if split.Journal {
+			continue // see TestWhatTheJournalCosts
+		}
 		for _, skips := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, skips %v", mode, skips), func(t *testing.T) {
 				runPlainMode(t, mode, func(t *testing.T, w *world, c *calls) {

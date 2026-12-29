@@ -5,6 +5,7 @@ package cassandra
 import (
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -14,31 +15,39 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
+// open makes a keyspace of its own on a new node, or on the one that
+// CHAT_TEST_CASSANDRA names (host:port).
 func open(t *testing.T) (*Store, *proxy) {
 	t.Helper()
-	addr := testkit.Cassandra(t)
+	addr := os.Getenv("CHAT_TEST_CASSANDRA")
+	if addr == "" {
+		addr = testkit.Cassandra(t)
+	}
+	keyspace := "chat_" + uuid.NewString()[:8]
 	admin, err := connect([]string{addr}, "", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	err = admin.Query(`CREATE KEYSPACE chat WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}`).ExecContext(t.Context())
+	err = admin.Query(`CREATE KEYSPACE ` + keyspace + ` WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}`).ExecContext(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 2 { // it can be repeated
-		if err := Migrate(t.Context(), []string{addr}, "chat"); err != nil {
+		if err := Migrate(t.Context(), []string{addr}, keyspace); err != nil {
 			t.Fatal(err)
 		}
 	}
 	p := newProxy(t, addr)
-	store, err := Open([]string{p.addr}, "chat", 128, unmeasured, metrics.New(prometheus.NewRegistry()))
+	p.keyspace = keyspace
+	store, err := Open([]string{p.addr}, keyspace, 128, unmeasured, metrics.New(prometheus.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +64,8 @@ func TestCassandra(t *testing.T) {
 	store, p := open(t)
 	t.Run("contract", func(t *testing.T) { storetest.Run(t, store) })
 	t.Run("times to live", func(t *testing.T) { testTTL(t, store) })
+	t.Run("plain writes", func(t *testing.T) { testPlain(t, store) })
+	t.Run("a late claim of the old master", func(t *testing.T) { testLateClaim(t, store) })
 	t.Run("the node is away for a while", func(t *testing.T) { testNodeAway(t, p) })
 }
 
@@ -65,7 +76,7 @@ func TestCassandra(t *testing.T) {
 func testNodeAway(t *testing.T, p *proxy) {
 	stores := make([]*Store, 20)
 	for i := range stores {
-		store, err := Open([]string{p.addr}, "chat", 128, unmeasured, metrics.New(prometheus.NewRegistry()))
+		store, err := Open([]string{p.addr}, p.keyspace, 128, unmeasured, metrics.New(prometheus.NewRegistry()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +114,7 @@ func testNodeAway(t *testing.T, p *proxy) {
 
 // proxy stands before the node, so that the node can be away without a restart.
 type proxy struct {
-	addr, target string
+	addr, target, keyspace string
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -173,11 +184,11 @@ func (p *proxy) stop() {
 
 func testTTL(t *testing.T, store *Store) {
 	u := userlog.UserID(uuid.New())
-	st, err := store.Claim(t.Context(), u, 1)
+	st, err := store.Claim(t.Context(), u, 1, actor.ClaimOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := userlog.NewState(u, userlog.Limits{MaxTasks: 10}, st, userlog.Loaded{}, time.Now())
+	s := userlog.NewState(u, userlog.Limits{MaxTasks: 10}, st.Static, userlog.Loaded{}, time.Now())
 	b := s.NewBatch(time.Now())
 	short := func(kind userlog.Kind, key string, body *chatv1.IdRow, isNew bool) {
 		b.Puts = append(b.Puts, userlog.Row{RowKey: userlog.RowKey{Kind: kind, Sort: key}, Body: body, TTL: 2 * time.Second, OnlyIfNew: isNew})
@@ -198,7 +209,7 @@ func testTTL(t *testing.T, store *Store) {
 		row, err := store.Row(t.Context(), u, key)
 		return err == nil && row == nil
 	})
-	if st, err = store.Claim(t.Context(), u, 2); err != nil || st.LogSeq != 7 || st.Rev != 1 {
+	if st, err = store.Claim(t.Context(), u, 2, actor.ClaimOptions{}); err != nil || st.LogSeq != 7 || st.Rev != 1 {
 		t.Errorf("the static columns did not survive the rows: %+v, %v", st, err)
 	}
 	b = s.NewBatch(time.Now())

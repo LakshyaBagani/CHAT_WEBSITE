@@ -35,6 +35,11 @@ type AclWriter interface {
 
 // AclSync keeps the copy equal to PostgreSQL.
 type AclSync struct {
+	// JoinTimes: the copy also says when each member joined. All servers of the
+	// Group service must know these fields first: an older one takes them for a
+	// mistake in the copy. Set it before the first call.
+	JoinTimes bool
+
 	store   Store
 	cache   AclWriter
 	flights singleflight.Group
@@ -76,7 +81,7 @@ func (a *AclSync) write(ctx context.Context, s Snapshot) (Snapshot, error) {
 	defer cancel()
 	for range aclTries {
 		start := time.Now()
-		filled, err := a.cache.PutAcl(ctx, s.Acl())
+		filled, err := a.cache.PutAcl(ctx, a.aclOf(s))
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -96,6 +101,22 @@ func (a *AclSync) write(ctx context.Context, s Snapshot) (Snapshot, error) {
 		return s, a.store.MarkSynced(ctx, s.ID, s.Version)
 	}
 	return Snapshot{}, errors.New("Redis keeps losing the member list")
+}
+
+// aclOf is what the copy must have.
+func (a *AclSync) aclOf(s Snapshot) Acl {
+	acl := s.Acl()
+	if !a.JoinTimes {
+		acl.JoinedMs = nil
+	}
+	return acl
+}
+
+// same reports whether the copy is right. Join times that nobody asked for do no
+// harm; they go with the next change of the group.
+func (a *AclSync) same(have, want Acl) bool {
+	return have.Version == want.Version && have.SendPolicy == want.SendPolicy && maps.Equal(have.Members, want.Members) &&
+		(!a.JoinTimes || maps.Equal(have.JoinedMs, want.JoinedMs))
 }
 
 // Sync writes the newest list.
@@ -207,8 +228,8 @@ func (a *AclSync) Compare(ctx context.Context) error {
 			return err
 		}
 		for i, s := range page {
-			want, have := s.Acl(), copies[i]
-			if have.Version == want.Version && have.SendPolicy == want.SendPolicy && maps.Equal(have.Members, want.Members) {
+			want, have := a.aclOf(s), copies[i]
+			if a.same(have, want) {
 				continue
 			}
 			if have.Version >= want.Version {

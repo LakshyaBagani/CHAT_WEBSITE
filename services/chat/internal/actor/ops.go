@@ -46,7 +46,10 @@ type Append struct {
 }
 
 func (o Append) plan(a *Actor, b *userlog.Batch) (any, error) {
-	if err := a.state.CheckOrder(b, o.Entry.EntryId, o.After); err != nil {
+	if a.split().Journal {
+		return nil, a.state.PlanAfter(b, o.Entry, o.After, o.Trace)
+	}
+	if err := a.state.CheckOrder(b, o.Entry, o.After); err != nil {
 		return nil, err
 	}
 	return nil, a.state.PlanAppend(b, o.Entry, o.Trace)

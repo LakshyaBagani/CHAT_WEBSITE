@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,14 +38,6 @@ type Term struct {
 
 	grant   atomic.Pointer[heldGrant] // nil once the term is lost
 	changes chan struct{}
-
-	mu         sync.Mutex
-	next       *confirmation // for the calls of Confirm that wait; guarded by mu
-	confirming bool          // confirmAll runs; guarded by mu
-	// Only confirmAll uses these: the grant that was good at this version of the
-	// counter.
-	checked *heldGrant
-	counter int32
 }
 
 type heldGrant struct {

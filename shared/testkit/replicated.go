@@ -3,9 +3,11 @@ package testkit
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/network"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -36,6 +38,7 @@ func CassandraNodes(t testing.TB, count int) []Node {
 			testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": "512M", "HEAP_NEWSIZE": "128M", "CASSANDRA_SEEDS": "cassandra-1",
 				"JVM_EXTRA_OPTS": "-Dcassandra.ring_delay_ms=5000"}),
 			testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients").WithStartupTimeout(startWithin)),
+			onlyOn("TESTKIT_CASSANDRA_CPUS", i),
 		)
 		nodes[i].Addr = address(t, nodes[i].Container, "9042/tcp")
 	}
@@ -86,12 +89,26 @@ func KafkaNodes(t testing.TB, count int) []Node {
 				"KAFKA_HEAP_OPTS":                                "-Xmx384m",
 			}),
 			testcontainers.WithLifecycleHooks(configure),
+			onlyOn("TESTKIT_KAFKA_CPUS", i),
 			// The first one is ready only when there is a majority, so nobody waits here.
 			testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForListeningPort("9092/tcp").SkipInternalCheck().WithStartupTimeout(startWithin)),
 		)
 		nodes[i].Addr = address(t, nodes[i].Container, "9092/tcp")
 	}
 	return nodes
+}
+
+// onlyOn lets server i use only the processors that a variable names, for
+// example "0-1 2-3 4-5" for three servers. So the servers of a benchmark do not
+// take time from each other, and no limit makes them wait in the middle of their
+// work. Without the variable they use all processors.
+func onlyOn(variable string, i int) testcontainers.ContainerCustomizer {
+	list := strings.Fields(os.Getenv(variable))
+	return testcontainers.WithHostConfigModifier(func(c *container.HostConfig) {
+		if i < len(list) {
+			c.CpusetCpus = list[i]
+		}
+	})
 }
 
 func newNetwork(t testing.TB) *testcontainers.DockerNetwork {

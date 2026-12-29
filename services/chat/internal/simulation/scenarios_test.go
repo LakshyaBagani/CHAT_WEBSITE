@@ -11,8 +11,10 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit/oracle"
 )
 
 const (
@@ -35,42 +37,62 @@ type scene struct {
 // that every tick is there and true, and that nothing unfinished is left.
 func TestScenarios(t *testing.T) {
 	t.Parallel()
-	for _, s := range settings {
+	for _, s := range modes {
 		for _, c := range scenarios {
-			t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) {
-				t.Parallel()
-				tel()
-				synctest.Test(t, func(t *testing.T) {
-					w := newWorld(t, 7, s.setting, 1<<30)
-					w.faults.next = map[string]string{}
-					w.heal()
-					quick := delay{20 * time.Millisecond, 40 * time.Millisecond}
-					sc := &scene{world: w, asha: w.person(true, false, quick), ravi: w.person(true, false, quick)}
-					time.Sleep(time.Second)
-					c.play(sc)
-					time.Sleep(time.Minute)
-					for _, d := range w.usable() {
-						w.connectIfOffline(d)
-					}
-					time.Sleep(3 * time.Minute)
-					for _, point := range sc.reach {
-						if w.counted()["reached "+point] == 0 {
-							t.Errorf("nothing got to the point %q", point)
-						}
-					}
-					if !w.settled() {
-						t.Error("Kafka still has work")
-					}
-					if !sc.own {
-						w.check()
-					}
-					time.Sleep(2 * idleOut)
-					w.checkRows()
-					w.end()
-				})
-			})
+			t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) { t.Parallel(); c.run(t, s.setting) })
 		}
 	}
+}
+
+// run plays a scenario in a world of its own.
+func (c scenario) run(t *testing.T, s setting) { c.runSeed(t, s, 7) }
+
+func (c scenario) runSeed(t *testing.T, s setting, seed uint64) {
+	tel()
+	synctest.Test(t, func(t *testing.T) {
+		if c.breaks == nil || !c.breaks(s) {
+			c.playIn(t, s, seed)
+			return
+		}
+		n := &witness{TB: t}
+		c.playIn(n, s, seed)
+		if !n.harm() {
+			t.Errorf("nobody missed anything, so this shows nothing: %q", n.said)
+		} else {
+			t.Logf("as expected: %.300s", n.said[0])
+		}
+	})
+}
+
+func (c scenario) playIn(t testing.TB, s setting, seed uint64) {
+	w := newWorld(t, seed, s, 1<<30)
+	w.faults.next = map[string]string{}
+	w.heal()
+	quick := delay{20 * time.Millisecond, 40 * time.Millisecond}
+	sc := &scene{world: w, asha: w.person(true, false, quick), ravi: w.person(true, false, quick)}
+	time.Sleep(time.Second)
+	c.play(sc)
+	time.Sleep(time.Minute)
+	for _, d := range w.usable() {
+		w.connectIfOffline(d)
+	}
+	time.Sleep(3 * time.Minute)
+	for _, point := range sc.reach {
+		if w.counted()["reached "+point] == 0 {
+			t.Errorf("nothing got to the point %q", point)
+		}
+	}
+	if !w.settled() {
+		t.Error("Kafka still has work")
+	}
+	if sc.own {
+		w.judge(oracle.Rules{Deadline: time.Minute})
+	} else {
+		w.check()
+	}
+	time.Sleep(2 * idleOut)
+	w.checkRows()
+	w.end()
 }
 
 // at calls f when something gets to a point, and wants that it gets there.
@@ -123,6 +145,26 @@ func (s *scene) pauseLong(m *master) {
 	}
 }
 
+// stop pauses the whole process of a master for longer than its session, or kills
+// it. The other servers take over everything that it had.
+func (s *scene) stop(how change) func(m *master) {
+	return func(m *master) {
+		for { // it is gone when this returns
+			if terms := s.faults.beginStop(m.at, how, true); terms != nil {
+				s.calls.Go(func() { s.faults.finishStop(m.at, how, terms) })
+				return
+			}
+			s.mu.Lock()
+			gone := m.at.dead
+			s.mu.Unlock()
+			if gone {
+				return
+			}
+			time.Sleep(10 * time.Millisecond) // until another server can take over
+		}
+	}
+}
+
 // restartConsumers stops all consumers of a topic without a commit.
 func (s *scene) restartConsumers(topic string) {
 	s.mu.Lock()
@@ -142,7 +184,10 @@ func (s *scene) again(topic string) {
 	s.mu.Lock()
 	var list []*kgo.Record
 	for _, p := range s.topics[topic].parts {
-		list = append(list, p.records...)
+		for _, r := range s.kept(p.records) {
+			again := *r // a record of its own: Kafka gives it a new place
+			list = append(list, &again)
+		}
 	}
 	s.mu.Unlock()
 	if len(list) == 0 {
@@ -172,6 +217,19 @@ func (s *scene) write(n int) (list []*message) {
 		list = append(list, s.say(s.asha, userlog.Direct(s.ravi.user)))
 	}
 	return list
+}
+
+// readWhenShown lets somebody read a message. People read what they see, so a
+// read tick for a message that the device does not show yet would be false.
+func (s *scene) readWhenShown(d *device, m *message) {
+	for range 2400 { // two minutes
+		if s.hasShown(d, m.id) {
+			s.read(d, m)
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.t.Errorf("message %s never came, so nobody can read it", m.id)
 }
 
 func (s *scene) wantTick(d *device, m *message, from *person, kind chatv1.ReceiptKind, want bool) {
@@ -216,6 +274,11 @@ func (s *scene) web(p *person) *device {
 type scenario struct {
 	name string
 	play func(s *scene)
+	// breaks, if set, says for which switches the check must complain: they cannot
+	// survive this. A run that finds no harm there fails.
+	breaks func(setting) bool
+	// only, if set, says for which switches it can be played.
+	only func(setting) bool
 }
 
 var scenarios = slices.Concat([]scenario{
@@ -287,6 +350,9 @@ var scenarios = slices.Concat([]scenario{
 	{name: "16 a finished task that is not deleted yet", play: func(s *scene) {
 		s.write(1)
 		time.Sleep(5 * time.Second)
+		if s.setting.Journal {
+			time.Sleep(35 * time.Second) // the number of the last finished one waits for another write
+		}
 		before := s.counted()["kafka"]
 		s.crash(s.masterOf(s.ravi))
 		if a := s.masterOf(s.asha); !s.gone(a) {
@@ -409,7 +475,8 @@ var scenarios = slices.Concat([]scenario{
 			}
 		})
 		for range 60 {
-			s.read(s.ravi.phone, s.write(1)[0])
+			m := s.write(1)[0]
+			s.calls.Go(func() { s.readWhenShown(s.ravi.phone, m) })
 			time.Sleep(time.Second)
 		}
 	}},
@@ -510,7 +577,10 @@ var scenarios = slices.Concat([]scenario{
 		s.set(func() { s.holdBack = copies })
 		second := s.say(s.asha, userlog.Group(group))
 		time.Sleep(time.Second)
-		s.set(func() { s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]} }) // 2 left, 3 came
+		left, came := s.seen.Members(group, users[2], false), s.seen.Members(group, users[3], true)
+		s.set(func() { s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]} })
+		left()
+		came()
 		s.release()
 		time.Sleep(5 * time.Second)
 		s.own = true
@@ -523,7 +593,7 @@ var scenarios = slices.Concat([]scenario{
 	}},
 	{name: "46 the receiver blocks the sender during delivery", play: func(s *scene) {
 		s.at("after message", func(*master) {
-			s.calls.Go(func() { s.set(func() { s.blocked[[2]string{s.ravi.user, s.asha.user}] = true }) })
+			s.calls.Go(func() { s.block(s.ravi.user, s.asha.user, true) })
 		})
 		before := s.write(1)[0]
 		time.Sleep(time.Second)
@@ -536,7 +606,7 @@ var scenarios = slices.Concat([]scenario{
 		s.wantTick(s.asha.phone, hidden, s.ravi, delivered, false)
 	}},
 	{name: "46b the receiver takes the block back", play: func(s *scene) {
-		block := func(on bool) { s.set(func() { s.blocked[[2]string{s.ravi.user, s.asha.user}] = on }) }
+		block := func(on bool) { s.block(s.ravi.user, s.asha.user, on) }
 		web := s.web(s.asha)
 		first := s.write(1)[0]
 		time.Sleep(time.Second)
@@ -584,7 +654,7 @@ var scenarios = slices.Concat([]scenario{
 				s.connect(d)
 			}
 			s.sleep(0, 5*time.Second)
-			s.read(p.phone, m)
+			s.readWhenShown(p.phone, m)
 		}
 		time.Sleep(10 * time.Minute)
 		s.connect(s.asha.phone)
@@ -607,6 +677,8 @@ var scenarios = slices.Concat([]scenario{
 			s.write(1)
 		}
 	}),
+	each("P a whole server is paused, replaced and goes on, ", stops, func(s *scene, point string) { s.meanwhile(point, pausedLong) }),
+	each("P a whole server is killed, ", stops, func(s *scene, point string) { s.meanwhile(point, killed) }),
 	crashes("07 crash after the ack is saved, before Kafka", "before kafka "+receipts),
 	crashes("08 crash after Kafka has the receipt, before it is noted", "after kafka "+receipts),
 	crashes("08 crash before the finished task is saved", "before tasks"),
@@ -649,6 +721,30 @@ var scenarios = slices.Concat([]scenario{
 		}
 	}),
 )
+
+// stops are the points at which a whole server stops.
+var stops = []string{"before message", "after message", "before ack", "before ticks", "after ticks", "before tasks",
+	"before kafka " + copies, "after kafka " + receipts}
+
+// meanwhile lets twelve people write in a circle and in a group, so that every
+// server has work of its own and calls to the others.
+func (s *scene) meanwhile(point string, how change) {
+	list, users := s.people(12, false)
+	group := s.group(users...)
+	time.Sleep(time.Second)
+	s.at(point, s.stop(how))
+	pause := func() time.Duration { return 2 * time.Second }
+	for i, p := range list {
+		for _, chat := range []*commonv1.ChatRef{userlog.Direct(users[(i+1)%len(users)]), userlog.Group(group)} {
+			var ids []string
+			for range 10 {
+				ids = append(ids, s.newID())
+			}
+			s.calls.Go(func() { s.outbox(p.phone, chat, ids, pause) })
+		}
+	}
+	time.Sleep(40 * time.Second)
+}
 
 func (s *scene) outage(of string) {
 	s.write(2)

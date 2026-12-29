@@ -537,7 +537,7 @@ func TestSendingTasks(t *testing.T) {
 	if err == nil {
 		t.Error("no error")
 	}
-	same(t, "done", done, []string{"1", "2", "4"})
+	same(t, "done", slices.Sorted(maps.Keys(done)), []string{"1", "2", "4"})
 	var topics, keys []string
 	for _, r := range p.got {
 		topics, keys = append(topics, r.Topic), append(keys, string(r.Key))

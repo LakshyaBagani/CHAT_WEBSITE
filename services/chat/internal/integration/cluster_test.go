@@ -62,6 +62,21 @@ type installation struct {
 var plainWrites = []string{"CHAT_SPLIT_READ=true", "CHAT_SPLIT_RECEIPTS=true", "CHAT_SPLIT_TASKS=true", "CHAT_SPLIT_PROGRESS=true",
 	"CHAT_ACTOR_IDLE=10s"} // what devices confirm is saved when an actor stops, at the latest
 
+// withJournal is all that somebody has to set to use the journal.
+var withJournal = []string{"CHAT_JOURNAL=true"}
+
+// journal reports whether only messages are saved with a condition.
+func (in installation) journal() bool { return slices.Contains(in.settings, withJournal[0]) }
+
+// cleanUp is how long a row may stay that nobody needs any more. The journal
+// deletes it when the user is at rest, after two waits of 30 s.
+func (in installation) cleanUp() time.Duration {
+	if in.journal() {
+		return 2 * time.Minute
+	}
+	return soon
+}
+
 // cluster is the whole installation.
 type cluster struct {
 	installation
@@ -71,8 +86,10 @@ type cluster struct {
 	binary        string
 	env           []string
 	brokers       string
+	zooKeeper     string
 	cassandraAddr string
 	kafka         *kgo.Client
+	tries         map[string]float64 // of calls; guarded by mu
 	redis         *redis.Client
 	db            *gocql.Session
 	watcher       *shardroute.Watcher
@@ -166,7 +183,7 @@ func startCluster(t *testing.T, in installation) *cluster {
 	c.kafka = must[*kgo.Client](t)(kgo.NewClient(kgo.SeedBrokers(strings.Split(c.brokers, ",")...)))
 	t.Cleanup(c.kafka.Close)
 	c.createTopics()
-	c.cassandraAddr = cassandraAddr
+	c.cassandraAddr, c.zooKeeper = cassandraAddr, zooAddr
 	c.connectCassandra()
 	c.createKeyspace()
 	c.people = newDirectory(t, c.redis)
@@ -193,6 +210,14 @@ func startCluster(t *testing.T, in installation) *cluster {
 	go func() { defer close(watched); _ = c.watcher.Run(ctx) }()
 	t.Cleanup(func() { stop(); <-watched; session.Close() })
 
+	if keep := os.Getenv("CHAT_TEST_LOGS"); keep != "" { // to read them after the test
+		check(t, os.MkdirAll(keep, 0o755))
+		dir = keep
+		t.Cleanup(func() { // before the container goes
+			out, _ := exec.Command("docker", "logs", containerID(t, cassandraAddr)).CombinedOutput()
+			check(t, os.WriteFile(filepath.Join(keep, "cassandra.log"), out, 0o600))
+		})
+	}
 	for i := range servers {
 		s := &server{name: fmt.Sprintf("chat-%d", i+1), addr: freeAddr(t), admin: freeAddr(t)}
 		s.log = must[*os.File](t)(os.Create(filepath.Join(dir, s.name+".log")))
@@ -257,8 +282,8 @@ func (c *cluster) rows(user, kind string) (n int) {
 
 // left is what waits in the tables of a user.
 type left struct {
-	messages, ticks, tasks int // that a new master would give to a device or to Kafka
-	late                   int // ticks that every device has: the next batch of the user or their TTL removes them
+	messages, ticks, tasks int // that a new master would give to a device or to Kafka; with the journal, ticks also are copies
+	late                   int // rows that every device has: the next write of the user or their TTL removes them
 }
 
 func (l left) waiting() int { return l.messages + l.ticks + l.tasks }
@@ -308,7 +333,7 @@ func (c *cluster) left(user string) (l left) {
 		if ok {
 			row := &chatv1.LogEntry{}
 			err = errors.Join(err, proto.Unmarshal(body, row))
-			if row.GetReceipts() != nil {
+			if row.GetReceipts() != nil || c.journal() && row.Seq <= lowest {
 				tick(row.Seq)
 			} else {
 				l.messages++
@@ -316,7 +341,7 @@ func (c *cluster) left(user string) (l left) {
 		}
 		return ok
 	})
-	each(`SELECT seq FROM KS.user_receipts WHERE user_id = ?`, []any{id}, func(rows *gocql.Iter) bool {
+	each(`SELECT seq FROM KS.user_entries WHERE user_id = ?`, []any{id}, func(rows *gocql.Iter) bool {
 		ok := rows.Scan(&number)
 		if ok {
 			tick(number)
@@ -331,7 +356,7 @@ func (c *cluster) left(user string) (l left) {
 		}
 		return ok
 	})
-	each(`SELECT sort_key, body FROM KS.user_log WHERE user_id = ? AND kind = 'task'`, []any{id}, func(rows *gocql.Iter) bool {
+	task := func(rows *gocql.Iter) bool {
 		ok := rows.Scan(&key, &body)
 		if ok {
 			row := &chatv1.TaskRow{}
@@ -342,7 +367,9 @@ func (c *cluster) left(user string) (l left) {
 			}
 		}
 		return ok
-	})
+	}
+	each(`SELECT sort_key, body FROM KS.user_log WHERE user_id = ? AND kind = 'task'`, []any{id}, task)
+	each(`SELECT task_key, body FROM KS.plain_tasks WHERE user_id = ?`, []any{id}, task)
 	if err != nil {
 		c.t.Error(err)
 	}
@@ -467,11 +494,21 @@ func (c *cluster) conn(addr string) *grpc.ClientConn {
 
 var errGaveUp = errors.New("no answer for two minutes")
 
+// tried counts every try of a call, by its kind and its result.
+func (c *cluster) tried(response string, code codes.Code) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tries == nil {
+		c.tries = map[string]float64{}
+	}
+	c.tries["tries."+strings.TrimSuffix(response[strings.LastIndex(response, ".")+1:], "Response")+"."+code.String()]++
+}
+
 // call repeats a call until it has a final answer. It mostly goes to the user's
 // master, and sometimes to any server.
 func call[Resp any](c *cluster, user string, f func(chatv1.ChatServiceClient, context.Context) (Resp, error)) (Resp, error) {
 	deadline := time.Now().Add(2 * time.Minute)
-	for {
+	for wait := 50 * time.Millisecond; ; wait = min(2*wait, time.Second) { // as the apps do: a thousand callers must not keep a busy server down
 		target := c.servers[rand.N(len(c.servers))]
 		if master, _ := c.masterOf(user); master != nil && rand.N(10) > 0 {
 			target = master
@@ -479,6 +516,7 @@ func call[Resp any](c *cluster, user string, f func(chatv1.ChatServiceClient, co
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		resp, err := f(chatv1.NewChatServiceClient(c.conn(target.addr)), ctx)
 		cancel()
+		c.tried(fmt.Sprintf("%T", resp), status.Code(err))
 		switch status.Code(err) {
 		case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Canceled:
 		default:
@@ -487,7 +525,7 @@ func call[Resp any](c *cluster, user string, f func(chatv1.ChatServiceClient, co
 		if time.Now().After(deadline) {
 			return resp, fmt.Errorf("%w: %w", errGaveUp, err)
 		}
-		time.Sleep(20*time.Millisecond + rand.N(80*time.Millisecond))
+		time.Sleep(wait/2 + rand.N(wait))
 	}
 }
 

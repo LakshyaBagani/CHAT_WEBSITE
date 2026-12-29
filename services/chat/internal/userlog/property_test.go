@@ -15,6 +15,7 @@ import (
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
@@ -24,12 +25,15 @@ import (
 func TestApplyEqualsLoad(t *testing.T) {
 	t.Parallel()
 	for name, split := range map[string]userlog.Split{
-		"off":      {},
-		"read":     {Read: true},
-		"receipts": {Read: true, Receipts: true},
-		"tasks":    {Read: true, Tasks: true},
-		"progress": {Read: true, Progress: true},
-		"all":      {Read: true, Receipts: true, Tasks: true, Progress: true},
+		"off":                   {},
+		"read":                  {Read: true},
+		"receipts":              {Read: true, Receipts: true},
+		"tasks":                 {Read: true, Tasks: true},
+		"progress":              {Read: true, Progress: true},
+		"receipts and tasks":    {Read: true, Receipts: true, Tasks: true},
+		"receipts and progress": {Read: true, Receipts: true, Progress: true},
+		"tasks and progress":    {Read: true, Tasks: true, Progress: true},
+		"all":                   {Read: true, Receipts: true, Tasks: true, Progress: true},
 	} {
 		t.Run(name, func(t *testing.T) { t.Parallel(); applyEqualsLoad(t, split) })
 	}
@@ -50,7 +54,7 @@ func applyEqualsLoad(t *testing.T, split userlog.Split) {
 			s.AddPlain(rows, now)
 		}
 		load := func() *userlog.State {
-			st, err := store.Claim(context.Background(), owner, 1)
+			st, err := store.Claim(context.Background(), owner, 1, actor.ClaimOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,7 +62,7 @@ func applyEqualsLoad(t *testing.T, split userlog.Split) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s := userlog.NewState(owner, limits, st, l, now)
+			s := userlog.NewState(owner, limits, st.Static, l, now)
 			addPlain(s)
 			return s
 		}

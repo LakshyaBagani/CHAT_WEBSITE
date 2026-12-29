@@ -189,3 +189,38 @@ func TestCostAtEachRate(t *testing.T) {
 		})
 	}
 }
+
+// TestCountsOfThreeModes compares what one message costs the database with all
+// switches off, with the split tables, and with the journal. Everything is counted
+// until all actors have stopped: claims, hints and deletes too.
+func TestCountsOfThreeModes(t *testing.T) {
+	ack := ackTimes[0].delay
+	type traffic struct {
+		name string
+		run  func(*world) func() (int, int)
+	}
+	var list []traffic
+	for _, c := range chats {
+		list = append(list, traffic{c.name, c.run(ack)})
+	}
+	for _, x := range []mix{
+		{name: "planned mix, half is read, 4/s (each person writes every 280 s)", rate: 4, reads: .5},
+		{name: "planned mix, half is read, 20/s (each person writes every 56 s)", rate: 20, reads: .5},
+		{name: "planned mix, half is read, 100/s (each person writes every 11 s)", rate: 100, reads: .5},
+	} {
+		list = append(list, traffic{x.name, x.run(ack)})
+	}
+	for _, c := range list {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			for _, m := range modes {
+				r := play(t, 1, m.setting, c.run)
+				t.Logf("RESULT | %s | %s | %d | %.1f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.1f", c.name, m.name, r.messages, float64(r.copies)/float64(r.messages),
+					r.per("conditional"), r.per("claim"), r.per("ordinary"), r.per("ordinary, hints"), r.per("read"), r.per("confirmed"), r.work())
+				if m.Journal {
+					t.Logf("heavy writes of the journal: %v", r.heavy())
+				}
+			}
+		})
+	}
+}

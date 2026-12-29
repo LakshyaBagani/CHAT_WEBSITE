@@ -27,10 +27,11 @@ func candidatesPath(s ShardID) string { return shardsPath + "/" + string(s) + "/
 // Session is one connection to ZooKeeper. A server needs only one, shared by its
 // Watcher and all its Candidates. It reconnects by itself.
 type Session struct {
-	conn    *zk.Conn
-	events  <-chan zk.Event
-	timeout time.Duration
-	calls   sync.WaitGroup // calls in progress, also those nobody waits for any more
+	conn     *zk.Conn
+	events   <-chan zk.Event
+	timeout  time.Duration
+	calls    sync.WaitGroup // calls in progress, also those nobody waits for any more
+	confirms confirmer
 
 	mu      sync.Mutex
 	closed  bool
@@ -51,6 +52,7 @@ type status struct {
 // stopped.
 func Dial(servers []string, timeout time.Duration, log *slog.Logger) (*Session, error) {
 	s := &Session{timeout: timeout, changed: make(chan struct{})}
+	s.confirms = confirmer{session: s, source: zooKeeper{s}}
 	conn, events, err := zk.Connect(servers, timeout,
 		zk.WithEventCallback(s.onEvent),
 		zk.WithHostProvider(&hostList{}),

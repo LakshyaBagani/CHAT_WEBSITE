@@ -1,6 +1,8 @@
 package userlog
 
 import (
+	"slices"
+
 	"google.golang.org/protobuf/proto"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
@@ -20,9 +22,22 @@ func (s *State) PlanAppend(b *Batch, entry *chatv1.LogEntry, trace map[string]st
 		b.putEntry(&chatv1.LogEntry{EntryId: entry.EntryId, Body: entry.Body})
 		return nil
 	}
-	if known, _ := b.id(entry.EntryId); known != nil {
+	known, err := b.id(entry.EntryId)
+	if known != nil {
 		return nil
-	} // an id that is not in memory is refused by the database
+	}
+	if s.journaled() {
+		if s.ownForNobody(b.devices(), entry) {
+			b.skip()
+			return nil
+		}
+		if EntryTTL(entry, b.At) <= 0 {
+			return nil // its time is over
+		}
+		if err != nil && !s.isNew(entry) {
+			return err
+		}
+	} // otherwise the database refuses an id that is not in memory
 	if entry.GetMessage() != nil {
 		return s.planCopy(b, entry, trace)
 	}
@@ -40,15 +55,16 @@ func (s *State) PlanAppend(b *Batch, entry *chatv1.LogEntry, trace map[string]st
 	return nil
 }
 
-// CheckOrder says whether a group message may be added now: the log must have the
+// CheckOrder says whether a copy of a message may be added now: the log must have the
 // message that its sender had sent before. A tick counts for everything up to a
 // message, so a later one must never come first. Its errors are ErrOutOfOrder
 // and NeedError.
-func (s *State) CheckOrder(b *Batch, id, after string) error {
-	if after == "" || b.gone() {
-		return nil
+func (s *State) CheckOrder(b *Batch, entry *chatv1.LogEntry, after string) error {
+	m := entry.GetMessage()
+	if after == "" || b.gone() || m.GetSenderId() == s.owner.String() && !b.otherDevice(m.SenderDeviceId, false) {
+		return nil // also if nobody here needs it
 	}
-	if known, _ := b.id(id); known != nil {
+	if known, _ := b.id(entry.EntryId); known != nil {
 		return nil // a repeat
 	}
 	switch before, err := b.id(after); {
@@ -104,7 +120,7 @@ func (s *State) PlanRead(b *Batch, r Read) error {
 	if b.gone() || len(r.UpTo) == 0 {
 		return nil
 	}
-	if b.busy() {
+	if b.busyForOthers() {
 		return ErrBusy
 	}
 	if b.otherDevice(r.Device, false) {
@@ -139,14 +155,20 @@ func (s *State) dropReadPushes(b *Batch, r Read) {
 			return
 		}
 		row, _ := b.id(push.MessageId)
-		for _, u := range r.UpTo {
-			at := &commonv1.Position{SavedAtMs: row.GetSavedAtMs(), MessageId: push.MessageId}
-			if row != nil && u.SenderId == push.SenderId && !Later(at, u.UpTo) {
-				b.dropTask(key)
-				return
-			}
+		if wasRead(push, row, r.Chat, r.UpTo) {
+			b.dropTask(key)
 		}
 	})
+}
+
+// wasRead reports whether the message of a notification was read. row is that of
+// its id, or nil.
+func wasRead(push *notificationv1.MessagePush, row *chatv1.IdRow, chat *commonv1.ChatRef, upTo []*chatv1.ReadUpTo) bool {
+	if row == nil || !sameChat(push.Chat, chat) {
+		return false
+	}
+	at := &commonv1.Position{SavedAtMs: row.SavedAtMs, MessageId: push.MessageId}
+	return slices.ContainsFunc(upTo, func(u *chatv1.ReadUpTo) bool { return u.SenderId == push.SenderId && !Later(at, u.UpTo) })
 }
 
 // PlanDeleteChat tells the user's other devices to drop a chat. op is the same

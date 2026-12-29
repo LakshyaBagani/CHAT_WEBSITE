@@ -70,20 +70,50 @@ func TestAGroupMessageNamesTheOneBefore(t *testing.T) {
 	}
 }
 
+// A direct message names the one that the same device sent before to the same
+// person: its copy goes to the sender's other devices.
+func TestADirectMessageNamesTheOneBefore(t *testing.T) {
+	t.Parallel()
+	for name, fix := range map[string]bool{"fix off": false, "fix on": true} {
+		t.Run(name, func(t *testing.T) {
+			u := newUser(t, bob).with(Fixes{CopyOrder: fix})
+			u.register(bobPhone, phone, "")
+			prev := map[string]string{}
+			for _, device := range []string{alicePhone, alicePhone, aliceWeb, alicePhone, aliceWeb} {
+				r := fromAlice(newID(), prev[device], text("x"))
+				r.Sender.DeviceId = device
+				want(t, u.send(r), saved)
+				var got *chatv1.CopyTask
+				for _, task := range u.s.Tasks() {
+					if task.GetCopy() != nil {
+						got = task.GetCopy()
+					}
+				}
+				if after := prev[device]; fix && got.AfterMessageId != after || !fix && got.AfterMessageId != "" {
+					t.Errorf("the copy task is %v, want it after %q", got, after)
+				}
+				prev[device] = r.MessageId
+			}
+		})
+	}
+}
+
 func TestCheckOrder(t *testing.T) {
 	t.Parallel()
 	u := newUser(t, bob)
 	u.register(bobPhone, phone, "")
 	first, second, third := newID(), newID(), newID()
-	add := func(id, after string) error {
-		m := &chatv1.Message{MessageId: id, SenderId: alice, SenderDeviceId: alicePhone, Chat: Group(team), Content: text("x"), SavedAtMs: 1}
+	from := func(sender, device, id, after string) error {
+		m := &chatv1.Message{MessageId: id, SenderId: sender, SenderDeviceId: device, Chat: Group(team), Content: text("x"), SavedAtMs: 1}
+		e := &chatv1.LogEntry{EntryId: id, Body: &chatv1.LogEntry_Message{Message: m}}
 		return u.do(func(b *Batch) error {
-			if err := u.s.CheckOrder(b, id, after); err != nil {
+			if err := u.s.CheckOrder(b, e, after); err != nil {
 				return err
 			}
-			return u.s.PlanAppend(b, &chatv1.LogEntry{EntryId: id, Body: &chatv1.LogEntry_Message{Message: m}}, nil)
+			return u.s.PlanAppend(b, e, nil)
 		})
 	}
+	add := func(id, after string) error { return from(alice, alicePhone, id, after) }
 	for _, step := range []struct {
 		name, id, after string
 		want            error
@@ -99,6 +129,18 @@ func TestCheckOrder(t *testing.T) {
 		if err := add(step.id, step.after); !errors.Is(err, step.want) || len(u.entries()) != step.entries {
 			t.Errorf("%s: error %v and %d entries, want %v and %d", step.name, err, len(u.entries()), step.want, step.entries)
 		}
+	}
+	// Bob's own message, from his phone. With one device nobody needs it.
+	own := newID()
+	if err := from(bob, bobPhone, own, newID()); err != nil || len(u.entries()) != 3 {
+		t.Errorf("an own message without another device: %v and %d entries", err, len(u.entries()))
+	}
+	u.register(bobWeb, web, "")
+	if err := from(bob, bobPhone, own, newID()); !errors.Is(err, ErrOutOfOrder) {
+		t.Errorf("an own message that is too early for the website: %v", err)
+	}
+	if err := errors.Join(from(bob, bobPhone, own, ""), from(bob, bobPhone, newID(), own)); err != nil || len(u.entries()) != 5 {
+		t.Errorf("own messages in order: %v and %d entries", err, len(u.entries()))
 	}
 	// A log that is deleted takes everything, and keeps nothing.
 	if err := u.do(u.s.PlanDeleteAccount); err != nil {

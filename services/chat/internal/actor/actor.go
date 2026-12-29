@@ -15,8 +15,10 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ackbatch"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/logging"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
 const (
@@ -89,9 +91,13 @@ type Actor struct {
 	sending  bool
 	sendAt   time.Time // not before, after a failure
 	sendWait time.Duration
+	delivery delivery // see settle.go
 
 	checking bool
 	checkAt  time.Time
+
+	journal journal          // only with Split.Journal
+	ticket  *ackbatch.Ticket // only with Deps.Acks, see acks.go; nil: no ack waits
 }
 
 func newActor(r *Registry, u userlog.UserID) *Actor {
@@ -120,6 +126,8 @@ func (a *Actor) run() {
 			result()
 		case err := <-a.saving.over():
 			a.plainSaved(err)
+		case at := <-a.ticket.Called():
+			a.placeFound(at)
 		default:
 			select {
 			case <-a.ctx.Done():
@@ -128,11 +136,13 @@ func (a *Actor) run() {
 				result()
 			case err := <-a.saving.over():
 				a.plainSaved(err)
+			case at := <-a.ticket.Called():
+				a.placeFound(at)
 			case j := <-a.inbox:
 				jobs = a.collect(j)
 			case <-timer.C:
 			case <-a.evict:
-				if a.quiet() && a.leave() {
+				if a.quiet() && !a.hurry() && a.leave() {
 					return
 				}
 			}
@@ -142,7 +152,7 @@ func (a *Actor) run() {
 			a.own = nil
 		}
 		if len(jobs) > 0 {
-			a.lastUsed = time.Now()
+			a.lastUsed, a.journal.hurried = time.Now(), 0
 		}
 		if a.state != nil && !a.cleanAt.IsZero() && !time.Now().Before(a.cleanAt) {
 			a.clean()
@@ -153,8 +163,9 @@ func (a *Actor) run() {
 		if a.fenced {
 			return
 		}
+		a.mindTicket()
 		a.startWork()
-		if a.idle() && a.leave() {
+		if (a.idle() || a.hurriedAll()) && a.leave() {
 			return
 		}
 	}
@@ -191,7 +202,9 @@ func (a *Actor) nextWake() time.Time {
 		}
 		return next
 	}
-	if a.flushAt.IsZero() && a.saving == nil {
+	if a.split().Journal {
+		next = earliest(next, a.plainWake())
+	} else if a.flushAt.IsZero() && a.saving == nil {
 		next = earliest(next, a.markAt)
 	}
 	next = earliest(next, a.cleanAt)
@@ -201,9 +214,7 @@ func (a *Actor) nextWake() time.Time {
 	for _, r := range a.routes {
 		next = earliest(next, r.resendAt())
 	}
-	if !a.sending {
-		next = earliest(next, a.nextSend())
-	}
+	next = earliest(next, a.nextTask())
 	if next.IsZero() {
 		return time.Now().Add(a.registry.config.Idle)
 	}
@@ -213,7 +224,7 @@ func (a *Actor) nextWake() time.Time {
 func (a *Actor) flushDue() bool { return !a.flushAt.IsZero() && !time.Now().Before(a.flushAt) }
 
 func (a *Actor) markDue() bool {
-	return a.saving == nil && a.flushAt.IsZero() && !a.markAt.IsZero() && !time.Now().Before(a.markAt)
+	return !a.split().Journal && a.saving == nil && a.flushAt.IsZero() && !a.markAt.IsZero() && !time.Now().Before(a.markAt)
 }
 
 // tryAgain plans another flush after a failure, which also loads the state.
@@ -226,6 +237,12 @@ func (a *Actor) tryAgain() {
 // flushSoon plans a batch for acks and finished tasks. If finished tasks wait for
 // a plain write already, the batch comes at that time and takes them along.
 func (a *Actor) flushSoon() {
+	if a.split().Journal { // acks need no batch
+		if a.markAt.IsZero() {
+			a.markAt = time.Now().Add(a.registry.config.FlushDelay)
+		}
+		return
+	}
 	if a.flushAt.IsZero() {
 		a.flushAt = earliest(time.Now().Add(a.registry.config.FlushDelay), a.markAt)
 	}
@@ -241,6 +258,14 @@ func (a *Actor) markSoon() {
 }
 
 func (a *Actor) markLater() {
+	if a.journal.hurried > 0 { // others need the memory now, not after more tries
+		a.journal.hurried = maxHurried
+	}
+	if a.ticket != nil { // the scheduler knows when
+		a.ticket.Failed()
+		a.markAt = time.Time{}
+		return
+	}
 	var wait time.Duration
 	a.markRetry, wait = longer(a.markRetry)
 	a.markAt = time.Now().Add(wait)
@@ -248,7 +273,7 @@ func (a *Actor) markLater() {
 
 // cleanLater plans the end of the rows of finished tasks.
 func (a *Actor) cleanLater() {
-	if a.cleanAt.IsZero() && a.state.FinishedRows() > 0 {
+	if a.cleanAt.IsZero() && !a.split().Journal && a.state.FinishedRows() > 0 {
 		a.cleanAt = time.Now().Add(cleanAfter)
 	}
 }
@@ -264,10 +289,23 @@ func (a *Actor) split() userlog.Split { return a.registry.config.Limits.Split }
 func (a *Actor) process(jobs []*job) {
 	flushing, marking := a.flushDue(), a.markDue()
 	jobs = a.stillWanted(jobs)
+	if a.split().Journal {
+		jobs = a.enqueue(jobs)
+		flushing = flushing || a.state == nil && len(a.journal.queue) > 0 // they need it
+	}
 	if len(jobs) == 0 && !flushing && !marking {
 		return
 	}
-	if _, ok := a.registry.term.Current(); !ok {
+	a.save(jobs, flushing, marking)
+	if a.state == nil {
+		a.failQueue()
+	}
+}
+
+// save saves the jobs in a batch, loads the state if there is none, and answers.
+func (a *Actor) save(jobs []*job, flushing, marking bool) {
+	epoch, ok := a.registry.term.Current()
+	if !ok {
 		a.failAll(jobs, ErrUnavailable)
 		if flushing {
 			a.tryAgain() // it may be allowed again later
@@ -276,11 +314,14 @@ func (a *Actor) process(jobs []*job) {
 		}
 		return
 	}
+	if a.split().Journal && a.state != nil && epoch != a.epoch {
+		a.forget() // perhaps the user belongs to another shard now
+	}
 	for range 2 {
 		again, err := a.attempt(jobs, flushing, marking)
 		if err != nil {
 			a.failAll(jobs, ErrUnavailable)
-			if flushing || a.state == nil {
+			if flushing || a.state == nil || a.state.Unsure() {
 				a.tryAgain()
 			} else if marking {
 				a.markLater()
@@ -341,7 +382,15 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		}
 		answers[i], skipped[i] = reply{answer, err}, b.Skips() > skips
 	}
-	if !b.Empty() || flushing || len(ticks) > a.state.Room() || len(ticks) > 0 && a.saving != nil {
+	var along []reply
+	if a.split().Journal {
+		if !b.Empty() || a.state.Unsure() { // Seal adds something
+			if along, err = a.takeAlong(ctx, b); err != nil {
+				return false, err
+			}
+			b.Seal()
+		}
+	} else if !b.Empty() || flushing || len(ticks) > a.state.Room() || len(ticks) > 0 && a.saving != nil {
 		a.planTicks(b, ticks)
 		if a.unclear || a.cleaning {
 			b.Need()
@@ -355,11 +404,13 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		b.Seal()
 	}
 	if b.Empty() {
-		if flushing { // no device has confirmed anything new
+		if a.split().Journal {
+			a.flushed()
+		} else if flushing { // no device has confirmed anything new
 			clear(a.acks)
 			a.flushAt, a.retry = time.Time{}, 0
 		}
-		if a.saving == nil && (len(ticks) > 0 || flushing || marking) {
+		if a.saving == nil && !a.split().Journal && (len(ticks) > 0 || flushing || marking) {
 			a.savePlain(ctx, ticks)
 		}
 		if b.Skips() > 0 && a.registry.config.Limits.Fixes.ConfirmSkips {
@@ -394,7 +445,9 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		for _, j := range ticks {
 			j.answer(nil, nil)
 		}
-		if a.saving != nil {
+		if a.split().Journal {
+			a.tookAlong(along)
+		} else if a.saving != nil {
 			a.saving.taken(a.state)
 		}
 		a.measure()
@@ -406,8 +459,9 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		// It may still happen. The next load finishes or cancels it, unless
 		// Cassandra has not even begun with it. Then only another batch keeps it
 		// out, or collides with it. Without plain writes there nearly always is one.
+		// With the journal, the next claim sets seqs aside, and that keeps it out.
 		m.BatchResults.WithLabelValues("unknown").Inc()
-		a.unclear = a.split().Read
+		a.unclear = a.split().Read && !a.split().Journal
 		a.forget()
 		return false, err
 	}
@@ -416,7 +470,7 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 // apart returns the jobs that only add ticks, if a plain write can save these,
 // and the others.
 func (a *Actor) apart(jobs []*job) (ticks, others []*job) {
-	if !a.split().Receipts || a.state.Deleted {
+	if !a.split().Receipts || a.split().Journal || a.state.Deleted { // with the journal, only jobs for a batch are here
 		return nil, jobs
 	}
 	for _, j := range jobs {
@@ -446,6 +500,12 @@ type plainSave struct {
 	at     time.Time
 	marks  bool       // finished tasks were waiting for it
 	result chan error // gets one value; buffer 1
+
+	// Only with the journal.
+	state   *userlog.State // that the write belongs to
+	batch   *userlog.Batch // what is new; nil: nothing, or a batch has taken it along
+	answers []reply        // for jobs, once it is settled
+	asks    bool           // ZooKeeper is asked after the write
 }
 
 func (s *plainSave) over() <-chan error {
@@ -461,7 +521,7 @@ func (s *plainSave) taken(state *userlog.State) {
 		j.answer(nil, nil)
 	}
 	state.PlainFailed(s.write)
-	s.jobs, s.write.Receipts = nil, nil
+	s.jobs, s.write.Entries = nil, nil
 }
 
 // savePlain starts to save what needs no condition: ticks, finished tasks, and
@@ -486,6 +546,10 @@ func (a *Actor) savePlain(ctx context.Context, ticks []*job) {
 func (a *Actor) plainSaved(err error) {
 	s := a.saving
 	a.saving = nil
+	if a.split().Journal {
+		a.journalSaved(s, err)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, errReplaced) {
 			a.doubt()
@@ -530,7 +594,7 @@ func (a *Actor) writePlain(ctx context.Context, epoch int64, w userlog.PlainWrit
 		results.WithLabelValues("unknown").Inc()
 		return err
 	}
-	if len(w.Receipts) > 0 {
+	if len(w.Entries) > 0 {
 		if err := a.confirm(ctx, epoch); err != nil {
 			results.WithLabelValues("not_confirmed").Inc()
 			return err
@@ -540,16 +604,28 @@ func (a *Actor) writePlain(ctx context.Context, epoch int64, w userlog.PlainWrit
 	return nil
 }
 
-// errReplaced means that this server may not be the master any more.
-var errReplaced = errors.New("there may be a newer master")
+var (
+	// errReplaced means that this server may not be the master any more.
+	errReplaced = errors.New("there may be a newer master")
+	// errNotConfirmed means that ZooKeeper could not say it. Only with the journal:
+	// then a user is not loaded again for that.
+	errNotConfirmed = errors.New("nobody knows whether there is a newer master")
+)
 
 // confirm returns nil if, at some moment after the call, nobody had replaced this
-// server as the master with the number epoch. Its error is errReplaced. It asks
-// ZooKeeper, so it runs in a helper.
+// server as the master with the number epoch. Its errors are errReplaced and
+// errNotConfirmed. It asks ZooKeeper, so it runs in a helper.
 func (a *Actor) confirm(ctx context.Context, epoch int64) error {
-	ctx, cancel := context.WithTimeout(ctx, helperLimit)
+	limit := helperLimit
+	if a.split().Journal {
+		limit = confirmLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	if err := a.registry.term.Confirm(ctx, epoch); err != nil {
+		if a.split().Journal && !errors.Is(err, shardroute.ErrReplaced) {
+			return fmt.Errorf("%w: %w", errNotConfirmed, err)
+		}
 		return fmt.Errorf("%w: %w", errReplaced, err)
 	}
 	return nil
@@ -599,7 +675,7 @@ func (a *Actor) confirmSkips(jobs []*job, answers []reply, skipped []bool) (rest
 			}
 		}
 		return func() {
-			if err != nil && a.epoch == epoch {
+			if errors.Is(err, errReplaced) && a.epoch == epoch {
 				a.doubt()
 				return
 			}
@@ -624,12 +700,33 @@ func (a *Actor) plan(ctx context.Context, op Op, b *userlog.Batch) (any, error) 
 		if !errors.As(err, &need) {
 			return answer, err
 		}
+		if a.split().Journal && need.Key.Kind == userlog.KindID { // it can be in two tables
+			ids := []string{need.Key.Sort}
+			found, err := a.registry.deps.Plain.IDs(ctx, a.user, ids)
+			if err != nil {
+				return nil, errors.Join(errRead, err)
+			}
+			a.state.RememberIDs(ids, found)
+			continue
+		}
 		row, err := a.registry.deps.Log.Row(ctx, a.user, need.Key)
 		if err != nil {
 			return nil, errors.Join(errRead, err)
 		}
 		a.state.Remember(need.Key, row)
 	}
+}
+
+// finished notes that a task is done. Its row goes later.
+func (a *Actor) finished(key string) {
+	if a.split().Journal {
+		if a.state != nil {
+			a.state.Finish(key)
+		}
+		return
+	}
+	a.done[key] = true
+	a.markSoon()
 }
 
 // planWaiting adds acks and finished tasks.
@@ -657,6 +754,10 @@ func (a *Actor) planWaiting(ctx context.Context, b *userlog.Batch) error {
 }
 
 func (a *Actor) flushed() {
+	if a.split().Journal { // acks and finished tasks go with a plain write
+		a.flushAt, a.retry = time.Time{}, 0
+		return
+	}
 	clear(a.acks)
 	clear(a.done)
 	a.flushAt, a.retry = time.Time{}, 0
@@ -676,10 +777,12 @@ func (a *Actor) load(ctx context.Context) error {
 	if (limits.Split.Receipts || limits.Fixes.ConfirmSkips) && !term.Owns(a.user, epoch) {
 		return ErrNewerMaster // that of another shard; Confirm says nothing about it
 	}
-	st, err := a.registry.deps.Log.Claim(ctx, a.user, epoch)
+	since := time.Now()
+	claimed, err := a.claim(ctx, epoch)
 	if err != nil {
 		return err
 	}
+	st := claimed.Static
 	a.epoch = epoch
 	copied := term.Warm(a.user)
 	if copied != nil && copied.Rev != st.Rev {
@@ -698,21 +801,31 @@ func (a *Actor) load(ctx context.Context) error {
 		a.state = userlog.NewState(a.user, limits, st, loaded, now)
 		cache.WithLabelValues("miss").Inc()
 	}
-	if a.numbers.last > 0 && a.numbers.epoch == a.epoch { // nobody else was the owner in between
+	if limits.Split.Journal {
+		lastSeq := claimed.LastSeq
+		if a.keepsSeqs(epoch) {
+			lastSeq = a.numbers.last
+		}
+		if err := a.addJournal(ctx, plain, lastSeq, since); err != nil {
+			a.state = nil
+			return err
+		}
+	} else if a.keepsSeqs(epoch) {
 		a.state.Resume(a.numbers.last)
 	}
 	a.numbers = numbers{}
-	if limits.Split.Read {
+	if limits.Split.Read && !limits.Split.Journal {
 		a.state.AddPlain(plain, now)
 		for device, seq := range a.state.Confirmed() {
 			a.confirmed(device, seq)
 		}
 	}
+	a.reconcileAcks()
 	if a.unclear {
 		a.flushSoon()
 	}
 	a.cleanLater()
-	if a.state.TaskCount() > 0 {
+	if !a.atRest() {
 		a.hinted = true
 	}
 	a.published = 0
@@ -731,6 +844,16 @@ func (a *Actor) load(ctx context.Context) error {
 	}
 	a.measure()
 	return nil
+}
+
+// claim makes this server the owner of the user, and sets numbers aside for plain
+// writes.
+func (a *Actor) claim(ctx context.Context, epoch int64) (userlog.Claimed, error) {
+	var o ClaimOptions
+	if a.split().Journal && !a.keepsSeqs(epoch) {
+		o.Reserve = reserveSeqs
+	}
+	return a.registry.deps.Log.Claim(ctx, a.user, epoch, o)
 }
 
 // read reads what the user has: the log, if there is no copy of it, and what plain
@@ -764,7 +887,7 @@ func (a *Actor) forget() {
 // afterConflict finds out why a batch was refused. A nil error means that the
 // state is good for another plan, or that it will be loaded again.
 func (a *Actor) afterConflict(ctx context.Context, b *userlog.Batch) error {
-	st, err := a.registry.deps.Log.Claim(ctx, a.user, a.epoch)
+	st, err := a.registry.deps.Log.Claim(ctx, a.user, a.epoch, ClaimOptions{})
 	if err != nil {
 		a.forget()
 		return err
@@ -791,7 +914,7 @@ func (a *Actor) measure() {
 	if a.state != nil {
 		bytes, tasks = a.state.Bytes(), a.state.TaskCount()
 		if tasks > 0 {
-			oldest = createdMs(a.state.Tasks()[0].TaskRow)
+			oldest = createdMs(a.state.Oldest())
 		}
 	}
 	a.waiting.Store(int64(tasks))
@@ -815,11 +938,22 @@ func createdMs(t *chatv1.TaskRow) int64 {
 
 // quiet reports whether nothing would be lost or repeated by stopping now.
 func (a *Actor) quiet() bool {
-	return len(a.inbox) == 0 && len(a.own) == 0 && a.flushAt.IsZero() && a.markAt.IsZero() && a.saving == nil && !a.sending && !a.pushing()
+	if len(a.inbox) > 0 || len(a.own) > 0 || !a.flushAt.IsZero() || a.saving != nil || a.sending || a.pushing() || !a.delivery.quiet() {
+		return false
+	}
+	if a.split().Journal { // saveFacts comes last
+		return len(a.journal.queue) == 0 && a.journal.round == nil && !a.journal.ticking
+	}
+	return a.markAt.IsZero()
 }
 
 // canIdle reports whether the actor may stop once it was not used for long.
-func (a *Actor) canIdle() bool { return a.quiet() && (a.state == nil || a.state.TaskCount() == 0) }
+func (a *Actor) canIdle() bool {
+	if !a.quiet() || a.state != nil && !a.atRest() {
+		return false
+	}
+	return !a.split().Journal || a.markAt.IsZero() && !a.unconfirmed()
+}
 
 func (a *Actor) idle() bool {
 	return a.canIdle() && time.Since(a.lastUsed) >= a.registry.config.Idle
@@ -830,14 +964,18 @@ func (a *Actor) idle() bool {
 // left, the hint stays, and the sweep starts the user again. The rows of finished
 // tasks go before it, so that a new master deletes them if this one cannot.
 func (a *Actor) leave() bool {
-	if a.state != nil && (a.state.FinishedRows() > 0 || a.split().Tasks && len(a.done) > 0) {
-		a.clean()
-		if a.process(nil); !a.flushAt.IsZero() {
-			return a.fenced // it failed, and is tried again unless there is a newer master
+	if a.split().Journal {
+		a.saveFacts()
+	} else {
+		if a.state != nil && (a.state.FinishedRows() > 0 || a.split().Tasks && len(a.done) > 0) {
+			a.clean()
+			if a.process(nil); !a.flushAt.IsZero() {
+				return a.fenced // it failed, and is tried again unless there is a newer master
+			}
 		}
+		a.saveRest()
 	}
-	a.saveRest()
-	if a.hinted && a.state != nil && a.state.TaskCount() == 0 {
+	if a.hinted && a.state != nil && a.atRest() {
 		if err := a.registry.deps.Hints.DeleteHints(context.WithoutCancel(a.ctx), a.user, a.epoch); err != nil {
 			a.log.Warn("a hint was not deleted; the sweep looks at the user again", "err", err)
 		}
@@ -861,6 +999,10 @@ func (a *Actor) end() {
 	a.settle() // its callers get the true answer
 	switch {
 	case a.fenced:
+	case a.split().Journal:
+		if a.ctx.Err() != nil { // otherwise leave has done it
+			a.saveFacts()
+		}
 	case !a.flushAt.IsZero() && len(a.acks)+len(a.done) > 0:
 		if time.Now().Before(a.flushAt) {
 			a.flushAt = time.Now()
@@ -870,6 +1012,7 @@ func (a *Actor) end() {
 	case a.ctx.Err() != nil: // otherwise leave has done it
 		a.saveRest()
 	}
+	a.giveUpAcks()
 	a.registry.leave(a, true)
 	a.stop()
 	for { // nobody can add a job after leave
@@ -882,6 +1025,8 @@ func (a *Actor) end() {
 		break
 	}
 	a.failAll(a.own, ErrUnavailable)
+	a.failAll(a.journal.round, ErrUnavailable)
+	a.failQueue()
 	a.registry.resize(-a.bytes)
 	close(a.stopped) // helpers that want to report a result give up
 	a.helpers.Wait()

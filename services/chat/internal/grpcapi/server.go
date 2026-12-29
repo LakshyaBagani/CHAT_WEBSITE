@@ -45,6 +45,9 @@ type Deps struct {
 	Log     *slog.Logger
 	// Stopping ends the streams to the slaves.
 	Stopping <-chan struct{}
+	// Journal: a caller of Append hears who has the entries also if one of the logs
+	// takes longer than he waits.
+	Journal bool
 }
 
 type server struct {
@@ -83,7 +86,7 @@ func parse(user, device string) (userlog.UserID, userlog.DeviceID, error) {
 func do[Req, Resp any](ctx context.Context, s *server, u userlog.UserID, prepare cluster.Prepare, req *Req,
 	call func(chatv1.ChatServiceClient, context.Context, *Req, ...grpc.CallOption) (*Resp, error),
 ) (resp *Resp, here bool, err error) {
-	answer, here, err := s.Router.Do(ctx, u, prepare, func(ctx context.Context, conn *grpc.ClientConn) (err error) {
+	answer, here, err := s.Router.Do(ctx, u, prepare, func(ctx context.Context, conn grpc.ClientConnInterface) (err error) {
 		resp, err = call(chatv1.NewChatServiceClient(conn), ctx, req)
 		return err
 	})
@@ -187,6 +190,7 @@ func (s *server) checkGroup(ctx context.Context, op *userlog.Send) error {
 		op.Refusal = chatv1.SendResult_SEND_RESULT_NOT_MEMBER
 	default:
 		op.Admin, op.AdminsOnly = group.Roles[op.Sender.UserId] == access.Admin, group.AdminsOnly
+		op.GroupVersion = group.Version
 	}
 	return nil
 }
@@ -329,7 +333,14 @@ func (s *server) Append(ctx context.Context, r *chatv1.AppendRequest) (*chatv1.A
 			return nil, err
 		}
 	}
-	return &chatv1.AppendResponse{Results: s.Router.Append(ctx, r.Items)}, nil
+	if !s.Journal {
+		return &chatv1.AppendResponse{Results: s.Router.Append(ctx, r.Items)}, nil
+	}
+	results, err := s.Router.AppendFor(ctx, r.Items)
+	if err != nil {
+		return nil, err
+	}
+	return &chatv1.AppendResponse{Results: results}, nil
 }
 
 func checkItem(item *chatv1.AppendItem) error {

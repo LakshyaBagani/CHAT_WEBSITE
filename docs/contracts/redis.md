@@ -21,7 +21,7 @@ With TLS, the certificate must have the host of `REDIS_ADDR` as a name and be si
 | Key | Type | Content | Writer | Readers | TTL |
 |---|---|---|---|---|---|
 | `acl:user:{user_id}` | hash | `_v` version, `_s` `active` or `deleted`, and one field `<blocked user id>` = `1` for each person this user blocked | User | Chat, Call, Presence | none |
-| `acl:group:{group_id}` | hash | `_v` version, `_send` `all` or `admins`, and one field `<user id>` = `m` or `a` for each member | Group | Chat, Call, Presence | none |
+| `acl:group:{group_id}` | hash | `_v` version, `_send` `all` or `admins`, and one field `<user id>` = `m` or `a` for each member. Only with `GROUP_SEND_JOIN_TIMES`, also `_j:<user id>` = the time in ms when the member joined; it comes and goes together with the role | Group | Chat, Call, Presence | none |
 | `profile:{user_id}` | string | `Profile` protobuf | User | User | 1 hour |
 | `link:{link_id}` | hash | `secret_hash`, `code`, `state` `waiting` or `approved`, `user_id`, `device_id`, `name` | User | User | 3 minutes |
 | `link:code:{code}` | string | link id | User | User | 3 minutes |
@@ -56,7 +56,7 @@ After the write, the owner calls `WAIT <REDIS_WAIT_REPLICAS> 100`. In production
 
 - Direct chat from A to B: `HMGET acl:user:B _v _s A` and `HMGET acl:user:A _v _s B` in one pipeline.
 - Send to a group: `HMGET acl:group:G _v _send A`.
-- Copy to a group: `HGETALL acl:group:G`.
+- Copy to a group: `HGETALL acl:group:G`. Fields that begin with `_` are not members. With `CHAT_JOURNAL`, if `_v` is lower than the version that allowed the message, Chat calls `LoadGroupAcl` instead.
 - `_v` missing means a miss: call the owner's `LoadUserAcl` or `LoadGroupAcl`. It fills the key and returns the data.
 - **Fail closed.** If neither Redis nor the owner answers, the caller answers "try again". It never guesses.
 

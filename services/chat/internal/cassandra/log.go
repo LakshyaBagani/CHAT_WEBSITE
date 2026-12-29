@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
@@ -54,6 +55,15 @@ func (s *Store) static(ctx context.Context, u userlog.UserID) (st userlog.Static
 	return st, owned, err
 }
 
+// savedSeq is log_seq as it is in the database: null until a user has a number or
+// a batch.
+func savedSeq(rev, logSeq int64) any {
+	if rev == 0 && logSeq == 0 {
+		return nil
+	}
+	return logSeq
+}
+
 func value[T any](p *T) (v T) {
 	if p != nil {
 		v = *p
@@ -62,39 +72,48 @@ func value[T any](p *T) (v T) {
 }
 
 // Claim implements actor.LogStore.
-func (s *Store) Claim(ctx context.Context, u userlog.UserID, epoch int64) (userlog.Static, error) {
+func (s *Store) Claim(ctx context.Context, u userlog.UserID, epoch int64, o actor.ClaimOptions) (userlog.Claimed, error) {
 	for range claimTries {
 		st, owned, err := s.static(ctx, u)
 		if err != nil {
-			return st, err
+			return userlog.Claimed{}, err
 		}
 		if st.OwnerEpoch > epoch {
-			return st, actor.ErrNewerMaster
+			return userlog.Claimed{Static: st, LastSeq: st.LogSeq}, actor.ErrNewerMaster
 		}
-		if owned && st.OwnerEpoch == epoch {
-			return st, nil
+		if owned && st.OwnerEpoch == epoch && o.Reserve == 0 {
+			return userlog.Claimed{Static: st, LastSeq: st.LogSeq}, nil
+		}
+		var oldOwner, oldRev any // null for a new user
+		if owned {
+			oldOwner, oldRev = st.OwnerEpoch, st.Rev
 		}
 		query := s.session.Query(`UPDATE user_log SET owner_epoch = ?, rev = ? WHERE user_id = ? IF owner_epoch = ? AND rev = ?`,
-			epoch, st.Rev, gocql.UUID(u), st.OwnerEpoch, st.Rev)
-		if !owned {
-			query = s.session.Query(`UPDATE user_log SET owner_epoch = ?, rev = ? WHERE user_id = ? IF owner_epoch = ? AND rev = ?`,
-				epoch, int64(0), gocql.UUID(u), nil, nil)
+			epoch, st.Rev, gocql.UUID(u), oldOwner, oldRev)
+		if o.Reserve > 0 {
+			// A claim can raise log_seq without a new rev. Then the seqs that this one
+			// returns would be wrong, or it would set a lower one, and seqs would be given
+			// out twice.
+			query = s.session.Query(`UPDATE user_log SET owner_epoch = ?, rev = ?, log_seq = ? WHERE user_id = ? IF owner_epoch = ? AND rev = ? AND log_seq = ?`,
+				epoch, st.Rev, st.LogSeq+o.Reserve, gocql.UUID(u), oldOwner, oldRev, savedSeq(st.Rev, st.LogSeq))
 		}
 		var applied bool
 		err = s.once(ctx, "claim", writeLimit, func(ctx context.Context) (err error) {
 			applied, err = query.MapScanCASContext(ctx, map[string]any{})
 			return err
 		})
+		c := userlog.Claimed{Static: st, LastSeq: st.LogSeq}
 		if err != nil {
-			return st, fmt.Errorf("cassandra: claim: %w: %w", actor.ErrUnknown, err)
+			return c, fmt.Errorf("cassandra: claim: %w: %w", actor.ErrUnknown, err)
 		}
 		if applied {
-			st.OwnerEpoch = epoch
-			return st, nil
+			c.OwnerEpoch = epoch
+			c.LogSeq += o.Reserve
+			return c, nil
 		}
 		// Another master, or a late write of the old one, was faster. Look again.
 	}
-	return userlog.Static{}, fmt.Errorf("cassandra: claim: %w", actor.ErrConflict)
+	return userlog.Claimed{}, fmt.Errorf("cassandra: claim: %w", actor.ErrConflict)
 }
 
 // Load implements actor.LogStore.
@@ -262,9 +281,16 @@ func (s *Store) Write(ctx context.Context, u userlog.UserID, epoch int64, b *use
 	id := gocql.UUID(u)
 	batch := s.session.Batch(gocql.LoggedBatch).DefaultTimestamp(false)
 	st := b.Static
-	batch.Query(`UPDATE user_log SET rev = ?, log_seq = ?, last_saved_at_ms = ?, delivered_seq = ?, deleted = ?, devices_checked_at_ms = ?
-		WHERE user_id = ? IF owner_epoch = ? AND rev = ?`,
-		b.ToRev, st.LogSeq, st.LastSavedAtMs, st.DeliveredSeq, st.Deleted, st.DevicesCheckedAtMs, id, epoch, b.FromRev)
+	change := `UPDATE user_log SET rev = ?, log_seq = ?, last_saved_at_ms = ?, delivered_seq = ?, deleted = ?, devices_checked_at_ms = ?
+		WHERE user_id = ? IF owner_epoch = ? AND rev = ?`
+	values := []any{b.ToRev, st.LogSeq, st.LastSavedAtMs, st.DeliveredSeq, st.Deleted, st.DevicesCheckedAtMs, id, epoch, b.FromRev}
+	if b.FromLogSeq > 0 {
+		// A claim that sets seqs aside keeps rev. Plain entries get these seqs, so it
+		// must keep out a batch from before it that comes late.
+		change += ` AND log_seq = ?`
+		values = append(values, b.FromLogSeq)
+	}
+	batch.Query(change, values...)
 	if st.Deleted {
 		for _, kind := range userlog.Kinds {
 			if kind == userlog.KindHidden && !s.Hidden {
@@ -300,9 +326,22 @@ func (s *Store) Write(ctx context.Context, u userlog.UserID, epoch int64, b *use
 	return s.execute(ctx, batch)
 }
 
+// countRows counts what a batch changes, for every try. The deletion of a range is
+// one change: Cassandra writes one marker for it.
+func (s *Store) countRows(operation string, batch *gocql.Batch) {
+	for _, e := range batch.Entries {
+		change := "put"
+		if strings.HasPrefix(e.Stmt, "DELETE") {
+			change = "delete"
+		}
+		s.metrics.Rows.WithLabelValues(operation, change).Inc()
+	}
+}
+
 // execute runs a conditional batch once. Every error counts as unknown: the
 // batch may have been saved, or may still be.
 func (s *Store) execute(ctx context.Context, batch *gocql.Batch) error {
+	s.countRows("write", batch)
 	var applied bool
 	err := s.once(ctx, "write", writeLimit, func(ctx context.Context) (err error) {
 		var iter *gocql.Iter

@@ -118,20 +118,28 @@ func (b *Batch) noteComplete(device string, seq int64) {
 
 // exceptions returns the times that a tick says nothing about: when messages have
 // expired and, in a direct chat, when the sender was blocked.
-func (b *Batch) exceptions(key tickKey, upTo *commonv1.Position) (except []*chatv1.TimeRange) {
+func (b *Batch) exceptions(key tickKey, upTo *commonv1.Position) []*chatv1.TimeRange {
+	var expired *chatv1.HiddenRow
+	if b.s.limits.Fixes.ExpiredTicks {
+		expired, _ = b.expired()
+	}
+	return b.s.exceptions(key, upTo, expired, b.hidden(key.sender))
+}
+
+// exceptions gets the row of everybody, or nil, and the one of the sender.
+func (s *State) exceptions(key tickKey, upTo *commonv1.Position, expired, blocked *chatv1.HiddenRow) (except []*chatv1.TimeRange) {
 	direct := key.kind == commonv1.ChatKind_CHAT_KIND_DIRECT
 	var all []*chatv1.TimeRange
-	if b.s.limits.Fixes.ExpiredTicks {
-		row, _ := b.expired()
-		for _, r := range row.GetRanges() {
+	if s.limits.Fixes.ExpiredTicks {
+		for _, r := range expired.GetRanges() {
 			if !direct { // the position has the time of the sender's log
 				r = &chatv1.TimeRange{FirstMs: r.FirstMs - copyDelay.Milliseconds(), LastMs: r.LastMs}
 			}
 			all = append(all, r)
 		}
 	}
-	if b.s.limits.Fixes.BlockedTicks && direct {
-		all = append(all, b.hidden(key.sender).GetRanges()...)
+	if s.limits.Fixes.BlockedTicks && direct {
+		all = append(all, blocked.GetRanges()...)
 		slices.SortStableFunc(all, func(a, b *chatv1.TimeRange) int { return cmp.Compare(a.FirstMs, b.FirstMs) })
 	}
 	for _, r := range all {

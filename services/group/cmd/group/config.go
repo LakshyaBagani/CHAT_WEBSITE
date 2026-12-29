@@ -21,8 +21,9 @@ type settings struct {
 	UserAddr      string         `env:"USER_ADDR"`
 
 	MaxGroupMembers int `env:"MAX_GROUP_MEMBERS" default:"1024"`
-	// JoinTimes tells the apps when each member joined, so that a new one does not
-	// count for the ticks of older messages.
+	// JoinTimes tells the apps and the Chat service when each member joined, so that
+	// a new one gets no older message and does not count for its ticks. All servers
+	// of this service must have this version first.
 	JoinTimes bool `env:"GROUP_SEND_JOIN_TIMES" default:"false"`
 }
 
