@@ -28,6 +28,7 @@ type route struct {
 	unconfirmed []int64 // seqs that were sent and not confirmed
 	oldest      time.Time
 	pushing     bool
+	early       int64 // confirmed while a push was on its way, perhaps by that one
 }
 
 // lastSent is the highest seq that was sent and not confirmed, or 0.
@@ -86,8 +87,12 @@ func (a *Actor) startWork() {
 	for device, r := range a.routes {
 		if at := r.resendAt(); !at.IsZero() && !now.Before(at) {
 			r.sent, r.unconfirmed = r.acked, nil
+			a.state.ResetGroups(device)
 		}
 		a.push(device, r, now)
+	}
+	if a.startGroups(now); a.state == nil {
+		return
 	}
 	a.startTasks(now)
 	if a.split().Journal {
@@ -116,7 +121,8 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 		upTo = list[len(list)-1].Seq
 	}
 	r.pushing = true
-	to, user, deps := r.Route, a.user, a.registry.deps
+	a.givenTo[device] = max(a.givenTo[device], upTo)
+	to := r.Route
 	var gaps []userlog.Gap
 	if !inMemory && a.split().Journal {
 		gaps = a.state.GapsIn(from, upTo)
@@ -146,23 +152,29 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 				return func() { a.pushed(device, to, nil, upTo, PushQueued) }
 			}
 		}
-		entries := make([]*chatv1.LogEntry, len(list))
-		for i, e := range list {
-			entries[i] = forDevice(user, device, e.LogEntry)
-		}
-		outcome, err := deps.Devices.Push(ctx, to, device, entries)
-		if err != nil && ctx.Err() == nil {
-			a.log.Warn("cannot reach a device", logging.KeyDeviceID, device, "err", err)
-		}
-		if outcome == PushQueued {
-			for _, e := range list {
-				if !e.SavedAt.IsZero() {
-					deps.Metrics.DeliverySeconds.Observe(time.Since(e.SavedAt).Seconds())
-				}
-			}
-		}
+		entries, outcome := a.deliver(ctx, to, device, list)
 		return func() { a.pushed(device, to, entries, upTo, outcome) }
 	})
+}
+
+// deliver sends entries to a device. It runs in a helper.
+func (a *Actor) deliver(ctx context.Context, to Route, device userlog.DeviceID, list []userlog.Entry) (entries []*chatv1.LogEntry, outcome PushOutcome) {
+	entries = make([]*chatv1.LogEntry, len(list))
+	for i, e := range list {
+		entries[i] = forDevice(a.user, device, e.LogEntry)
+	}
+	outcome, err := a.registry.deps.Devices.Push(ctx, to, device, entries)
+	if err != nil && ctx.Err() == nil {
+		a.log.Warn("cannot reach a device", logging.KeyDeviceID, device, "err", err)
+	}
+	if outcome == PushQueued {
+		for _, e := range list {
+			if !e.SavedAt.IsZero() {
+				a.registry.deps.Metrics.DeliverySeconds.Observe(time.Since(e.SavedAt).Seconds())
+			}
+		}
+	}
+	return entries, outcome
 }
 
 // withTicks adds the ticks that plain writes have saved to a page of messages.
@@ -201,6 +213,8 @@ func (a *Actor) pushed(device userlog.DeviceID, to Route, entries []*chatv1.LogE
 		return // the device has another connection now
 	}
 	r.pushing = false
+	early := r.early
+	r.early = 0
 	switch outcome {
 	case PushQueued:
 		if len(r.unconfirmed) == 0 {
@@ -213,6 +227,9 @@ func (a *Actor) pushed(device userlog.DeviceID, to Route, entries []*chatv1.LogE
 		}
 		r.sent = max(r.sent, upTo)
 		a.lookupWait = 0
+		if a.shared() && a.state != nil && slices.ContainsFunc(entries, func(e *chatv1.LogEntry) bool { return e.Seq == early }) {
+			a.confirmed(device, early, to.Conn)
+		}
 	case PushNoRoute:
 		a.connectionEnded(device, to.Conn)
 	case PushFailed:
@@ -234,8 +251,9 @@ func (a *Actor) attach(device userlog.DeviceID, to Route, saved int64) {
 		cursor = a.state.Cursor(device)
 	}
 	if saved > cursor {
-		a.confirmed(device, saved)
+		a.confirmed(device, saved, "")
 	}
+	a.state.ResetGroups(device)
 	start := max(cursor, min(a.acks[device], a.state.Settled()))
 	a.routes[device] = &route{Route: to, acked: start, sent: start}
 }
@@ -251,9 +269,14 @@ func (a *Actor) connectionEnded(device userlog.DeviceID, conn string) {
 	}
 }
 
-// confirmed notes an ack. It is saved together with others.
-func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
+// confirmed notes an ack. It is saved together with others. An ack for more than the
+// device can have counts only as far as it can be true: the rest would be deleted, and
+// its senders would see double ticks.
+func (a *Actor) confirmed(device userlog.DeviceID, seq int64, conn string) {
+	said := seq
+	seq = min(seq, max(a.loadedTo, a.givenTo[device]))
 	patient := a.split().Progress
+	raw := seq
 	if patient { // it may stay here for long, and must not confirm what comes later
 		seq = min(seq, a.state.Settled())
 	}
@@ -267,6 +290,12 @@ func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
 			a.flushSoon()
 		}
 	}
+	if a.shared() {
+		if !a.confirmedGroups(device, said, conn) {
+			return // what waits for an ack still does, and is sent again
+		}
+		seq = raw // messages of groups have seqs above those in the log
+	}
 	r := a.routes[device]
 	if r == nil || seq <= r.acked {
 		return
@@ -278,6 +307,26 @@ func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
 	}
 	r.unconfirmed = r.unconfirmed[n:]
 	r.oldest = time.Now()
+}
+
+// confirmedGroups notes an ack for messages of groups. Their seqs are only of this master,
+// but those of the log are not. A device that has the entry 68 from the next master already
+// says 68 to this one too, and that is not true for a message of a group that got 66 here.
+// So 68 counts for what is below it only if this master has sent it, on this connection.
+// It reports false if the device may not have a message of a group that was sent to it.
+func (a *Actor) confirmedGroups(device userlog.DeviceID, seq int64, conn string) bool {
+	r := a.routes[device]
+	if r != nil && r.Conn != conn {
+		r = nil // what was sent on another connection can be lost
+	}
+	sent := r != nil && slices.Contains(r.unconfirmed, seq)
+	if r != nil && !sent && r.pushing {
+		r.early = max(r.early, seq)
+	}
+	if a.state.AckGroups(device, seq, sent) {
+		a.flushSoon()
+	}
+	return !a.state.GroupsSent(device, seq)
 }
 
 func (a *Actor) closeDevice(id string, loggedOut bool) {
@@ -305,6 +354,9 @@ func (a *Actor) closeDevice(id string, loggedOut bool) {
 
 // findRoutes plans a look into Redis.
 func (a *Actor) findRoutes(after time.Duration) {
+	if a.registry.config.Limits.Group {
+		return
+	}
 	a.lookupAt = earliest(a.lookupAt, time.Now().Add(after))
 }
 

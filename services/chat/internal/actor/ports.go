@@ -74,6 +74,37 @@ type HintStore interface {
 	DeleteHints(ctx context.Context, u userlog.UserID, epoch int64) error
 }
 
+// SharedGroups is what the actors of users need with Limits.Shared.
+type SharedGroups struct {
+	Rows  GroupRows
+	Stays Memberships
+	Hints HintReader
+}
+
+// GroupRows reads the logs of groups. Only messages that count are in them.
+type GroupRows interface {
+	// MessagesAfter reads what comes after a seq, in order. more is false if that is
+	// all there is.
+	MessagesAfter(ctx context.Context, group string, after int64, limit int) (rows []userlog.GroupRow, more bool, err error)
+	// MessagesBefore reads what comes before a seq, the newest first, with the times
+	// when they were written. Fewer than limit means that there are no more. before 0:
+	// from the end.
+	MessagesBefore(ctx context.Context, group string, before int64, limit int) ([]userlog.GroupRow, error)
+}
+
+// Memberships knows when users were in groups.
+type Memberships interface {
+	// Stays returns the times in which a user was in a group. They are complete for
+	// messages with versions from lowest to highest; 0 and 0: for all of the last 30 days.
+	Stays(ctx context.Context, group string, u userlog.UserID, lowest, highest int64) ([]userlog.Stay, error)
+}
+
+// HintReader looks for hints of one user.
+type HintReader interface {
+	// HasHint reports whether there is a hint, of any number.
+	HasHint(ctx context.Context, u userlog.UserID) (bool, error)
+}
+
 // Route is where a device is connected.
 type Route struct {
 	Server string // host:port of the Connection server

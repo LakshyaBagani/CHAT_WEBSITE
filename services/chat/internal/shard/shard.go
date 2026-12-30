@@ -42,6 +42,7 @@ type Peers interface {
 type Deps struct {
 	Actors     actor.Config
 	ActorDeps  actor.Deps
+	Groups     *GroupLogs // nil: groups have no logs
 	Budget     *actor.Budget
 	Hints      Hints
 	Peers      Peers
@@ -68,9 +69,16 @@ type Shard struct {
 	stopFollowing context.CancelFunc
 }
 
+// GroupLogs is what the actors for the logs of groups need.
+type GroupLogs struct {
+	Actors actor.Config
+	Deps   actor.Deps
+}
+
 type leadership struct {
 	term   *shardroute.Term
 	actors *actor.Registry
+	groups *actor.Registry // nil without Deps.Groups
 	hub    *Hub
 }
 
@@ -112,15 +120,32 @@ func (s *Shard) ID() shardroute.ShardID { return s.id }
 // Actors returns the actors for a user. It is false if this server is not the
 // master for the user, or must not accept work now.
 func (s *Shard) Actors(u userlog.UserID) (*actor.Registry, bool) {
-	l := s.leader.Load()
+	l := s.leads(u)
 	if l == nil {
 		return nil, false
 	}
-	grant, ok := l.term.Current()
-	if !ok || shardOf(grant.Ring, u) != s.id {
+	return l.actors, true
+}
+
+// Groups is Actors for the log of a group. It is also false without Deps.Groups.
+func (s *Shard) Groups(group userlog.UserID) (*actor.Registry, bool) {
+	l := s.leads(group)
+	if l == nil || l.groups == nil {
 		return nil, false
 	}
-	return l.actors, true
+	return l.groups, true
+}
+
+// leads returns this server's leadership if it may work for the owner of a log now.
+func (s *Shard) leads(owner userlog.UserID) *leadership {
+	l := s.leader.Load()
+	if l == nil {
+		return nil
+	}
+	if grant, ok := l.term.Current(); !ok || shardOf(grant.Ring, owner) != s.id {
+		return nil
+	}
+	return l
 }
 
 // Join adds a slave that follows this master. It is false if this server is not
@@ -171,6 +196,10 @@ func (s *Shard) lead(ctx context.Context, term *shardroute.Term) {
 	deps.Slaves = hub
 	l := &leadership{term: term, hub: hub}
 	l.actors = actor.NewRegistry(s.deps.Actors, deps, mastership(s.id, term, s.copies.take), s.deps.Budget)
+	if g := s.deps.Groups; g != nil {
+		cold := func(userlog.UserID) *userlog.State { return nil } // the slaves have no copies
+		l.groups = actor.NewRegistry(g.Actors, g.Deps, mastership(s.id, term, cold), s.deps.Budget)
+	}
 	s.leader.Store(l)
 	master := s.deps.Metrics.Master.WithLabelValues(string(s.id))
 	master.Set(1)
@@ -181,6 +210,9 @@ func (s *Shard) lead(ctx context.Context, term *shardroute.Term) {
 	s.leader.Store(nil)
 	hub.Close()
 	l.actors.Close()
+	if l.groups != nil {
+		l.groups.Close()
+	}
 	s.copies.clear()
 }
 
@@ -195,7 +227,11 @@ func (s *Shard) work(ctx context.Context, l *leadership, start time.Time) {
 		if grant, ok := l.term.Current(); ok {
 			epoch.Set(float64(grant.Epoch))
 			if ring != nil && grant.Ring != ring {
-				l.actors.Drop(func(u userlog.UserID) bool { return shardOf(grant.Ring, u) != s.id })
+				moved := func(u userlog.UserID) bool { return shardOf(grant.Ring, u) != s.id }
+				l.actors.Drop(moved)
+				if l.groups != nil {
+					l.groups.Drop(moved)
+				}
 				sweep.Reset(0) // for the slots that this shard has gained
 			}
 			ring = grant.Ring

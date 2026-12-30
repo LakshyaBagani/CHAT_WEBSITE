@@ -353,10 +353,12 @@ func (x *SendResponse) GetLastId() string {
 }
 
 type AckLogRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	DeviceId      string                 `protobuf:"bytes,2,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
-	Seq           int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	UserId   string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	DeviceId string                 `protobuf:"bytes,2,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	Seq      int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	// The connection on which the device said it.
+	ConnId        string `protobuf:"bytes,4,opt,name=conn_id,json=connId,proto3" json:"conn_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -410,6 +412,13 @@ func (x *AckLogRequest) GetSeq() int64 {
 		return x.Seq
 	}
 	return 0
+}
+
+func (x *AckLogRequest) GetConnId() string {
+	if x != nil {
+		return x.ConnId
+	}
+	return ""
 }
 
 type AckLogResponse struct {
@@ -1081,8 +1090,13 @@ type AppendItem struct {
 	// If it is set, the log must already have this message. Without it the entry
 	// is not saved, and the result is OUT_OF_ORDER.
 	AfterMessageId string `protobuf:"bytes,3,opt,name=after_message_id,json=afterMessageId,proto3" json:"after_message_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The log of the group has the message, at this place. With shared, the user's own log
+	// does not need a copy: he reads it there. An older server takes no notice and saves a
+	// copy, which is right too. The sender gets one as well, only for the number.
+	Place         *LogPlace `protobuf:"bytes,4,opt,name=place,proto3" json:"place,omitempty"`
+	Shared        bool      `protobuf:"varint,5,opt,name=shared,proto3" json:"shared,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AppendItem) Reset() {
@@ -1136,6 +1150,20 @@ func (x *AppendItem) GetAfterMessageId() string {
 	return ""
 }
 
+func (x *AppendItem) GetPlace() *LogPlace {
+	if x != nil {
+		return x.Place
+	}
+	return nil
+}
+
+func (x *AppendItem) GetShared() bool {
+	if x != nil {
+		return x.Shared
+	}
+	return false
+}
+
 type AppendResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Same order as the items.
@@ -1181,6 +1209,178 @@ func (x *AppendResponse) GetResults() []AppendResult {
 	return nil
 }
 
+// GroupAppendRequest adds a message to the log of a group. Chat servers call it among
+// themselves, and only with CHAT_GROUP_LOG. An older server does not have the call: it
+// would take the group for a user.
+type GroupAppendRequest struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	GroupId string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	Entry   *LogEntry              `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
+	// As in AppendItem.
+	AfterMessageId string `protobuf:"bytes,3,opt,name=after_message_id,json=afterMessageId,proto3" json:"after_message_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *GroupAppendRequest) Reset() {
+	*x = GroupAppendRequest{}
+	mi := &file_chat_v1_chat_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupAppendRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupAppendRequest) ProtoMessage() {}
+
+func (x *GroupAppendRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_chat_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupAppendRequest.ProtoReflect.Descriptor instead.
+func (*GroupAppendRequest) Descriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *GroupAppendRequest) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *GroupAppendRequest) GetEntry() *LogEntry {
+	if x != nil {
+		return x.Entry
+	}
+	return nil
+}
+
+func (x *GroupAppendRequest) GetAfterMessageId() string {
+	if x != nil {
+		return x.AfterMessageId
+	}
+	return ""
+}
+
+type GroupAppendResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Result AppendResult           `protobuf:"varint,1,opt,name=result,proto3,enum=chat.v1.AppendResult" json:"result,omitempty"`
+	// Where the group has the entry, if the result is DONE. A repeat gets the same place.
+	// Not set for a message that has expired.
+	Place         *LogPlace `protobuf:"bytes,2,opt,name=place,proto3" json:"place,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupAppendResponse) Reset() {
+	*x = GroupAppendResponse{}
+	mi := &file_chat_v1_chat_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupAppendResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupAppendResponse) ProtoMessage() {}
+
+func (x *GroupAppendResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_chat_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupAppendResponse.ProtoReflect.Descriptor instead.
+func (*GroupAppendResponse) Descriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *GroupAppendResponse) GetResult() AppendResult {
+	if x != nil {
+		return x.Result
+	}
+	return AppendResult_APPEND_RESULT_UNSPECIFIED
+}
+
+func (x *GroupAppendResponse) GetPlace() *LogPlace {
+	if x != nil {
+		return x.Place
+	}
+	return nil
+}
+
+// LogPlace is where a log has an entry.
+type LogPlace struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Seq   int64                  `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	// The entry before it. Not set if that is not in memory any more.
+	PrevSeq       *int64 `protobuf:"varint,2,opt,name=prev_seq,json=prevSeq,proto3,oneof" json:"prev_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LogPlace) Reset() {
+	*x = LogPlace{}
+	mi := &file_chat_v1_chat_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LogPlace) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LogPlace) ProtoMessage() {}
+
+func (x *LogPlace) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_chat_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LogPlace.ProtoReflect.Descriptor instead.
+func (*LogPlace) Descriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *LogPlace) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *LogPlace) GetPrevSeq() int64 {
+	if x != nil && x.PrevSeq != nil {
+		return *x.PrevSeq
+	}
+	return 0
+}
+
 type FollowRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ShardId       string                 `protobuf:"bytes,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
@@ -1190,7 +1390,7 @@ type FollowRequest struct {
 
 func (x *FollowRequest) Reset() {
 	*x = FollowRequest{}
-	mi := &file_chat_v1_chat_proto_msgTypes[19]
+	mi := &file_chat_v1_chat_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1202,7 +1402,7 @@ func (x *FollowRequest) String() string {
 func (*FollowRequest) ProtoMessage() {}
 
 func (x *FollowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_chat_proto_msgTypes[19]
+	mi := &file_chat_v1_chat_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1215,7 +1415,7 @@ func (x *FollowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowRequest.ProtoReflect.Descriptor instead.
 func (*FollowRequest) Descriptor() ([]byte, []int) {
-	return file_chat_v1_chat_proto_rawDescGZIP(), []int{19}
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *FollowRequest) GetShardId() string {
@@ -1244,7 +1444,7 @@ type CacheUpdate struct {
 
 func (x *CacheUpdate) Reset() {
 	*x = CacheUpdate{}
-	mi := &file_chat_v1_chat_proto_msgTypes[20]
+	mi := &file_chat_v1_chat_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1256,7 +1456,7 @@ func (x *CacheUpdate) String() string {
 func (*CacheUpdate) ProtoMessage() {}
 
 func (x *CacheUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_chat_proto_msgTypes[20]
+	mi := &file_chat_v1_chat_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1269,7 +1469,7 @@ func (x *CacheUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CacheUpdate.ProtoReflect.Descriptor instead.
 func (*CacheUpdate) Descriptor() ([]byte, []int) {
-	return file_chat_v1_chat_proto_rawDescGZIP(), []int{20}
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *CacheUpdate) GetUserId() string {
@@ -1334,7 +1534,7 @@ type LogStatic struct {
 
 func (x *LogStatic) Reset() {
 	*x = LogStatic{}
-	mi := &file_chat_v1_chat_proto_msgTypes[21]
+	mi := &file_chat_v1_chat_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1346,7 +1546,7 @@ func (x *LogStatic) String() string {
 func (*LogStatic) ProtoMessage() {}
 
 func (x *LogStatic) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_chat_proto_msgTypes[21]
+	mi := &file_chat_v1_chat_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1359,7 +1559,7 @@ func (x *LogStatic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogStatic.ProtoReflect.Descriptor instead.
 func (*LogStatic) Descriptor() ([]byte, []int) {
-	return file_chat_v1_chat_proto_rawDescGZIP(), []int{21}
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *LogStatic) GetOwnerEpoch() int64 {
@@ -1407,7 +1607,7 @@ type LogRowKey struct {
 
 func (x *LogRowKey) Reset() {
 	*x = LogRowKey{}
-	mi := &file_chat_v1_chat_proto_msgTypes[22]
+	mi := &file_chat_v1_chat_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1419,7 +1619,7 @@ func (x *LogRowKey) String() string {
 func (*LogRowKey) ProtoMessage() {}
 
 func (x *LogRowKey) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_chat_proto_msgTypes[22]
+	mi := &file_chat_v1_chat_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1432,7 +1632,7 @@ func (x *LogRowKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRowKey.ProtoReflect.Descriptor instead.
 func (*LogRowKey) Descriptor() ([]byte, []int) {
-	return file_chat_v1_chat_proto_rawDescGZIP(), []int{22}
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *LogRowKey) GetKind() string {
@@ -1460,7 +1660,7 @@ type LogRow struct {
 
 func (x *LogRow) Reset() {
 	*x = LogRow{}
-	mi := &file_chat_v1_chat_proto_msgTypes[23]
+	mi := &file_chat_v1_chat_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1472,7 +1672,7 @@ func (x *LogRow) String() string {
 func (*LogRow) ProtoMessage() {}
 
 func (x *LogRow) ProtoReflect() protoreflect.Message {
-	mi := &file_chat_v1_chat_proto_msgTypes[23]
+	mi := &file_chat_v1_chat_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1485,7 +1685,7 @@ func (x *LogRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRow.ProtoReflect.Descriptor instead.
 func (*LogRow) Descriptor() ([]byte, []int) {
-	return file_chat_v1_chat_proto_rawDescGZIP(), []int{23}
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *LogRow) GetKey() *LogRowKey {
@@ -1520,11 +1720,12 @@ const file_chat_v1_chat_proto_rawDesc = "" +
 	"\fSendResponse\x12+\n" +
 	"\x06result\x18\x01 \x01(\x0e2\x13.chat.v1.SendResultR\x06result\x12\x1e\n" +
 	"\vsaved_at_ms\x18\x02 \x01(\x03R\tsavedAtMs\x12\x17\n" +
-	"\alast_id\x18\x03 \x01(\tR\x06lastId\"W\n" +
+	"\alast_id\x18\x03 \x01(\tR\x06lastId\"p\n" +
 	"\rAckLogRequest\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1b\n" +
 	"\tdevice_id\x18\x02 \x01(\tR\bdeviceId\x12\x10\n" +
-	"\x03seq\x18\x03 \x01(\x03R\x03seq\"\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x17\n" +
+	"\aconn_id\x18\x04 \x01(\tR\x06connId\"\x10\n" +
 	"\x0eAckLogResponse\"\x96\x01\n" +
 	"\x0fMarkReadRequest\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1b\n" +
@@ -1560,14 +1761,27 @@ const file_chat_v1_chat_proto_rawDesc = "" +
 	"\x16inherit_from_device_id\x18\x04 \x01(\tR\x13inheritFromDeviceId\"\x18\n" +
 	"\x16RegisterDeviceResponse\":\n" +
 	"\rAppendRequest\x12)\n" +
-	"\x05items\x18\x01 \x03(\v2\x13.chat.v1.AppendItemR\x05items\"x\n" +
+	"\x05items\x18\x01 \x03(\v2\x13.chat.v1.AppendItemR\x05items\"\xb9\x01\n" +
 	"\n" +
 	"AppendItem\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12'\n" +
 	"\x05entry\x18\x02 \x01(\v2\x11.chat.v1.LogEntryR\x05entry\x12(\n" +
-	"\x10after_message_id\x18\x03 \x01(\tR\x0eafterMessageId\"A\n" +
+	"\x10after_message_id\x18\x03 \x01(\tR\x0eafterMessageId\x12'\n" +
+	"\x05place\x18\x04 \x01(\v2\x11.chat.v1.LogPlaceR\x05place\x12\x16\n" +
+	"\x06shared\x18\x05 \x01(\bR\x06shared\"A\n" +
 	"\x0eAppendResponse\x12/\n" +
-	"\aresults\x18\x01 \x03(\x0e2\x15.chat.v1.AppendResultR\aresults\"*\n" +
+	"\aresults\x18\x01 \x03(\x0e2\x15.chat.v1.AppendResultR\aresults\"\x82\x01\n" +
+	"\x12GroupAppendRequest\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12'\n" +
+	"\x05entry\x18\x02 \x01(\v2\x11.chat.v1.LogEntryR\x05entry\x12(\n" +
+	"\x10after_message_id\x18\x03 \x01(\tR\x0eafterMessageId\"m\n" +
+	"\x13GroupAppendResponse\x12-\n" +
+	"\x06result\x18\x01 \x01(\x0e2\x15.chat.v1.AppendResultR\x06result\x12'\n" +
+	"\x05place\x18\x02 \x01(\v2\x11.chat.v1.LogPlaceR\x05place\"I\n" +
+	"\bLogPlace\x12\x10\n" +
+	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x1e\n" +
+	"\bprev_seq\x18\x02 \x01(\x03H\x00R\aprevSeq\x88\x01\x01B\v\n" +
+	"\t_prev_seq\"*\n" +
 	"\rFollowRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\tR\ashardId\"\x8a\x02\n" +
 	"\vCacheUpdate\x12\x17\n" +
@@ -1638,7 +1852,7 @@ func file_chat_v1_chat_proto_rawDescGZIP() []byte {
 }
 
 var file_chat_v1_chat_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_chat_v1_chat_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_chat_v1_chat_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_chat_v1_chat_proto_goTypes = []any{
 	(SendResult)(0),                // 0: chat.v1.SendResult
 	(AppendResult)(0),              // 1: chat.v1.AppendResult
@@ -1661,57 +1875,64 @@ var file_chat_v1_chat_proto_goTypes = []any{
 	(*AppendRequest)(nil),          // 18: chat.v1.AppendRequest
 	(*AppendItem)(nil),             // 19: chat.v1.AppendItem
 	(*AppendResponse)(nil),         // 20: chat.v1.AppendResponse
-	(*FollowRequest)(nil),          // 21: chat.v1.FollowRequest
-	(*CacheUpdate)(nil),            // 22: chat.v1.CacheUpdate
-	(*LogStatic)(nil),              // 23: chat.v1.LogStatic
-	(*LogRowKey)(nil),              // 24: chat.v1.LogRowKey
-	(*LogRow)(nil),                 // 25: chat.v1.LogRow
-	(*v1.ChatRef)(nil),             // 26: common.v1.ChatRef
-	(*Content)(nil),                // 27: chat.v1.Content
-	(*ReadUpTo)(nil),               // 28: chat.v1.ReadUpTo
-	(v1.DeviceKind)(0),             // 29: common.v1.DeviceKind
-	(*LogEntry)(nil),               // 30: chat.v1.LogEntry
+	(*GroupAppendRequest)(nil),     // 21: chat.v1.GroupAppendRequest
+	(*GroupAppendResponse)(nil),    // 22: chat.v1.GroupAppendResponse
+	(*LogPlace)(nil),               // 23: chat.v1.LogPlace
+	(*FollowRequest)(nil),          // 24: chat.v1.FollowRequest
+	(*CacheUpdate)(nil),            // 25: chat.v1.CacheUpdate
+	(*LogStatic)(nil),              // 26: chat.v1.LogStatic
+	(*LogRowKey)(nil),              // 27: chat.v1.LogRowKey
+	(*LogRow)(nil),                 // 28: chat.v1.LogRow
+	(*v1.ChatRef)(nil),             // 29: common.v1.ChatRef
+	(*Content)(nil),                // 30: chat.v1.Content
+	(*ReadUpTo)(nil),               // 31: chat.v1.ReadUpTo
+	(v1.DeviceKind)(0),             // 32: common.v1.DeviceKind
+	(*LogEntry)(nil),               // 33: chat.v1.LogEntry
 }
 var file_chat_v1_chat_proto_depIdxs = []int32{
 	2,  // 0: chat.v1.SendRequest.sender:type_name -> chat.v1.Sender
-	26, // 1: chat.v1.SendRequest.chat:type_name -> common.v1.ChatRef
-	27, // 2: chat.v1.SendRequest.content:type_name -> chat.v1.Content
+	29, // 1: chat.v1.SendRequest.chat:type_name -> common.v1.ChatRef
+	30, // 2: chat.v1.SendRequest.content:type_name -> chat.v1.Content
 	0,  // 3: chat.v1.SendResponse.result:type_name -> chat.v1.SendResult
-	26, // 4: chat.v1.MarkReadRequest.chat:type_name -> common.v1.ChatRef
-	28, // 5: chat.v1.MarkReadRequest.read:type_name -> chat.v1.ReadUpTo
-	26, // 6: chat.v1.DeleteChatRequest.chat:type_name -> common.v1.ChatRef
+	29, // 4: chat.v1.MarkReadRequest.chat:type_name -> common.v1.ChatRef
+	31, // 5: chat.v1.MarkReadRequest.read:type_name -> chat.v1.ReadUpTo
+	29, // 6: chat.v1.DeleteChatRequest.chat:type_name -> common.v1.ChatRef
 	11, // 7: chat.v1.AttachRequest.route:type_name -> chat.v1.Route
-	29, // 8: chat.v1.RegisterDeviceRequest.kind:type_name -> common.v1.DeviceKind
+	32, // 8: chat.v1.RegisterDeviceRequest.kind:type_name -> common.v1.DeviceKind
 	19, // 9: chat.v1.AppendRequest.items:type_name -> chat.v1.AppendItem
-	30, // 10: chat.v1.AppendItem.entry:type_name -> chat.v1.LogEntry
-	1,  // 11: chat.v1.AppendResponse.results:type_name -> chat.v1.AppendResult
-	23, // 12: chat.v1.CacheUpdate.static:type_name -> chat.v1.LogStatic
-	25, // 13: chat.v1.CacheUpdate.puts:type_name -> chat.v1.LogRow
-	24, // 14: chat.v1.CacheUpdate.deletes:type_name -> chat.v1.LogRowKey
-	24, // 15: chat.v1.LogRow.key:type_name -> chat.v1.LogRowKey
-	3,  // 16: chat.v1.ChatService.Send:input_type -> chat.v1.SendRequest
-	5,  // 17: chat.v1.ChatService.AckLog:input_type -> chat.v1.AckLogRequest
-	7,  // 18: chat.v1.ChatService.MarkRead:input_type -> chat.v1.MarkReadRequest
-	9,  // 19: chat.v1.ChatService.DeleteChat:input_type -> chat.v1.DeleteChatRequest
-	12, // 20: chat.v1.ChatService.Attach:input_type -> chat.v1.AttachRequest
-	14, // 21: chat.v1.ChatService.Detach:input_type -> chat.v1.DetachRequest
-	16, // 22: chat.v1.ChatService.RegisterDevice:input_type -> chat.v1.RegisterDeviceRequest
-	18, // 23: chat.v1.ChatService.Append:input_type -> chat.v1.AppendRequest
-	21, // 24: chat.v1.ReplicaService.Follow:input_type -> chat.v1.FollowRequest
-	4,  // 25: chat.v1.ChatService.Send:output_type -> chat.v1.SendResponse
-	6,  // 26: chat.v1.ChatService.AckLog:output_type -> chat.v1.AckLogResponse
-	8,  // 27: chat.v1.ChatService.MarkRead:output_type -> chat.v1.MarkReadResponse
-	10, // 28: chat.v1.ChatService.DeleteChat:output_type -> chat.v1.DeleteChatResponse
-	13, // 29: chat.v1.ChatService.Attach:output_type -> chat.v1.AttachResponse
-	15, // 30: chat.v1.ChatService.Detach:output_type -> chat.v1.DetachResponse
-	17, // 31: chat.v1.ChatService.RegisterDevice:output_type -> chat.v1.RegisterDeviceResponse
-	20, // 32: chat.v1.ChatService.Append:output_type -> chat.v1.AppendResponse
-	22, // 33: chat.v1.ReplicaService.Follow:output_type -> chat.v1.CacheUpdate
-	25, // [25:34] is the sub-list for method output_type
-	16, // [16:25] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	33, // 10: chat.v1.AppendItem.entry:type_name -> chat.v1.LogEntry
+	23, // 11: chat.v1.AppendItem.place:type_name -> chat.v1.LogPlace
+	1,  // 12: chat.v1.AppendResponse.results:type_name -> chat.v1.AppendResult
+	33, // 13: chat.v1.GroupAppendRequest.entry:type_name -> chat.v1.LogEntry
+	1,  // 14: chat.v1.GroupAppendResponse.result:type_name -> chat.v1.AppendResult
+	23, // 15: chat.v1.GroupAppendResponse.place:type_name -> chat.v1.LogPlace
+	26, // 16: chat.v1.CacheUpdate.static:type_name -> chat.v1.LogStatic
+	28, // 17: chat.v1.CacheUpdate.puts:type_name -> chat.v1.LogRow
+	27, // 18: chat.v1.CacheUpdate.deletes:type_name -> chat.v1.LogRowKey
+	27, // 19: chat.v1.LogRow.key:type_name -> chat.v1.LogRowKey
+	3,  // 20: chat.v1.ChatService.Send:input_type -> chat.v1.SendRequest
+	5,  // 21: chat.v1.ChatService.AckLog:input_type -> chat.v1.AckLogRequest
+	7,  // 22: chat.v1.ChatService.MarkRead:input_type -> chat.v1.MarkReadRequest
+	9,  // 23: chat.v1.ChatService.DeleteChat:input_type -> chat.v1.DeleteChatRequest
+	12, // 24: chat.v1.ChatService.Attach:input_type -> chat.v1.AttachRequest
+	14, // 25: chat.v1.ChatService.Detach:input_type -> chat.v1.DetachRequest
+	16, // 26: chat.v1.ChatService.RegisterDevice:input_type -> chat.v1.RegisterDeviceRequest
+	18, // 27: chat.v1.ChatService.Append:input_type -> chat.v1.AppendRequest
+	24, // 28: chat.v1.ReplicaService.Follow:input_type -> chat.v1.FollowRequest
+	4,  // 29: chat.v1.ChatService.Send:output_type -> chat.v1.SendResponse
+	6,  // 30: chat.v1.ChatService.AckLog:output_type -> chat.v1.AckLogResponse
+	8,  // 31: chat.v1.ChatService.MarkRead:output_type -> chat.v1.MarkReadResponse
+	10, // 32: chat.v1.ChatService.DeleteChat:output_type -> chat.v1.DeleteChatResponse
+	13, // 33: chat.v1.ChatService.Attach:output_type -> chat.v1.AttachResponse
+	15, // 34: chat.v1.ChatService.Detach:output_type -> chat.v1.DetachResponse
+	17, // 35: chat.v1.ChatService.RegisterDevice:output_type -> chat.v1.RegisterDeviceResponse
+	20, // 36: chat.v1.ChatService.Append:output_type -> chat.v1.AppendResponse
+	25, // 37: chat.v1.ReplicaService.Follow:output_type -> chat.v1.CacheUpdate
+	29, // [29:38] is the sub-list for method output_type
+	20, // [20:29] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_chat_proto_init() }
@@ -1720,13 +1941,14 @@ func file_chat_v1_chat_proto_init() {
 		return
 	}
 	file_chat_v1_log_proto_init()
+	file_chat_v1_chat_proto_msgTypes[21].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_chat_proto_rawDesc), len(file_chat_v1_chat_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   24,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

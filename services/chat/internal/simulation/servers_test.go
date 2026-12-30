@@ -82,6 +82,9 @@ func (w *world) newServer(i int, ids []shardroute.ShardID, checker *access.Check
 	}
 	noTrace := func(context.Context) map[string]string { return nil }
 	s.router = cluster.NewRouter(s.addr, parts, s, peers{w, s}, noTrace)
+	if w.setting.groupLog {
+		s.router.GroupLogs, s.router.SharedGroups = s.groupLogs, w.setting.shared
+	}
 	s.offsets = events.OffsetsFrom(s.askKafka, discard)
 	if w.setting.Journal {
 		w.wg.Go(func() { _ = s.offsets.Run(w.ctx) })
@@ -249,6 +252,10 @@ type logs struct{ w *world }
 
 func (l logs) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult {
 	return l.w.running().router.Append(ctx, items)
+}
+
+func (l logs) AppendToGroup(ctx context.Context, item *chatv1.GroupAppendRequest) (*chatv1.LogPlace, chatv1.AppendResult) {
+	return l.w.running().router.AppendToGroup(ctx, item)
 }
 
 func (l logs) ShardOf(user string) (shardroute.ShardID, bool) {

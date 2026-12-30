@@ -1,6 +1,7 @@
 package testkit
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -28,6 +29,12 @@ func CassandraNodes(t testing.TB, count int) []Node {
 	inside := newNetwork(t)
 	const command = `sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' /etc/cassandra/cassandra.yaml
 		grep -qx 'commitlog_sync: batch' /etc/cassandra/cassandra.yaml
+		if [ -n "$MORE_SETTINGS" ]; then
+			awk -v keys="$(printf '%s\n' "$MORE_SETTINGS" | sed -n 's/^\([a-z_]*:\).*/\1/p' | tr '\n' ' ')" \
+				'BEGIN { split(keys, k, " "); for (i in k) drop[k[i]] = 1 } /^[^ #]/ { skip = ($1 in drop) } !skip' /etc/cassandra/cassandra.yaml > /tmp/settings
+			printf '\n%s\n' "$MORE_SETTINGS" >> /tmp/settings
+			cat /tmp/settings > /etc/cassandra/cassandra.yaml
+		fi
 		exec docker-entrypoint.sh cassandra -f`
 	nodes := make([]Node, count)
 	for i := range nodes {
@@ -35,8 +42,9 @@ func CassandraNodes(t testing.TB, count int) []Node {
 		nodes[i].Container = run(t, cassandraImage, []string{"9042/tcp"},
 			network.WithNetwork([]string{name}, inside),
 			testcontainers.WithEntrypoint("bash", "-ec", command),
-			testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": "512M", "HEAP_NEWSIZE": "128M", "CASSANDRA_SEEDS": "cassandra-1",
-				"JVM_EXTRA_OPTS": "-Dcassandra.ring_delay_ms=5000"}),
+			testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": cmp.Or(os.Getenv("TESTKIT_CASSANDRA_HEAP"), "512M"), "HEAP_NEWSIZE": "128M", "CASSANDRA_SEEDS": "cassandra-1",
+				"JVM_EXTRA_OPTS": "-Dcassandra.ring_delay_ms=5000 " + os.Getenv("TESTKIT_CASSANDRA_JVM"),
+				"MORE_SETTINGS":  os.Getenv("TESTKIT_CASSANDRA_YAML")}), // these settings instead of the same ones of cassandra.yaml
 			testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients").WithStartupTimeout(startWithin)),
 			onlyOn("TESTKIT_CASSANDRA_CPUS", i),
 		)

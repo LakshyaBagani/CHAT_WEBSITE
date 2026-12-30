@@ -17,6 +17,9 @@ var oneMoment = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.Read
 const readGroups = `SELECT id, name, description, send_policy, edit_info_policy, add_members_policy, version, created_at,
 	deleted_at IS NOT NULL FROM groups `
 
+// keepFormer is how long former members are remembered: longer than any message.
+const keepFormer = 31 * 24 * time.Hour
+
 // snapshots reads the groups that a query beginning with readGroups finds, and
 // their members.
 func snapshots(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]group.Snapshot, error) {
@@ -40,13 +43,13 @@ func snapshots(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]gro
 		at[ids[i]] = &list[i]
 	}
 	rows, err = tx.Query(ctx, `
-		SELECT group_id, user_id, role, joined_at FROM members WHERE group_id = ANY($1) ORDER BY group_id, joined_at, user_id`, ids)
+		SELECT group_id, user_id, role, joined_at, joined_version FROM members WHERE group_id = ANY($1) ORDER BY group_id, joined_at, user_id`, ids)
 	if err != nil {
 		return nil, fmt.Errorf("read members: %w", err)
 	}
 	var id group.ID
 	var m group.Member
-	if _, err := pgx.ForEachRow(rows, []any{&id, &m.User, &m.Role, &m.JoinedAt}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&id, &m.User, &m.Role, &m.JoinedAt, &m.JoinedVersion}, func() error {
 		at[id].Members = append(at[id].Members, m)
 		return nil
 	}); err != nil {
@@ -116,7 +119,7 @@ func (db *DB) Create(ctx context.Context, g group.NewGroup) (s group.Snapshot, e
 			s, err = snapshot(ctx, tx, sameRequest+` FOR UPDATE`, g.Creator, g.Request)
 			return err
 		}
-		if err := saveMembers(ctx, tx, first.ID, nil, first.Members); err != nil {
+		if err := saveMembers(ctx, tx, first.ID, nil, first.Members, first.Version, g.CreatedAt); err != nil {
 			return err
 		}
 		s = first
@@ -158,7 +161,7 @@ func (db *DB) Change(ctx context.Context, id group.ID, now time.Time, fn func(*g
 			after.Version, len(after.Members), deletedAt); err != nil {
 			return fmt.Errorf("save group: %w", err)
 		}
-		if err := saveMembers(ctx, tx, id, before.Members, after.Members); err != nil {
+		if err := saveMembers(ctx, tx, id, before.Members, after.Members, after.Version, now); err != nil {
 			return err
 		}
 		s = after
@@ -173,8 +176,8 @@ func (db *DB) Change(ctx context.Context, id group.ID, now time.Time, fn func(*g
 	return s, nil
 }
 
-// saveMembers writes only the rows that differ.
-func saveMembers(ctx context.Context, tx pgx.Tx, id group.ID, before, after []group.Member) error {
+// saveMembers writes only the rows that differ. version is the new one of the group.
+func saveMembers(ctx context.Context, tx pgx.Tx, id group.ID, before, after []group.Member, version int64, now time.Time) error {
 	gone := make(map[group.UserID]group.Role, len(before))
 	for _, m := range before {
 		gone[m.User] = m.Role
@@ -182,11 +185,13 @@ func saveMembers(ctx context.Context, tx pgx.Tx, id group.ID, before, after []gr
 	var users []group.UserID
 	var roles []string
 	var joined []time.Time
+	var versions []int64
 	for _, m := range after {
 		role, was := gone[m.User]
 		delete(gone, m.User)
 		if !was || role != m.Role {
 			users, roles, joined = append(users, m.User), append(roles, string(m.Role)), append(joined, m.JoinedAt)
+			versions = append(versions, m.JoinedVersion)
 		}
 	}
 	if len(gone) > 0 {
@@ -194,19 +199,52 @@ func saveMembers(ctx context.Context, tx pgx.Tx, id group.ID, before, after []gr
 		for u := range gone {
 			removed = append(removed, u)
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM members WHERE group_id = $1 AND user_id = ANY($2)`, id, removed); err != nil {
+		if _, err := tx.Exec(ctx, `
+			WITH gone AS (DELETE FROM members WHERE group_id = $1 AND user_id = ANY($2) RETURNING *)
+			INSERT INTO former_members (group_id, user_id, joined_version, joined_at, left_version, left_at)
+			SELECT group_id, user_id, joined_version, joined_at, $3, $4 FROM gone`, id, removed, version, now); err != nil {
 			return fmt.Errorf("remove members: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM former_members WHERE group_id = $1 AND left_at < $2`, id, now.Add(-keepFormer)); err != nil {
+			return fmt.Errorf("forget former members: %w", err)
 		}
 	}
 	if len(users) > 0 {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO members (group_id, user_id, role, joined_at)
-			SELECT $1::uuid, * FROM unnest($2::uuid[], $3::text[], $4::timestamptz[])
-			ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role`, id, users, roles, joined); err != nil {
+			INSERT INTO members (group_id, user_id, role, joined_at, joined_version)
+			SELECT $1::uuid, * FROM unnest($2::uuid[], $3::text[], $4::timestamptz[], $5::bigint[])
+			ON CONFLICT (group_id, user_id) DO UPDATE SET role = EXCLUDED.role`, id, users, roles, joined, versions); err != nil {
 			return fmt.Errorf("save members: %w", err)
 		}
 	}
 	return nil
+}
+
+// Stays implements group.Store.
+func (db *DB) Stays(ctx context.Context, id group.ID, u group.UserID) (stays []group.Stay, version int64, err error) {
+	err = db.inTx(ctx, "read_stays", oneMoment, func(ctx context.Context, tx pgx.Tx) error {
+		if err := notFound(tx.QueryRow(ctx, `SELECT version FROM groups WHERE id = $1`, id).Scan(&version)); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT joined_version, joined_at, left_version, left_at FROM former_members WHERE group_id = $1 AND user_id = $2
+			UNION ALL
+			SELECT joined_version, joined_at, 0, NULL FROM members WHERE group_id = $1 AND user_id = $2
+			ORDER BY joined_at, joined_version`, id, u)
+		if err != nil {
+			return fmt.Errorf("read stays: %w", err)
+		}
+		stays, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (s group.Stay, err error) {
+			var left *time.Time
+			err = row.Scan(&s.JoinedVersion, &s.JoinedAt, &s.LeftVersion, &left)
+			if left != nil {
+				s.LeftAt = *left
+			}
+			return s, err
+		})
+		return err
+	})
+	return stays, version, err
 }
 
 // Version reads the version of a group.

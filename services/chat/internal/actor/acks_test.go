@@ -536,10 +536,13 @@ func TestQ08AQuietUserDoesNotWaitLonger(t *testing.T) {
 	batched(t, c, func(t *testing.T, w *batching) {
 		people := w.people(6, 1)
 		quiet, hot := people[:5], person{user: userlog.UserID(uuid.New()), phone: userlog.DeviceID(uuid.New())}
+		before := w.server(1) // it gave the phone the messages
+		w.do(before, hot.user, actor.RegisterDevice{Device: hot.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
+		w.message(before, &hot, 1000)
+		before.Close()
 		r := w.server(2)
 		defer r.Close()
-		w.do(r, hot.user, actor.RegisterDevice{Device: hot.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
-		w.message(r, &hot, 1000)
+		w.wake(r, hot)
 		w.wake(r, quiet...)
 		time.Sleep(time.Minute)
 		w.set(func() {
@@ -615,6 +618,8 @@ func TestAnAckForTicksTakesNoPlace(t *testing.T) {
 		p := people[0]
 		r := w.server(2)
 		defer r.Close()
+		w.set(func() { w.alive["c1"] = true })
+		w.do(r, p.user, actor.Attach{Device: p.phone, Route: actor.Route{Server: "s", Conn: "c1"}})
 		w.do(r, p.user, p.ack(1))
 		time.Sleep(time.Minute)
 		w.do(r, p.user, tick(uuid.NewString()))

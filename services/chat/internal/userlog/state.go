@@ -56,6 +56,7 @@ type State struct {
 	lasts *recent // *chatv1.LastRow, or nil
 
 	journal journal
+	groups  groupLines // only with Limits.Shared
 }
 
 type tailItem struct {
@@ -78,6 +79,15 @@ type Limits struct {
 	PushWait time.Duration
 	Split    Split
 	Fixes    Fixes
+	// Group: the owner of the log is a group. It has no devices, notifications or
+	// ticks, and its messages stay until they expire. Only with Split.Journal.
+	Group bool
+	// Shared: messages of groups are only in the logs of the groups. Only with
+	// Split.Journal, and not with Group.
+	Shared bool
+	// KeepHistory: what all devices have stays in the tables until it expires, and a new
+	// phone gets it. Only with Split.Journal.
+	KeepHistory bool
 }
 
 // Fixes correct ticks that the first rules get wrong. The zero value is the
@@ -154,12 +164,13 @@ func (s *State) clear() {
 	if s.journaled() {
 		s.startJournal(s.journal.since)
 	}
+	s.groups.clear()
 }
 
 // Bytes is roughly the memory that the state takes.
 func (s *State) Bytes() int {
 	j := &s.journal
-	return 1024 + j.rounds.bytes() + (len(j.gaps)+len(j.oldGaps)+2*len(j.dueIDs)+len(j.done)+len(j.untold))*rowOverhead + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
+	return 1024 + s.groupBytes() + j.rounds.bytes() + (len(j.gaps)+len(j.oldGaps)+2*len(j.dueIDs)+len(j.done)+len(j.untold))*rowOverhead + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
 }
 
 // Apply changes the state after the batch was saved. It must be given each batch
@@ -187,9 +198,17 @@ func (s *State) Apply(b *Batch) {
 		case *chatv1.LogEntry:
 			s.appendTail(newTailItem(body, b.At.Add(messageTTL), b.At))
 			s.journal.top, s.journal.batchTop, s.journal.unsure = max(s.journal.top, body.Seq), body.Seq, false
+			if s.limits.Group {
+				s.journal.links = append(s.journal.links, body)
+			}
 		case *chatv1.TaskRow:
 			s.putTask(r.Sort, body)
 		}
+	}
+	s.groupNumbersSaved(b.groupNumbers)
+	s.groups.gone = s.groups.gone && !b.groupsGone
+	for _, key := range b.groupDone {
+		s.Finish(key)
 	}
 	for _, key := range b.Deletes {
 		if s.journaled() {
@@ -370,6 +389,9 @@ func (s *State) Tasks() []Task {
 	}
 	if s.journaled() {
 		list = append(list, s.journal.rounds.open()...)
+		for _, key := range sortedKeys(s.groups.tasks) {
+			list = append(list, s.groups.tasks[key].Task)
+		}
 	}
 	return list
 }
@@ -384,6 +406,9 @@ func (s *State) Oldest() *chatv1.TaskRow {
 	if rounds := s.journal.rounds.rounds; len(rounds) > 0 {
 		return rounds[0].open[0].TaskRow
 	}
+	for _, key := range sortedKeys(s.groups.tasks) {
+		return s.groups.tasks[key].TaskRow
+	}
 	return nil
 }
 
@@ -391,7 +416,7 @@ func (s *State) Oldest() *chatv1.TaskRow {
 func (s *State) TaskCount() int {
 	n := len(s.taskKeys) - len(s.finished)
 	if s.journaled() {
-		n += s.journal.rounds.count()
+		n += s.journal.rounds.count() + len(s.groups.tasks)
 	}
 	return n
 }
@@ -401,6 +426,9 @@ func (s *State) FinishedRows() int { return len(s.finished) }
 
 // HasTask reports whether a task is still unfinished.
 func (s *State) HasTask(key string) bool {
+	if _, open := s.groups.tasks[key]; open {
+		return true
+	}
 	if s.journaled() && s.tasks[key] == nil {
 		return slices.ContainsFunc(s.journal.rounds.open(), func(t Task) bool { return t.Key == key })
 	}

@@ -102,6 +102,7 @@ type plain struct {
 	tasks    cells[string]
 	finished cells[string]
 	progress cells[string]
+	groups   cells[string]
 }
 
 func (m *Memory) plainOf(u userlog.UserID) *plain {
@@ -132,7 +133,7 @@ func (m *Memory) LoadPlain(_ context.Context, u userlog.UserID) (rows userlog.Pl
 
 // loadNumbers reads everything but the entries.
 func (m *Memory) loadNumbers(u userlog.UserID, now time.Time) (userlog.PlainRows, error) {
-	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}, Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}}
+	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}, Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}, Groups: map[string]int64{}}
 	p := m.plainOf(u)
 	for _, work := range p.finished.keys(now) {
 		c, _ := p.finished.get(work, now)
@@ -141,6 +142,10 @@ func (m *Memory) loadNumbers(u userlog.UserID, now time.Time) (userlog.PlainRows
 	for _, device := range p.progress.keys(now) {
 		c, _ := p.progress.get(device, now)
 		rows.Confirmed[device] = c.number()
+	}
+	for _, key := range p.groups.keys(now) {
+		c, _ := p.groups.get(key, now)
+		rows.Groups[key] = c.number()
 	}
 	for _, key := range p.tasks.keys(now) {
 		c, _ := p.tasks.get(key, now)
@@ -257,6 +262,9 @@ func (m *Memory) WritePlain(_ context.Context, u userlog.UserID, w userlog.Plain
 		for device, seq := range w.Confirmed {
 			p.progress.put(device, cell{number(seq), seq, called.Add(userlog.ProgressTTL)})
 		}
+		for key, n := range w.Groups {
+			p.groups.put(key, cell{number(n), n + 1, time.Time{}})
+		}
 		for _, g := range w.Burnt {
 			p.entries.delete(deletion[int64]{between(g), ahead})
 		}
@@ -283,7 +291,7 @@ func (m *Memory) DropPlain(_ context.Context, u userlog.UserID) error {
 	return m.call("drop_plain", func(time.Time) error {
 		p := m.plainOf(u)
 		p.entries.delete(deletion[int64]{everything, ahead})
-		for _, t := range []*cells[string]{&p.ids, &p.tasks, &p.finished, &p.progress} {
+		for _, t := range []*cells[string]{&p.ids, &p.tasks, &p.finished, &p.progress, &p.groups} {
 			t.delete(deletion[string]{everything, ahead})
 		}
 		return nil

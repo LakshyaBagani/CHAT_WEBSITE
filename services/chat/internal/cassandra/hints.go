@@ -2,6 +2,7 @@ package cassandra
 
 import (
 	"context"
+	"errors"
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
 	"github.com/google/uuid"
@@ -24,6 +25,19 @@ func (s *Store) DeleteHints(ctx context.Context, u userlog.UserID, epoch int64) 
 	return s.once(ctx, "delete_hints", readTry, func(ctx context.Context) error {
 		return s.session.Query(`DELETE FROM task_hints WHERE slot = ? AND user_id = ? AND epoch <= ?`, slotOf(u), gocql.UUID(u), epoch).ExecContext(ctx)
 	})
+}
+
+// HasHint implements actor.HintReader.
+func (s *Store) HasHint(ctx context.Context, u userlog.UserID) (found bool, err error) {
+	err = s.read(ctx, "has_hint", func(ctx context.Context) error {
+		var epoch int64
+		err := s.session.Query(`SELECT epoch FROM task_hints WHERE slot = ? AND user_id = ? LIMIT 1`, slotOf(u), gocql.UUID(u)).ScanContext(ctx, &epoch)
+		if found = err == nil; errors.Is(err, gocql.ErrNotFound) {
+			return nil
+		}
+		return err
+	})
+	return found, err
 }
 
 // Hinted calls f for each user of a slot that may have unfinished tasks.

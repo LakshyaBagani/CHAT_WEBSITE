@@ -58,6 +58,13 @@ func TestJournalOnThreeNodes(t *testing.T) {
 	testChat(t, installation{settings: withJournal, copies: 3})
 }
 
+// Groups have logs of their own, and their members have no copies.
+func TestChatWithGroupLogs(t *testing.T) { testChat(t, installation{settings: withGroupLogs}) }
+
+func TestGroupLogsOnThreeNodes(t *testing.T) {
+	testChat(t, installation{settings: withGroupLogs, copies: 3})
+}
+
 func testChat(t *testing.T, in installation) {
 	c := startCluster(t, in)
 	// These disturb nobody.
@@ -679,7 +686,7 @@ func (l *load) finish(t *testing.T) {
 	close(l.stop)
 	l.wg.Wait()
 	all := append(slices.Clone(l.people), l.webs...)
-	copies, wrong := 0, 0
+	copies, wrong, again := 0, 0, 0
 	for _, from := range l.people {
 		for id, chain := range from.chains {
 			var to []*device
@@ -726,6 +733,9 @@ func (l *load) finish(t *testing.T) {
 		if err := d.healthy(); err != nil {
 			t.Error(err)
 		}
+		d.mu.Lock()
+		again += d.again
+		d.mu.Unlock()
 	}
 	l.checkTicks(t)
 	if l.c.journal() {
@@ -753,7 +763,7 @@ func (l *load) finish(t *testing.T) {
 	if late > 0 && !l.c.journal() && !strings.Contains(strings.Join(l.c.env, " "), "CHAT_SPLIT_RECEIPTS=true") {
 		t.Errorf("%d ticks are left that every device has", late)
 	}
-	t.Logf("%d messages were confirmed, %d copies arrived, %d chats were wrong, %d confirmed ticks wait for a later delete", l.sends.Load(), copies, wrong, late)
+	t.Logf("%d messages were confirmed, %d copies arrived, %d of groups came once more, %d chats were wrong, %d confirmed ticks wait for a later delete", l.sends.Load(), copies, again, wrong, late)
 }
 
 // checkTicks wants that each device of a sender knows that everybody has its last

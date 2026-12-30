@@ -178,12 +178,13 @@ func (s *State) PlanRegister(b *Batch, id string, kind commonv1.DeviceKind, inhe
 			// yet, because that can be missing in the copy of the chats.
 			d.AckedSeq = min(b.Static.DeliveredSeq, b.phoneCursor())
 		}
-	} else if inheritFrom != "" {
+	} else if inheritFrom != "" && !s.limits.KeepHistory {
 		d.AckedSeq = b.cursor(inheritFrom, b.device(inheritFrom))
 	}
 	if s.limits.Fixes.ExpiredTicks {
 		d.CompleteUntilMs = b.completeUntil()
 	}
+	b.startDevice(id, kind == commonv1.DeviceKind_DEVICE_KIND_WEB, inheritFrom)
 	b.putDevice(id, d)
 	return nil
 }
@@ -250,6 +251,11 @@ func (s *State) PlanDeleteAccount(b *Batch) error {
 	if s.journaled() && s.journal.rounds.toldTo() < s.deliveredTo() {
 		return ErrBusy // these ticks are not made yet
 	}
+	for _, l := range s.groups.lines {
+		if l.rounds.toldTo() < l.delivered() {
+			return ErrBusy
+		}
+	}
 	b.Static.Deleted = true
 	return nil
 }
@@ -263,7 +269,7 @@ type Listed struct {
 
 // DevicesDue reports whether the devices must be compared with User again.
 func (s *State) DevicesDue(now time.Time) bool {
-	return !s.Deleted && now.UnixMilli()-s.DevicesCheckedAtMs > checkDevicesEvery.Milliseconds()
+	return !s.Deleted && !s.limits.Group && now.UnixMilli()-s.DevicesCheckedAtMs > checkDevicesEvery.Milliseconds()
 }
 
 // PlanDevicesChecked repairs the devices. noted are the ones that this log had

@@ -67,7 +67,23 @@ type settings struct {
 	Split    splitSettings
 	AckBatch ackBatchSettings
 	Fixes    fixSettings
+
+	GroupLog groupLog `env:"CHAT_GROUP_LOG" default:"off"`
+	// KeepHistory: messages stay for 30 days, also after all devices have them.
+	KeepHistory bool `env:"CHAT_KEEP_HISTORY" default:"false"`
 }
+
+// groupLog says what the logs of groups are used for. It works only with the journal,
+// and all Chat servers must have the same value.
+type groupLog string
+
+const (
+	groupLogOff    groupLog = "off"
+	groupLogShadow groupLog = "shadow" // they are written, but the members still get copies
+	// groupLogFull: the members read them and get no copies. There is no way back for a
+	// database that was used with it.
+	groupLogFull groupLog = "full"
+)
 
 // fixSettings turn on rules that correct wrong ticks. docs/lld/chat.md says which
 // of them need a new version of Connection and of all Chat servers first.
@@ -114,7 +130,8 @@ func loadSettings(lookup func(string) (string, bool)) (settings, error) {
 	text, _ := lookup("CHAT_JOURNAL")
 	if on, err := strconv.ParseBool(text); err == nil && on {
 		defaults["CHAT_FANOUT_CALLS"] = "256"       // most copies are plain writes, which wait more than they work
-		defaults["CHAT_FIX_BLOCKED_TICKS"] = "true" // not needed, but no tick is false with it
+		defaults["CHAT_FIX_BLOCKED_TICKS"] = "true" // not needed, but no tick is false with both
+		defaults["CHAT_FIX_EXPIRED_TICKS"] = "true"
 		for _, need := range journalNeeds {
 			defaults[need.name] = "true"
 		}
@@ -182,9 +199,6 @@ func (s *settings) check() error {
 		if len(off) > 0 {
 			problems = append(problems, fmt.Errorf("CHAT_JOURNAL: needs %s, which must not be false", strings.Join(off, ", ")))
 		}
-		if s.Fixes.ExpiredTicks {
-			problems = append(problems, errors.New("CHAT_JOURNAL: does not work with CHAT_FIX_EXPIRED_TICKS"))
-		}
 	}
 	if s.AckBatch.On {
 		if !s.Split.Journal {
@@ -197,6 +211,18 @@ func (s *settings) check() error {
 		if s.AckBatch.Writes >= s.CassandraCalls {
 			problems = append(problems, errors.New("CHAT_ACK_BATCH_WRITES: must be less than CHAT_CASSANDRA_CALLS"))
 		}
+	}
+	switch s.GroupLog {
+	case groupLogOff:
+	case groupLogShadow, groupLogFull:
+		if !s.Split.Journal {
+			problems = append(problems, errors.New("CHAT_GROUP_LOG: works only with CHAT_JOURNAL"))
+		}
+	default:
+		problems = append(problems, fmt.Errorf("CHAT_GROUP_LOG: must be off, shadow or full, not %q", s.GroupLog))
+	}
+	if s.KeepHistory && !s.Split.Journal {
+		problems = append(problems, errors.New("CHAT_KEEP_HISTORY: works only with CHAT_JOURNAL"))
 	}
 	sorted := slices.Sorted(slices.Values(s.Shards))
 	if len(slices.Compact(sorted)) != len(s.Shards) || slices.Contains(s.Shards, "") {
@@ -222,5 +248,12 @@ func (s *ackBatchSettings) config() ackbatch.Config {
 func (s *settings) actors() actor.Config {
 	return actor.Config{Inbox: s.Inbox, Idle: s.Idle, FlushDelay: s.FlushDelay,
 		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: s.Split.actors(),
-			Fixes: userlog.Fixes(s.Fixes)}}
+			Fixes: userlog.Fixes(s.Fixes), Shared: s.GroupLog == groupLogFull, KeepHistory: s.KeepHistory}}
+}
+
+// groupActors are the settings of the actors for the logs of groups.
+func (s *settings) groupActors() actor.Config {
+	c := s.actors()
+	c.Limits.Group, c.Limits.Shared, c.Limits.KeepHistory = true, false, false // they always stay
+	return c
 }

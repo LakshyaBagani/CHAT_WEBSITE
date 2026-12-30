@@ -19,8 +19,9 @@ import matplotlib.pyplot as plt
 
 # Every letter of the test's list of modes. One that is not here would be left out, so main says so.
 NAMES = {"A": "original", "B": "split tables", "C": "split, repaired", "D": "journal, no delay", "E": "journal, batched", "F": "journal", "G": "split, 256 calls",
-         "P": "original, 128 write threads", "Q": "original, 256 write threads"}
-COLORS = dict(zip("ABCDEFGPQ", ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#7c5cd6", "#8a6d3b", "#00b894", "#f2a600"]))  # a mode keeps its color; P and Q never meet C and D
+         "P": "original, 128 write threads", "Q": "original, 256 write threads",
+         "S": "group log beside", "L": "group log", "H": "journal, history", "K": "group log, history"}
+COLORS = dict(zip("ABCDEFGPQSLHK", ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#7c5cd6", "#8a6d3b", "#00b894", "#f2a600", "#f2a600", "#00b894", "#ee7fac", "#257de0"]))  # a mode keeps its color; P and Q never meet C and D
 HEAVY, PLAIN = "#257de0", "#f47230"  # conditional and ordinary writes, in all charts about writes
 INK, SOFT, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "text.color": INK, "axes.labelcolor": SOFT, "xtick.color": SOFT,
@@ -30,12 +31,19 @@ plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "text.color": 
 
 # What each statement of Chat is. A new store adds its names here.
 CONDITIONAL = {"write", "claim"}
-ORDINARY = {"write_plain", "set_owner", "drop_plain", "put_hint", "delete_hints"}
+ORDINARY = {"write_plain", "set_owner", "drop_plain", "put_hint", "delete_hints", "write_group"}
 PERIODIC = {"hints", "ping"}  # reads that come by the clock, not with a message
 READS = {"static", "row", "owner", "load_messages", "load_tasks", "load_devices", "load_receipts", "load_finished", "load_progress", "messages", "ticks",
-         "load_entries", "plain_entries", "load_plain_tasks", "ids", "ids_in_log", "id_rows"}
+         "load_entries", "plain_entries", "load_plain_tasks", "ids", "ids_in_log", "id_rows", "has_hint",
+         "load_group", "load_group_seq", "load_group_progress", "group_after", "group_before"}
 LOADING = {"static", "load_messages"}  # reads for a person who is not in memory
 PHASES = ("warm up", "nothing", "after the stop")  # without a cost for each message
+
+
+def grew(old, new):
+    """How much a counter has grown. One that falls to less than half belongs to a program that started again, so it
+    counts from 0. The processor time of a container can also fall by some microseconds: that is no new start."""
+    return new - old if new >= old / 2 else new
 
 
 class Data:
@@ -72,9 +80,8 @@ class Data:
         return at[a:b], self.values[source][a:b]
 
     def grown(self, source, start, end, want):
-        """How much the counters whose name fits have grown, by name, and in how many seconds. A counter that has
-        fallen belongs to a program that started again, so it counts from 0. What it had counted between the last look
-        and its stop is lost."""
+        """How much the counters whose name fits have grown, by name, and in how many seconds. What a program that
+        started again had counted between the last look and its stop is lost."""
         at, values = self.window(source, start, end)
         if len(at) < 2:
             return {}, math.nan
@@ -83,7 +90,7 @@ class Data:
             for k, v in after.items():
                 if want(k):
                     old = before.get(k, 0)
-                    sums[k] = sums.get(k, 0) + (v - old if v >= old else v)
+                    sums[k] = sums.get(k, 0) + grew(old, v)
         return sums, (at[-1] - at[0]) / 1000
 
     def java(self, load, what):
@@ -684,4 +691,5 @@ def main():
     speed(t, folder / "charts", "second tick")
 
 
-main()
+if __name__ == "__main__":
+    main()

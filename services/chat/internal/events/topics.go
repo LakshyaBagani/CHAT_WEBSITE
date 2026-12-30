@@ -18,6 +18,7 @@ import (
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/telemetry"
 )
@@ -101,18 +102,35 @@ func copyEntry(t *chatv1.CopyTask) *chatv1.LogEntry {
 
 func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
 	group, sender := t.GetGroup().GetGroupId(), t.Message.SenderId
-	entry := copyEntry(t)
+	item := &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}
 	later := func(users []string) error { return c.later(ctx, t, users) }
-	left, err := c.fanout.giveInOrder(ctx, entry, t.AfterMessageId, c.limit, func(ctx context.Context) ([]string, error) {
+	if group != "" && c.fanout.groups != nil {
+		place, err := c.fanout.toGroupSurely(ctx, t)
+		switch {
+		case err != nil:
+			return err
+		case c.fanout.shared && place == nil:
+			return nil // it has expired
+		case c.fanout.shared:
+			item = sharedItem(t, place)
+		}
+	}
+	left, err := c.fanout.giveInOrder(ctx, item, c.limit, func(ctx context.Context) ([]string, error) {
 		if group == "" {
 			return []string{sender}, nil // for the sender's other devices
 		}
 		// The list as it is now, not when the message was sent.
-		users, err := membersOf(ctx, c.members, group, 0, sender)
+		acl, err := c.members.AllMembers(ctx, group, 0)
+		if errors.Is(err, access.ErrNotFound) {
+			return nil, nil // nobody is left
+		} else if err != nil {
+			return nil, fmt.Errorf("read members: %w", err)
+		}
+		users := acl.Receivers(sender, t.GetGroup().GetVersion(), t.Message.SavedAtMs)
 		if len(t.OnlyUserIds) > 0 {
 			users = slices.DeleteFunc(users, func(u string) bool { return !slices.Contains(t.OnlyUserIds, u) })
 		}
-		return users, err
+		return users, nil
 	}, later)
 	if err != nil || len(left) == 0 {
 		return err

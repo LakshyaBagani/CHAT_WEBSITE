@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -229,10 +230,14 @@ type player struct {
 	missed map[string]*absence    // what came while a person was away, by user
 	newest map[[3]string]string   // message by device, chat and sender
 	extra  int64                  // copies that came twice, or that nobody waits for
+	gaveUp map[string]bool        // messages without an answer, or refused: the sender does not know whether they are saved
+	copies map[[2]string]bool     // what came, by device and message
+	again  int64                  // of extra: the same device had it already
+	unsure int64                  // of extra: the first copy of a message in gaveUp
 	mixed  int64                  // copies that came after a newer one of the same sender and chat
 	left   map[string]float64     // rows of open work, counted after the stop
 	early  int64                  // second ticks for somebody who does not have the message
-	counts struct{ offered, started, saved, refused, failed, copies, ticks, blues, late atomic.Int64 }
+	counts struct{ offered, started, saved, refused, failed, copies, ticks, blues, late, unheard atomic.Int64 }
 	dumps  int    // of JMX in this round
 	last   string // the name of the newest one; empty: something has happened since then
 }
@@ -247,6 +252,10 @@ type absence struct {
 // sent and not answered. It also bounds the memory of this program.
 const mostWaiting = 3000
 
+// readTries is how often a phone starts again to tell what was read, two minutes
+// each. How often that was needed is counted as reads_unheard.
+const readTries = 4
+
 // track is a message that is on its way: until all connected devices have it, and
 // the sender's phone has all ticks for it.
 type track struct {
@@ -259,10 +268,12 @@ type track struct {
 	got     map[string]bool      // users who have it
 	ticks   map[string]bool      // users whose second tick is missing
 	reads   map[string]time.Time // when users read it whose blue tick is missing; zero: they will
+	unread  map[string]bool      // users whose request to read it has failed for good
 }
 
 func newPlayer(t *testing.T, c *cluster, r *recorder, round string) *player {
-	x := &player{t: t, c: c, r: r, round: round, open: map[string]*track{}, lines: map[[2]string][]*track{}, missed: map[string]*absence{}, newest: map[[3]string]string{}}
+	x := &player{t: t, c: c, r: r, round: round, open: map[string]*track{}, lines: map[[2]string][]*track{}, missed: map[string]*absence{}, newest: map[[3]string]string{},
+		gaveUp: map[string]bool{}, copies: map[[2]string]bool{}}
 	r.mu.Lock()
 	r.extra = x.numbers
 	r.mu.Unlock()
@@ -276,7 +287,7 @@ func (x *player) numbers() map[string]float64 {
 	n := &x.counts
 	all := map[string]float64{"offered": float64(n.offered.Load()), "started": float64(n.started.Load()), "saved": float64(n.saved.Load()),
 		"refused": float64(n.refused.Load()), "failed": float64(n.failed.Load()), "copies": float64(n.copies.Load()),
-		"second_ticks": float64(n.ticks.Load()), "blue_ticks": float64(n.blues.Load()), "started_late": float64(n.late.Load()),
+		"second_ticks": float64(n.ticks.Load()), "blue_ticks": float64(n.blues.Load()), "started_late": float64(n.late.Load()), "reads_unheard": float64(n.unheard.Load()),
 		"on_their_way": float64(open), "waiting": float64(x.waiting()), "twice": float64(extra), "out_of_order": float64(mixed), "false_ticks": float64(early)}
 	maps.Copy(all, left)
 	x.c.devices.mu.Lock()
@@ -399,6 +410,13 @@ func (x *player) seen(d *device, name string, e *chatv1.LogEntry) {
 func (x *player) arrived(d *device, name string, m *chatv1.Message, now time.Time) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	key := [2]string{d.id, m.MessageId}
+	if x.copies[key] { // it is not the copy that another device waits for
+		x.extra++
+		x.again++
+		return
+	}
+	x.copies[key] = true
 	// The ids of one sender grow with time, and he waits for each answer.
 	if line := [3]string{d.id, m.Chat.Id, m.SenderId}; m.MessageId < x.newest[line] {
 		x.mixed++
@@ -414,6 +432,9 @@ func (x *player) arrived(d *device, name string, m *chatv1.Message, now time.Tim
 			x.counts.copies.Add(1)
 		} else {
 			x.extra++
+			if x.gaveUp[m.MessageId] {
+				x.unsure++
+			}
 		}
 		return
 	}
@@ -474,12 +495,26 @@ func (x *player) read(d *device, m *chatv1.Message) {
 		one.reads[d.user] = time.Now()
 	}
 	x.mu.Unlock()
-	_, err := call(x.c, d.user, func(client chatv1.ChatServiceClient, ctx context.Context) (*chatv1.MarkReadResponse, error) {
-		return client.MarkRead(ctx, &chatv1.MarkReadRequest{UserId: d.user, DeviceId: d.id, Chat: m.Chat,
-			Read: []*chatv1.ReadUpTo{{SenderId: m.SenderId, UpTo: &commonv1.Position{SavedAtMs: m.SavedAtMs, MessageId: m.MessageId}}}})
-	})
-	if err != nil {
+	// The app keeps what the server does not know yet, and tells it again. The page
+	// that somebody has read is not lost because a server was busy for two minutes.
+	var err error
+	for range readTries {
+		_, err = call(x.c, d.user, func(client chatv1.ChatServiceClient, ctx context.Context) (*chatv1.MarkReadResponse, error) {
+			return client.MarkRead(ctx, &chatv1.MarkReadRequest{UserId: d.user, DeviceId: d.id, Chat: m.Chat,
+				Read: []*chatv1.ReadUpTo{{SenderId: m.SenderId, UpTo: &commonv1.Position{SavedAtMs: m.SavedAtMs, MessageId: m.MessageId}}}})
+		})
+		if !errors.Is(err, errGaveUp) || x.t.Context().Err() != nil {
+			break
+		}
+		x.counts.unheard.Add(1)
+	}
+	if err != nil && x.t.Context().Err() == nil {
 		x.t.Errorf("read: %v", err)
+		x.mu.Lock()
+		if one := x.open[m.MessageId]; one != nil {
+			one.unread[d.user] = true
+		}
+		x.mu.Unlock()
 	}
 }
 
@@ -487,7 +522,7 @@ func (x *player) read(d *device, m *chatv1.Message) {
 // due: a person does not care whose fault a delay is.
 func (x *player) send(w *town, m planned, due time.Time) {
 	from := w.phones[m.from]
-	one := &track{load: x.load, class: m.class, due: due, got: map[string]bool{}, ticks: map[string]bool{}, reads: map[string]time.Time{}}
+	one := &track{load: x.load, class: m.class, due: due, got: map[string]bool{}, ticks: map[string]bool{}, reads: map[string]time.Time{}, unread: map[string]bool{}}
 	var chat *commonv1.ChatRef
 	var others []int
 	switch m.class {
@@ -561,8 +596,34 @@ func (x *player) send(w *town, m planned, due time.Time) {
 		return
 	}
 	x.mu.Lock()
+	x.gaveUp[id] = true
 	x.forgetLocked(one)
 	x.mu.Unlock()
+}
+
+// explain says what is missing of the messages that are still open, and what the
+// copies were that nobody waited for.
+func (x *player) explain() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	var copies, ticks, blues, failed, noCopy, noTick int
+	for _, one := range x.open {
+		copies += one.missing
+		ticks += len(one.ticks)
+		blues += len(one.reads)
+		for user := range one.reads {
+			if one.unread[user] {
+				failed++
+			}
+		}
+		if one.missing > 0 {
+			noCopy++
+		} else if len(one.ticks) > 0 {
+			noTick++
+		}
+	}
+	return fmt.Sprintf("open %d: %d without a copy, %d more without a second tick; missing copies %d, second ticks %d, blue ticks %d (request to read failed: %d); extra copies %d: same device again %d, sender had no answer %d",
+		len(x.open), noCopy, noTick, copies, ticks, blues, failed, x.extra, x.again, x.unsure)
 }
 
 // drain waits until every message is everywhere. It returns how many are not.
@@ -605,6 +666,7 @@ func (x *player) play(ctx context.Context, w *town, l scene) {
 	wg.Go(func() {
 		time.Sleep(l.Skip)
 		res.Counted = x.r.look(ctx)
+		x.edge(ctx, "start")
 	})
 	for _, f := range l.Faults {
 		wg.Go(func() {
@@ -649,6 +711,7 @@ func (x *player) play(ctx context.Context, w *town, l scene) {
 		}
 	}
 	time.Sleep(time.Until(end))
+	x.edge(ctx, "end")
 	res.Ended = x.r.look(ctx)
 	joined()
 	wg.Wait()
@@ -752,6 +815,7 @@ func (x *player) dump() {
 func (x *player) end(ctx context.Context, res *result) {
 	res.Missing = x.drain(2 * time.Minute)
 	x.quiet(ctx)
+	x.edge(ctx, "drained")
 	res.Drained = x.r.look(ctx)
 	res.After = x.numbers()
 	x.dump()
@@ -759,6 +823,9 @@ func (x *player) end(ctx context.Context, res *result) {
 	x.r.load(res)
 	if res.Missing > 0 {
 		x.t.Errorf("%s | %s: %d messages are not everywhere after two minutes", x.round, res.Load.Name, res.Missing)
+	}
+	if res.Missing > 0 || res.After["twice"] > 0 {
+		x.t.Logf("%s | %s: %s", x.round, res.Load.Name, x.explain())
 	}
 	n, late := res.After["saved"]-res.Before["saved"], res.After["started_late"]-res.Before["started_late"]
 	x.t.Logf("%s | %s | %.0f messages in %v, %.0f of them started late, everything is there after %v", x.round, res.Load.Name, n,

@@ -135,41 +135,39 @@ func TestLateRequestAfterAChangeOfTheRing(t *testing.T) {
 	t.Parallel()
 	for name, online := range map[string]bool{"the phone comes later": false, "the phone is there": true} {
 		t.Run(name, func(t *testing.T) {
-			eachSetting(t, func(t *testing.T, l userlog.Limits, covered bool) { lateRequest(t, l, covered, online) })
+			eachSetting(t, func(t *testing.T, l userlog.Limits) { lateRequest(t, l, online) })
 		})
 	}
 }
 
-// eachSetting runs a test in a bubble with its own time. covered is false if
-// nobody checks the shard: then the test shows that the fault is there.
-func eachSetting(t *testing.T, test func(t *testing.T, l userlog.Limits, covered bool)) {
+// eachSetting runs a test in a bubble with its own time.
+func eachSetting(t *testing.T, test func(t *testing.T, l userlog.Limits)) {
 	all := userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true}
 	journal := userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true}
 	for _, tt := range []struct {
-		name    string
-		split   userlog.Split
-		fixes   userlog.Fixes
-		covered bool
+		name  string
+		split userlog.Split
+		fixes userlog.Fixes
 	}{
-		{"off", userlog.Split{}, userlog.Fixes{}, false},
-		{"finished tasks and progress", userlog.Split{Read: true, Tasks: true, Progress: true}, userlog.Fixes{}, false},
-		{"ticks", userlog.Split{Read: true, Receipts: true}, userlog.Fixes{}, true},
-		{"all plain writes", all, userlog.Fixes{}, true},
-		{"skips are confirmed", userlog.Split{}, userlog.Fixes{ConfirmSkips: true}, true},
-		{"all of it", all, userlog.Fixes{ConfirmSkips: true}, true},
-		{"journal", journal, userlog.Fixes{BlockedTicks: true}, true},
+		{"off", userlog.Split{}, userlog.Fixes{}},
+		{"finished tasks and progress", userlog.Split{Read: true, Tasks: true, Progress: true}, userlog.Fixes{}},
+		{"ticks", userlog.Split{Read: true, Receipts: true}, userlog.Fixes{}},
+		{"all plain writes", all, userlog.Fixes{}},
+		{"skips are confirmed", userlog.Split{}, userlog.Fixes{ConfirmSkips: true}},
+		{"all of it", all, userlog.Fixes{ConfirmSkips: true}},
+		{"journal", journal, userlog.Fixes{BlockedTicks: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				l := limits
 				l.Split, l.Fixes = tt.split, tt.fixes
-				test(t, l, tt.covered)
+				test(t, l)
 			})
 		})
 	}
 }
 
-func lateRequest(t *testing.T, l userlog.Limits, covered, online bool) {
+func lateRequest(t *testing.T, l userlog.Limits, online bool) {
 	ctx := t.Context()
 	one, two := newRing(t, 1, "s0"), newRing(t, 2, "s0", "s1")
 	u, phone := userOf(two, "s1"), userlog.DeviceID(uuid.New())
@@ -207,35 +205,31 @@ func lateRequest(t *testing.T, l userlog.Limits, covered, online bool) {
 	old.actors.Drop(func(userlog.UserID) bool { return true })
 
 	close(checked)
-	refused("the late message at the old master", <-answer, covered)
+	refused("the late message at the old master", <-answer, true)
 	synctest.Wait()
-	if goes := old.actors.Has(u); goes == covered {
-		t.Errorf("the old master has an actor for the user: %v", goes)
+	if old.actors.Has(u) {
+		t.Error("the old master has an actor for the user")
 	}
 
 	time.Sleep(10 * time.Second)
 	if !online {
-		if err := comes(); covered { // it saves nothing, so the new master may not notice
-			refused("the phone comes", err, false)
-		}
+		refused("the phone comes", comes(), false)
 	}
-	// Without the check this does not end before s1 gets a higher number.
 	for range 3 {
 		tick, message := uuid.NewString(), uuid.NewString()
-		refused("ticks", next.do(ctx, u, cluster.Just(tickFor(tick))), !covered)
-		refused("a message", next.do(ctx, u, cluster.Just(messageFrom(uuid.NewString(), message))), !covered)
+		refused("ticks", next.do(ctx, u, cluster.Just(tickFor(tick))), false)
+		refused("a message", next.do(ctx, u, cluster.Just(messageFrom(uuid.NewString(), message))), false)
 		synctest.Wait()
-		if covered && (!o.received(tick) || !o.received(message)) {
+		if !o.received(tick) || !o.received(message) {
 			t.Error("the phone does not get what the new master has saved")
 		}
 		time.Sleep(time.Hour)
 	}
-	if covered { // the sender's app repeats it, and now it finds the right master
-		refused("the late message again", next.do(ctx, u, cluster.Just(messageFrom(from, id))), false)
-		synctest.Wait()
-		if !o.received(id) {
-			t.Error("the phone does not get the late message")
-		}
+	// The sender's app repeats it, and now it finds the right master.
+	refused("the late message again", next.do(ctx, u, cluster.Just(messageFrom(from, id))), false)
+	synctest.Wait()
+	if !o.received(id) {
+		t.Error("the phone does not get the late message")
 	}
 }
 
@@ -243,7 +237,7 @@ func lateRequest(t *testing.T, l userlog.Limits, covered, online bool) {
 // it began. So it can wake a user who has moved meanwhile.
 func TestSweepDuringAChangeOfTheRing(t *testing.T) {
 	t.Parallel()
-	eachSetting(t, func(t *testing.T, l userlog.Limits, covered bool) {
+	eachSetting(t, func(t *testing.T, l userlog.Limits) {
 		ctx := t.Context()
 		one, two := newRing(t, 1, "s0"), newRing(t, 2, "s0", "s1")
 		u := userOf(two, "s1")
@@ -266,7 +260,7 @@ func TestSweepDuringAChangeOfTheRing(t *testing.T) {
 		old.actors.Drop(func(userlog.UserID) bool { return true }) // the sweep is over
 
 		for range 3 {
-			if err := message(); (err == nil) != covered {
+			if err := message(); err != nil {
 				t.Errorf("the new master answers %v", err)
 			}
 			time.Sleep(time.Hour)

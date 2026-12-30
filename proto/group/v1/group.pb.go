@@ -126,7 +126,10 @@ type Member struct {
 	Role   Role                   `protobuf:"varint,2,opt,name=role,proto3,enum=group.v1.Role" json:"role,omitempty"`
 	// Set only with GROUP_SEND_JOIN_TIMES. A message from before that time is not
 	// for this member.
-	JoinedAtMs    int64 `protobuf:"varint,3,opt,name=joined_at_ms,json=joinedAtMs,proto3" json:"joined_at_ms,omitempty"`
+	JoinedAtMs int64 `protobuf:"varint,3,opt,name=joined_at_ms,json=joinedAtMs,proto3" json:"joined_at_ms,omitempty"`
+	// The version of the group with which the member joined. Comes with
+	// joined_at_ms. 0: not known, the member joined before the service noted it.
+	JoinedVersion int64 `protobuf:"varint,4,opt,name=joined_version,json=joinedVersion,proto3" json:"joined_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -178,6 +181,13 @@ func (x *Member) GetRole() Role {
 func (x *Member) GetJoinedAtMs() int64 {
 	if x != nil {
 		return x.JoinedAtMs
+	}
+	return 0
+}
+
+func (x *Member) GetJoinedVersion() int64 {
+	if x != nil {
+		return x.JoinedVersion
 	}
 	return 0
 }
@@ -287,6 +297,182 @@ func (x *LoadGroupAclResponse) GetMembers() []*Member {
 	return nil
 }
 
+type GetStaysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetStaysRequest) Reset() {
+	*x = GetStaysRequest{}
+	mi := &file_group_v1_group_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetStaysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetStaysRequest) ProtoMessage() {}
+
+func (x *GetStaysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_group_v1_group_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetStaysRequest.ProtoReflect.Descriptor instead.
+func (*GetStaysRequest) Descriptor() ([]byte, []int) {
+	return file_group_v1_group_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GetStaysRequest) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *GetStaysRequest) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+type GetStaysResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The version of the group at that moment.
+	Version int64 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// In order of time. Only the last one can still last.
+	Stays         []*Stay `protobuf:"bytes,2,rep,name=stays,proto3" json:"stays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetStaysResponse) Reset() {
+	*x = GetStaysResponse{}
+	mi := &file_group_v1_group_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetStaysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetStaysResponse) ProtoMessage() {}
+
+func (x *GetStaysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_group_v1_group_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetStaysResponse.ProtoReflect.Descriptor instead.
+func (*GetStaysResponse) Descriptor() ([]byte, []int) {
+	return file_group_v1_group_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *GetStaysResponse) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *GetStaysResponse) GetStays() []*Stay {
+	if x != nil {
+		return x.Stays
+	}
+	return nil
+}
+
+type Stay struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The first version with the member. 0: not known.
+	JoinedVersion int64 `protobuf:"varint,1,opt,name=joined_version,json=joinedVersion,proto3" json:"joined_version,omitempty"`
+	JoinedAtMs    int64 `protobuf:"varint,2,opt,name=joined_at_ms,json=joinedAtMs,proto3" json:"joined_at_ms,omitempty"`
+	// The first version without the member. 0: still a member.
+	LeftVersion   int64 `protobuf:"varint,3,opt,name=left_version,json=leftVersion,proto3" json:"left_version,omitempty"`
+	LeftAtMs      int64 `protobuf:"varint,4,opt,name=left_at_ms,json=leftAtMs,proto3" json:"left_at_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Stay) Reset() {
+	*x = Stay{}
+	mi := &file_group_v1_group_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Stay) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Stay) ProtoMessage() {}
+
+func (x *Stay) ProtoReflect() protoreflect.Message {
+	mi := &file_group_v1_group_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Stay.ProtoReflect.Descriptor instead.
+func (*Stay) Descriptor() ([]byte, []int) {
+	return file_group_v1_group_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *Stay) GetJoinedVersion() int64 {
+	if x != nil {
+		return x.JoinedVersion
+	}
+	return 0
+}
+
+func (x *Stay) GetJoinedAtMs() int64 {
+	if x != nil {
+		return x.JoinedAtMs
+	}
+	return 0
+}
+
+func (x *Stay) GetLeftVersion() int64 {
+	if x != nil {
+		return x.LeftVersion
+	}
+	return 0
+}
+
+func (x *Stay) GetLeftAtMs() int64 {
+	if x != nil {
+		return x.LeftAtMs
+	}
+	return 0
+}
+
 type GetGroupNamesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// At most 100.
@@ -297,7 +483,7 @@ type GetGroupNamesRequest struct {
 
 func (x *GetGroupNamesRequest) Reset() {
 	*x = GetGroupNamesRequest{}
-	mi := &file_group_v1_group_proto_msgTypes[3]
+	mi := &file_group_v1_group_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -309,7 +495,7 @@ func (x *GetGroupNamesRequest) String() string {
 func (*GetGroupNamesRequest) ProtoMessage() {}
 
 func (x *GetGroupNamesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_group_v1_group_proto_msgTypes[3]
+	mi := &file_group_v1_group_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -322,7 +508,7 @@ func (x *GetGroupNamesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGroupNamesRequest.ProtoReflect.Descriptor instead.
 func (*GetGroupNamesRequest) Descriptor() ([]byte, []int) {
-	return file_group_v1_group_proto_rawDescGZIP(), []int{3}
+	return file_group_v1_group_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetGroupNamesRequest) GetGroupIds() []string {
@@ -341,7 +527,7 @@ type GetGroupNamesResponse struct {
 
 func (x *GetGroupNamesResponse) Reset() {
 	*x = GetGroupNamesResponse{}
-	mi := &file_group_v1_group_proto_msgTypes[4]
+	mi := &file_group_v1_group_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -353,7 +539,7 @@ func (x *GetGroupNamesResponse) String() string {
 func (*GetGroupNamesResponse) ProtoMessage() {}
 
 func (x *GetGroupNamesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_group_v1_group_proto_msgTypes[4]
+	mi := &file_group_v1_group_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -366,7 +552,7 @@ func (x *GetGroupNamesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetGroupNamesResponse.ProtoReflect.Descriptor instead.
 func (*GetGroupNamesResponse) Descriptor() ([]byte, []int) {
-	return file_group_v1_group_proto_rawDescGZIP(), []int{4}
+	return file_group_v1_group_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GetGroupNamesResponse) GetNames() map[string]string {
@@ -380,19 +566,33 @@ var File_group_v1_group_proto protoreflect.FileDescriptor
 
 const file_group_v1_group_proto_rawDesc = "" +
 	"\n" +
-	"\x14group/v1/group.proto\x12\bgroup.v1\"g\n" +
+	"\x14group/v1/group.proto\x12\bgroup.v1\"\x8e\x01\n" +
 	"\x06Member\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\"\n" +
 	"\x04role\x18\x02 \x01(\x0e2\x0e.group.v1.RoleR\x04role\x12 \n" +
 	"\fjoined_at_ms\x18\x03 \x01(\x03R\n" +
-	"joinedAtMs\"0\n" +
+	"joinedAtMs\x12%\n" +
+	"\x0ejoined_version\x18\x04 \x01(\x03R\rjoinedVersion\"0\n" +
 	"\x13LoadGroupAclRequest\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\"\x8f\x01\n" +
 	"\x14LoadGroupAclResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x03R\aversion\x121\n" +
 	"\vsend_policy\x18\x02 \x01(\x0e2\x10.group.v1.PolicyR\n" +
 	"sendPolicy\x12*\n" +
-	"\amembers\x18\x03 \x03(\v2\x10.group.v1.MemberR\amembers\"3\n" +
+	"\amembers\x18\x03 \x03(\v2\x10.group.v1.MemberR\amembers\"E\n" +
+	"\x0fGetStaysRequest\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x17\n" +
+	"\auser_id\x18\x02 \x01(\tR\x06userId\"R\n" +
+	"\x10GetStaysResponse\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x03R\aversion\x12$\n" +
+	"\x05stays\x18\x02 \x03(\v2\x0e.group.v1.StayR\x05stays\"\x90\x01\n" +
+	"\x04Stay\x12%\n" +
+	"\x0ejoined_version\x18\x01 \x01(\x03R\rjoinedVersion\x12 \n" +
+	"\fjoined_at_ms\x18\x02 \x01(\x03R\n" +
+	"joinedAtMs\x12!\n" +
+	"\fleft_version\x18\x03 \x01(\x03R\vleftVersion\x12\x1c\n" +
+	"\n" +
+	"left_at_ms\x18\x04 \x01(\x03R\bleftAtMs\"3\n" +
 	"\x14GetGroupNamesRequest\x12\x1b\n" +
 	"\tgroup_ids\x18\x01 \x03(\tR\bgroupIds\"\x93\x01\n" +
 	"\x15GetGroupNamesResponse\x12@\n" +
@@ -409,10 +609,11 @@ const file_group_v1_group_proto_rawDesc = "" +
 	"\x06Policy\x12\x16\n" +
 	"\x12POLICY_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12POLICY_ALL_MEMBERS\x10\x01\x12\x11\n" +
-	"\rPOLICY_ADMINS\x10\x022\xaf\x01\n" +
+	"\rPOLICY_ADMINS\x10\x022\xf2\x01\n" +
 	"\fGroupService\x12M\n" +
 	"\fLoadGroupAcl\x12\x1d.group.v1.LoadGroupAclRequest\x1a\x1e.group.v1.LoadGroupAclResponse\x12P\n" +
-	"\rGetGroupNames\x12\x1e.group.v1.GetGroupNamesRequest\x1a\x1f.group.v1.GetGroupNamesResponseB>Z<github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1;groupv1b\x06proto3"
+	"\rGetGroupNames\x12\x1e.group.v1.GetGroupNamesRequest\x1a\x1f.group.v1.GetGroupNamesResponse\x12A\n" +
+	"\bGetStays\x12\x19.group.v1.GetStaysRequest\x1a\x1a.group.v1.GetStaysResponseB>Z<github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1;groupv1b\x06proto3"
 
 var (
 	file_group_v1_group_proto_rawDescOnce sync.Once
@@ -427,31 +628,37 @@ func file_group_v1_group_proto_rawDescGZIP() []byte {
 }
 
 var file_group_v1_group_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_group_v1_group_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_group_v1_group_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_group_v1_group_proto_goTypes = []any{
 	(Role)(0),                     // 0: group.v1.Role
 	(Policy)(0),                   // 1: group.v1.Policy
 	(*Member)(nil),                // 2: group.v1.Member
 	(*LoadGroupAclRequest)(nil),   // 3: group.v1.LoadGroupAclRequest
 	(*LoadGroupAclResponse)(nil),  // 4: group.v1.LoadGroupAclResponse
-	(*GetGroupNamesRequest)(nil),  // 5: group.v1.GetGroupNamesRequest
-	(*GetGroupNamesResponse)(nil), // 6: group.v1.GetGroupNamesResponse
-	nil,                           // 7: group.v1.GetGroupNamesResponse.NamesEntry
+	(*GetStaysRequest)(nil),       // 5: group.v1.GetStaysRequest
+	(*GetStaysResponse)(nil),      // 6: group.v1.GetStaysResponse
+	(*Stay)(nil),                  // 7: group.v1.Stay
+	(*GetGroupNamesRequest)(nil),  // 8: group.v1.GetGroupNamesRequest
+	(*GetGroupNamesResponse)(nil), // 9: group.v1.GetGroupNamesResponse
+	nil,                           // 10: group.v1.GetGroupNamesResponse.NamesEntry
 }
 var file_group_v1_group_proto_depIdxs = []int32{
-	0, // 0: group.v1.Member.role:type_name -> group.v1.Role
-	1, // 1: group.v1.LoadGroupAclResponse.send_policy:type_name -> group.v1.Policy
-	2, // 2: group.v1.LoadGroupAclResponse.members:type_name -> group.v1.Member
-	7, // 3: group.v1.GetGroupNamesResponse.names:type_name -> group.v1.GetGroupNamesResponse.NamesEntry
-	3, // 4: group.v1.GroupService.LoadGroupAcl:input_type -> group.v1.LoadGroupAclRequest
-	5, // 5: group.v1.GroupService.GetGroupNames:input_type -> group.v1.GetGroupNamesRequest
-	4, // 6: group.v1.GroupService.LoadGroupAcl:output_type -> group.v1.LoadGroupAclResponse
-	6, // 7: group.v1.GroupService.GetGroupNames:output_type -> group.v1.GetGroupNamesResponse
-	6, // [6:8] is the sub-list for method output_type
-	4, // [4:6] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	0,  // 0: group.v1.Member.role:type_name -> group.v1.Role
+	1,  // 1: group.v1.LoadGroupAclResponse.send_policy:type_name -> group.v1.Policy
+	2,  // 2: group.v1.LoadGroupAclResponse.members:type_name -> group.v1.Member
+	7,  // 3: group.v1.GetStaysResponse.stays:type_name -> group.v1.Stay
+	10, // 4: group.v1.GetGroupNamesResponse.names:type_name -> group.v1.GetGroupNamesResponse.NamesEntry
+	3,  // 5: group.v1.GroupService.LoadGroupAcl:input_type -> group.v1.LoadGroupAclRequest
+	8,  // 6: group.v1.GroupService.GetGroupNames:input_type -> group.v1.GetGroupNamesRequest
+	5,  // 7: group.v1.GroupService.GetStays:input_type -> group.v1.GetStaysRequest
+	4,  // 8: group.v1.GroupService.LoadGroupAcl:output_type -> group.v1.LoadGroupAclResponse
+	9,  // 9: group.v1.GroupService.GetGroupNames:output_type -> group.v1.GetGroupNamesResponse
+	6,  // 10: group.v1.GroupService.GetStays:output_type -> group.v1.GetStaysResponse
+	8,  // [8:11] is the sub-list for method output_type
+	5,  // [5:8] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_group_v1_group_proto_init() }
@@ -465,7 +672,7 @@ func file_group_v1_group_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_group_v1_group_proto_rawDesc), len(file_group_v1_group_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   6,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

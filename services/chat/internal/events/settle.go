@@ -24,12 +24,28 @@ type Settler interface {
 // left. After an error nobody knows. patience is as in once.
 func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, patience time.Duration) (left []string, err error) {
 	users := []string{t.Message.SenderId} // a direct chat: for the sender's other devices
+	item, ready := &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}, true
 	if group := t.GetGroup(); group.GetGroupId() != "" {
 		acl, err := m.AllMembers(ctx, group.GroupId, group.Version)
 		if err != nil && !errors.Is(err, access.ErrNotFound) { // a deleted group has no members
 			return nil, err
 		}
-		users = acl.Receivers(t.Message.SenderId, t.Message.SavedAtMs)
+		users = acl.Receivers(t.Message.SenderId, group.Version, t.Message.SavedAtMs)
+		if f.groups != nil && err == nil {
+			var place *chatv1.LogPlace
+			if place, ready, err = f.toGroup(ctx, t); err != nil {
+				return nil, err
+			}
+			if f.shared && ready {
+				if place == nil {
+					return nil, nil // it has expired
+				}
+				item = sharedItem(t, place)
+			}
+			if f.shared { // his log counts the messages of the group too
+				users = append(users, t.Message.SenderId)
+			}
+		}
 	}
 	if len(t.OnlyUserIds) > 0 {
 		only := make(map[string]bool, len(t.OnlyUserIds))
@@ -38,7 +54,11 @@ func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, pat
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return !only[u] })
 	}
-	return f.try(ctx, copyEntry(t), t.AfterMessageId, users, patience)
+	if !ready { // the group does not have the one before it yet, so nobody gets this one
+		slices.Sort(users)
+		return users, nil
+	}
+	return f.try(ctx, item, users, patience)
 }
 
 // tryTicks gives ticks for one user once, as one entry.
@@ -47,7 +67,7 @@ func (f *fanout) tryTicks(ctx context.Context, batches []*chatv1.ReceiptBatch) (
 	if entry == nil {
 		return nil, nil
 	}
-	return f.try(ctx, entry, "", []string{batches[0].ToUserId}, 0)
+	return f.try(ctx, &chatv1.AppendItem{Entry: entry}, []string{batches[0].ToUserId}, 0)
 }
 
 // byReader has one list for each user who gets ticks, in the order of batches.
@@ -76,8 +96,8 @@ func ticksEntry(batches []*chatv1.ReceiptBatch) *chatv1.LogEntry {
 // try fails only if ctx was canceled. If its time is over, those who were not
 // reached are left, and what is done stays done: a large group makes progress also
 // while the servers are slow.
-func (f *fanout) try(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, patience time.Duration) (left []string, err error) {
-	left, early := f.once(ctx, entry, after, users, map[string]bool{}, patience)
+func (f *fanout) try(ctx context.Context, item *chatv1.AppendItem, users []string, patience time.Duration) (left []string, err error) {
+	left, early := f.once(ctx, item, users, map[string]bool{}, patience)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ctx.Err()
 	}

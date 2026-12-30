@@ -305,6 +305,18 @@ func (m *Memory) DeleteHints(_ context.Context, u userlog.UserID, epoch int64) e
 	return m.call("delete_hints", func(time.Time) error { m.ends[h] = max(m.ends[h], n); return nil })
 }
 
+// HasHint implements actor.HintReader.
+func (m *Memory) HasHint(_ context.Context, u userlog.UserID) (found bool, err error) {
+	err = m.call("has_hint", func(time.Time) error {
+		found = false
+		for h := range m.hints {
+			found = found || h.user == u && m.hinted(h)
+		}
+		return nil
+	})
+	return found, err
+}
+
 // Hinted implements shard.Hints.
 func (m *Memory) Hinted(_ context.Context, slot shardroute.Slot, f func(userlog.UserID)) error {
 	users := map[userlog.UserID]bool{}

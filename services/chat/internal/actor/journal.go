@@ -47,11 +47,11 @@ type journal struct {
 func (a *Actor) enqueue(jobs []*job) (others []*job) {
 	for _, j := range jobs {
 		switch j.op.(type) {
-		case Append, MarkRead:
+		case Append, AppendToGroup, MarkRead, Offer:
 			if len(a.journal.queue) >= journalQueue {
 				a.journal.queue = a.stillWanted(a.journal.queue)
 			}
-			if len(a.journal.queue) >= journalQueue {
+			if len(a.journal.queue)+a.groups.held >= journalQueue {
 				j.answer(nil, ErrBusy)
 				continue
 			}
@@ -105,13 +105,20 @@ func isDue(at, now time.Time) bool { return !at.IsZero() && !now.Before(at) }
 // one. The state can be gone afterwards.
 func (a *Actor) advance(now time.Time) {
 	for a.state != nil && a.saving == nil && a.journal.round == nil {
-		round := a.takeRound()
+		taken := a.takeRound()
+		round := a.openLines(taken)
+		if len(round) == 0 && len(taken) > 0 {
+			continue
+		}
 		if len(round) == 0 && !isDue(a.markAt, now) && !isDue(a.journal.restAt, now) {
 			return
 		}
 		var ids []string
 		for _, j := range round {
-			if o, ok := j.op.(Append); ok {
+			switch o := j.op.(type) {
+			case Append:
+				ids = append(ids, a.state.UnknownIDs(o.Entry, o.After)...)
+			case AppendToGroup:
 				ids = append(ids, a.state.UnknownIDs(o.Entry, o.After)...)
 			}
 		}
@@ -193,6 +200,17 @@ func (a *Actor) writeRound(round []*job) {
 		a.flushAt = now
 		return
 	}
+	if len(a.acks) > 0 && a.state.ExpiredUnseen(now) {
+		a.save([]*job{{op: noteExpired{}}}, false, false)
+		if a.state != nil && a.state.ExpiredUnseen(time.Now()) { // it was not saved
+			a.failAll(round, ErrUnavailable)
+			a.journal.restAt = time.Time{}
+			a.markLater()
+			return
+		}
+		a.journal.queue = append(round, a.journal.queue...)
+		return
+	}
 
 	b := a.state.NewPlain(now)
 	s := &plainSave{state: a.state, at: now, result: make(chan error, 1)}
@@ -207,14 +225,23 @@ func (a *Actor) writeRound(round []*job) {
 			s.jobs, s.answers = append(s.jobs, j), append(s.answers, reply{answer: answer})
 		}
 	}
-	if !b.Fits() || a.state.Unsure() {
-		a.save(s.jobs, false, false) // in a batch, which also sets new seqs aside
+	if group := a.registry.config.Limits.Group; group && (!b.Fits() || a.state.Unsure()) {
+		a.save([]*job{{op: reserve{}}}, false, false)
+		if a.state == nil || a.state.Unsure() { // it was not saved
+			a.failAll(s.jobs, ErrUnavailable)
+			return
+		}
+		a.journal.queue = append(s.jobs, a.journal.queue...)
+		return
+	} else if !b.Fits() || a.state.Unsure() {
+		a.saveRound(s.jobs) // in a batch, which also sets new seqs aside
 		return
 	}
 	// Nothing new was saved for some of them because something is not there.
 	s.asks = b.Skips() > 0
 	switch {
-	case !b.Empty() || soon || rest && (a.journal.proved || !a.state.WantsProof()):
+	case !b.Empty() || soon || a.state.GroupStartsDue() || rest && (a.journal.proved || !a.state.WantsProof()):
+		a.state.NoteAcks(a.acks, now)
 		s.batch, s.write = b, a.state.JournalWrite(b, a.acks)
 		a.ticket.Begin()
 		s.asks = s.asks || s.opens()
@@ -229,10 +256,43 @@ func (a *Actor) writeRound(round []*job) {
 		return
 	}
 	// Whoever takes over must look at this user if this server stops with open work.
-	hint := a.hintEpoch != a.epoch && len(s.write.Tasks)+len(s.write.Confirmed) > 0
+	hint := a.hintEpoch != a.epoch && (len(s.write.Tasks)+len(s.write.Confirmed)+len(s.write.Groups) > 0 || hasOffers(s.jobs))
 	a.hinted = a.hinted || hint
+	if hint {
+		s.hints = a.epoch
+	}
 	epoch, w, asks, ctx := a.epoch, s.write, s.asks, context.WithoutCancel(a.ctx)
 	a.helpers.Go(func() { s.result <- a.writeJournal(ctx, epoch, w, hint, asks) })
+}
+
+// saveRound saves the jobs of a round in a batch. Offers are never in one: they wait for
+// the next plain write.
+func (a *Actor) saveRound(jobs []*job) {
+	var offers, others []*job
+	for _, j := range jobs {
+		if _, ok := j.op.(Offer); ok {
+			offers = append(offers, j)
+		} else {
+			others = append(others, j)
+		}
+	}
+	if len(offers) == 0 {
+		a.save(others, false, false)
+		return
+	}
+	if len(others) == 0 {
+		others = []*job{{op: reserve{}}}
+	}
+	a.save(others, false, false)
+	if a.state == nil || a.state.Unsure() { // it was not saved
+		a.failAll(offers, ErrUnavailable)
+		return
+	}
+	a.journal.queue = append(offers, a.journal.queue...)
+}
+
+func hasOffers(jobs []*job) bool {
+	return slices.ContainsFunc(jobs, func(j *job) bool { _, ok := j.op.(Offer); return ok })
 }
 
 // writeJournal saves w and then asks ZooKeeper, if asks is set. If its error is not
@@ -276,6 +336,9 @@ func (a *Actor) journalSaved(s *plainSave, err error) {
 		// show what was saved.
 		err = errLeftOut
 	}
+	if err == nil && s.hints != 0 && s.hints == a.epoch {
+		a.hintEpoch = a.epoch
+	}
 	replaced, unsure := errors.Is(err, errReplaced), errors.Is(err, errNotConfirmed)
 	switch {
 	case a.state != s.state || a.state.Deleted:
@@ -310,7 +373,7 @@ func (a *Actor) journalSaved(s *plainSave, err error) {
 // factsSaved is called after a plain write whose numbers count.
 func (a *Actor) factsSaved(w userlog.PlainWrite) {
 	a.markRetry = 0
-	if len(w.Tasks)+len(w.Confirmed) > 0 {
+	if len(w.Tasks)+len(w.Confirmed)+len(w.Groups) > 0 {
 		a.hintEpoch = a.epoch
 	}
 	a.state.FactsSaved(w)
@@ -346,8 +409,15 @@ func (a *Actor) tookAlong(answers []reply) {
 		return
 	}
 	a.state.Burn(s.write)
-	a.finish(s.jobs, answers)
+	jobs := s.jobs
 	s.batch, s.jobs, s.answers, s.write.Entries, s.write.Tasks = nil, nil, nil, nil, nil
+	for i, j := range jobs {
+		if _, ok := j.op.(Offer); ok { // the batch says nothing about their hint
+			s.jobs, s.answers = append(s.jobs, j), append(s.answers, answers[i])
+		} else {
+			a.finish([]*job{j}, answers[i:i+1])
+		}
+	}
 }
 
 // errOvertaken means that there are entries above all seqs that this master has set
@@ -480,11 +550,17 @@ func (a *Actor) saveFacts() {
 	if a.state == nil {
 		return
 	}
-	w := a.state.FactsWrite(a.acks)
+	now := time.Now()
+	acks := a.acks
+	if a.state.ExpiredUnseen(now) {
+		acks = nil // they need a batch first; the devices send them again
+	}
+	a.state.NoteAcks(acks, now)
+	w := a.state.FactsWrite(acks)
 	if w.Empty() {
 		return
 	}
-	hint := a.hintEpoch != a.epoch && len(w.Confirmed) > 0
+	hint := a.hintEpoch != a.epoch && len(w.Confirmed)+len(w.Groups) > 0
 	a.hinted = a.hinted || hint
 	a.ticket.Begin()
 	began := time.Now()

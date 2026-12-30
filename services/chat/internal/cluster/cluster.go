@@ -63,6 +63,12 @@ type Router struct {
 	reports *reports
 	// Metrics counts the reports about tasks. nil: they are not counted.
 	Metrics *metrics.Metrics
+	// GroupLogs returns the actors for the logs of groups, like Shard.Actors for users.
+	// nil: there are no such logs.
+	GroupLogs func(group userlog.UserID) (*actor.Registry, bool)
+	// SharedGroups: the users read messages in the logs of the groups. Otherwise each
+	// gets a copy of all of them, whatever an item says.
+	SharedGroups bool
 }
 
 // NewRouter makes a router. trace returns the headers of the current trace.
@@ -146,7 +152,7 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 			continue
 		}
 		if actors, ok := r.local(u); ok {
-			wait, err := actors.Start(ctx, u, actor.Append{Entry: item.Entry, After: item.AfterMessageId, Trace: trace})
+			wait, err := actors.Start(ctx, u, r.appendOf(item, trace))
 			if err != nil {
 				refused[item.UserId] = true
 				continue
@@ -191,6 +197,13 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 	}
 	wg.Wait()
 	return results
+}
+
+func (r *Router) appendOf(item *chatv1.AppendItem, trace map[string]string) actor.Op {
+	if r.SharedGroups && item.Shared && item.Place.GetSeq() > 0 {
+		return actor.Offer{Entry: item.Entry, Place: item.Place, Trace: trace}
+	}
+	return actor.Append{Entry: item.Entry, After: item.AfterMessageId, Trace: trace}
 }
 
 // AppendFor is Append for another server. It answers a moment before that one stops

@@ -240,15 +240,19 @@ func (w *world) receive(d *device, entries []*chatv1.LogEntry) {
 		}
 		d.seqs[e.Seq] = e.EntryId
 		delete(d.lost, e.Seq)
-		if first, again := d.number[e.EntryId]; again && first != e.Seq && e.GetReceipts() == nil {
+		number := e.Seq
+		if first, again := d.number[e.EntryId]; again && w.renumbers(d, e) {
+			number = first // the app knows it by its id
+		}
+		if first, again := d.number[e.EntryId]; again && first != number && e.GetReceipts() == nil {
 			w.n["logical duplicate"]++
 			w.t.Errorf("entry %s has the seqs %d and %d", e.EntryId, first, e.Seq)
 		}
-		d.number[e.EntryId] = e.Seq
+		d.number[e.EntryId] = number
 		d.saved = max(d.saved, e.Seq)
 		if m := e.GetMessage(); m != nil {
 			d.got[m.MessageId] = m
-			w.seen.Stored(d.id, m.MessageId, e.Seq, oracle.Position{AtMs: m.SavedAtMs, ID: m.MessageId})
+			w.seen.Stored(d.id, m.MessageId, number, oracle.Position{AtMs: m.SavedAtMs, ID: m.MessageId})
 		}
 		if d.known[e.EntryId] && !e.Own {
 			d.repeats++
@@ -476,6 +480,9 @@ func (w *world) group(users ...string) string {
 	id := w.newID()
 	w.mu.Lock()
 	w.groups[id] = slices.Clone(users)
+	for _, u := range users {
+		w.stay(id, u, true)
+	}
 	w.mu.Unlock()
 	for _, u := range users {
 		w.seen.Members(id, u, true)()
@@ -523,6 +530,17 @@ func (w *world) check() {
 		}
 		if len(d.held) > 0 && d.conn != "" {
 			w.t.Errorf("%s still waits for what comes before %d messages", id, len(d.held))
+		}
+		for _, e := range d.lost {
+			if d.conn != "" && !d.removed && w.renumbers(d, e) && !d.known[e.EntryId] {
+				m := e.GetMessage()
+				if at := w.savedBy[got{m.MessageId, d.user}]; m.SavedAtMs < d.since && !at.IsZero() && at.UnixMilli() < d.since {
+					w.n["a phone has it from before the device was linked"]++
+					continue // a new device gets such ones from the phone
+				}
+				w.n["confirmed a number that never came"]++
+				w.suspect(e.EntryId + " " + id)
+			}
 		}
 	}
 	missing, noTick := 0, 0

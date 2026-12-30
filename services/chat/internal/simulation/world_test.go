@@ -55,13 +55,19 @@ var (
 // off.
 type setting struct {
 	userlog.Split
-	acks  bool          // each server has one batcher for the acks of all its users
-	kafka time.Duration // that a confirmation takes; 0: 2 ms
-	off   func(*userlog.Fixes)
+	// groupLog: each group has a log of its own beside the copies of its members.
+	groupLog bool
+	// shared: the members read the log of the group and have no copies. It needs groupLog.
+	shared bool
+	// history: messages stay in the tables when all devices have them. Only with a journal.
+	history bool
+	acks    bool          // each server has one batcher for the acks of all its users
+	kafka   time.Duration // that a confirmation takes; 0: 2 ms
+	off     func(*userlog.Fixes)
 }
 
 func (s setting) fixes() userlog.Fixes {
-	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: !s.Journal, ConfirmSkips: true}
+	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: true, ConfirmSkips: true}
 	if s.off != nil {
 		s.off(&f)
 	}
@@ -71,7 +77,7 @@ func (s setting) fixes() userlog.Fixes {
 // configOf returns the settings of the actors on a server with these switches.
 func configOf(s setting) actor.Config {
 	return actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
-		Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes()}}
+		Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes(), Shared: s.shared, KeepHistory: s.history}}
 }
 
 const shardCount = 6
@@ -133,7 +139,8 @@ type world struct {
 	devices  map[string]*device
 	conns    map[string]*device
 	groups   map[string][]string
-	copies   map[userlog.UserID]*userlog.State // of the slaves
+	stays    map[string]map[string][]userlog.Stay // when somebody was in a group, by group and user
+	copies   map[userlog.UserID]*userlog.State    // of the slaves
 	savedBy  map[got]time.Time
 	readBy   map[got]bool
 	sent     map[string]*message
@@ -191,7 +198,7 @@ func newWorld(t testing.TB, seed uint64, s setting, rare int) *world {
 		ids: rand.New(rand.NewPCG(seed, 1)), rnd: rand.New(rand.NewPCG(seed, 2)), n: counts{},
 		points: map[string]func(*master){}, blocked: map[[2]string]bool{},
 		owned: map[userlog.UserID]int64{}, epochs: map[shardroute.ShardID]int64{}, masters: map[shardroute.ShardID]*master{}, old: map[shardroute.ShardID]*master{},
-		devices: map[string]*device{}, conns: map[string]*device{}, groups: map[string][]string{},
+		devices: map[string]*device{}, conns: map[string]*device{}, groups: map[string][]string{}, stays: map[string]map[string][]userlog.Stay{},
 		copies: map[userlog.UserID]*userlog.State{}, savedBy: map[got]time.Time{}, readBy: map[got]bool{},
 		sent: map[string]*message{}, order: map[tick][]*message{},
 		dropped: map[*kgo.Record]bool{}, loseNext: map[string]int{}, versions: map[string]int64{}, logSeq: map[userlog.UserID]int64{}, suspects: map[string]bool{},
@@ -236,8 +243,12 @@ func newWorld(t testing.TB, seed uint64, s setting, rare int) *world {
 }
 
 func (w *world) fanout(l events.Logs) events.FanoutDeps {
-	return events.FanoutDeps{Logs: l, Members: w.members, Calls: 16, Fixes: w.setting.fixes(), Settler: settler{w}, TicksTogether: w.setting.Journal,
+	d := events.FanoutDeps{Logs: l, Members: w.members, Calls: 16, Fixes: w.setting.fixes(), Settler: settler{w}, TicksTogether: w.setting.Journal,
 		Metrics: w.metrics, Log: discard}
+	if w.setting.groupLog {
+		d.Groups, d.SharedGroups = l.(events.GroupLogs), w.setting.shared
+	}
+	return d
 }
 
 // end stops everything and waits for it.
@@ -251,7 +262,7 @@ func (w *world) end() {
 	masters := slices.Clone(w.all)
 	w.mu.Unlock()
 	for _, m := range masters {
-		m.registry.Close()
+		m.close()
 	}
 	w.calls.Wait()
 	w.tellStory()
@@ -263,11 +274,20 @@ type master struct {
 	at       *server
 	epoch    int64
 	registry *actor.Registry
+	groups   *actor.Registry // nil without setting.groupLog
 
 	// guarded by w.mu
 	dead   bool          // crashed: no call has an effect any more
 	over   bool          // knows that it is not master any more
 	paused chan struct{} // closed when it goes on; nil: it runs
+}
+
+// close ends all actors of the term.
+func (m *master) close() {
+	m.registry.Close()
+	if m.groups != nil {
+		m.groups.Close()
+	}
 }
 
 var errDead = errors.New("the process is gone")
@@ -310,10 +330,7 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *maste
 	}
 	tasks := events.NewTasks(&producer{w: w, m: m}, tel())
 	tasks.Connect(w.fanout(at.router), at.offsets)
-	m.registry = actor.NewRegistry(configOf(w.setting), actor.Deps{
-		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: sender{tasks, m}, Users: m, Slaves: m,
-		Metrics: w.metrics, Logger: discard, Acks: at.acks,
-	}, actor.Mastership{
+	term := actor.Mastership{
 		Current: func() (int64, bool) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
@@ -322,7 +339,15 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *maste
 		Warm:    func(u userlog.UserID) *userlog.State { return w.warm(u) },
 		Confirm: confirm,
 		Owns:    func(userlog.UserID, int64) bool { return true }, // the ring never changes
-	}, actor.NewBudget(1<<30, w.metrics))
+	}
+	m.registry = actor.NewRegistry(configOf(w.setting), actor.Deps{
+		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: sender{tasks, m}, Users: m, Slaves: m,
+		Metrics: w.metrics, Logger: discard, Acks: at.acks,
+		Groups: &actor.SharedGroups{Rows: groupMaster{m}, Stays: w.members, Hints: m},
+	}, term, actor.NewBudget(1<<30, w.metrics))
+	if w.setting.groupLog {
+		m.groups = m.newGroupLogs(term)
+	}
 	w.mu.Lock()
 	w.all = append(w.all, m)
 	w.mu.Unlock()
@@ -392,6 +417,9 @@ func (m *master) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.Plain
 	if m.w.setting.Journal {
 		m.w.add("read", 1)
 	}
+	if m.w.setting.shared {
+		m.w.add("read", 1)
+	}
 	return through(m, u.String(), []string{pointLoad}, func() (userlog.PlainRows, error) { return m.w.store.LoadPlain(ctx, u) })
 }
 
@@ -455,7 +483,7 @@ func contentOf(b *userlog.Batch) string {
 }
 
 func (m *master) WritePlain(ctx context.Context, u userlog.UserID, w userlog.PlainWrite) error {
-	rows := len(w.Entries) + len(w.Finished) + len(w.Confirmed) + len(w.Tasks) + len(w.IDs) + len(w.Burnt)
+	rows := len(w.Entries) + len(w.Finished) + len(w.Confirmed) + len(w.Tasks) + len(w.IDs) + len(w.Burnt) + len(w.Groups)
 	for _, deletes := range []bool{w.DeleteEntriesTo > 0, w.DeleteTasksTo != "", w.DeleteMessagesTo > 0, w.DeleteLogTasksTo != ""} {
 		if deletes {
 			rows++

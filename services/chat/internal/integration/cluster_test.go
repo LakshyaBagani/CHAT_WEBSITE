@@ -65,8 +65,14 @@ var plainWrites = []string{"CHAT_SPLIT_READ=true", "CHAT_SPLIT_RECEIPTS=true", "
 // withJournal is all that somebody has to set to use the journal.
 var withJournal = []string{"CHAT_JOURNAL=true"}
 
+// withGroupLogs is the journal, with a log for each group instead of copies.
+var withGroupLogs = []string{withJournal[0], "CHAT_GROUP_LOG=full"}
+
 // journal reports whether only messages are saved with a condition.
 func (in installation) journal() bool { return slices.Contains(in.settings, withJournal[0]) }
+
+// groupLogs reports whether the members of a group have no copies of its messages.
+func (in installation) groupLogs() bool { return slices.Contains(in.settings, withGroupLogs[1]) }
 
 // cleanUp is how long a row may stay that nobody needs any more. The journal
 // deletes it when the user is at rest, after two waits of 30 s.
@@ -263,6 +269,25 @@ func (c *cluster) connectCassandra() {
 	config.Consistency = gocql.LocalQuorum
 	c.db = must[*gocql.Session](c.t)(config.CreateSession())
 	c.t.Cleanup(c.db.Close)
+}
+
+// awake returns a session that works. After a very high load the driver can have
+// lost its only connection for good.
+func (c *cluster) awake(ctx context.Context) *gocql.Session {
+	if !works(ctx, c.db) {
+		c.connectCassandra()
+	}
+	return c.db
+}
+
+func works(ctx context.Context, db *gocql.Session) bool {
+	for range 3 {
+		if db.Query("SELECT release_version FROM system.local").ExecContext(ctx) == nil {
+			return true
+		}
+		time.Sleep(time.Second)
+	}
+	return false
 }
 
 func (c *cluster) createKeyspace() {

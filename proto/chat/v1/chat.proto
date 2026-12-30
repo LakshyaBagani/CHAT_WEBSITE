@@ -88,6 +88,8 @@ message AckLogRequest {
   string user_id = 1;
   string device_id = 2;
   int64 seq = 3;
+  // The connection on which the device said it.
+  string conn_id = 4;
 }
 
 message AckLogResponse {}
@@ -162,6 +164,11 @@ message AppendItem {
   // If it is set, the log must already have this message. Without it the entry
   // is not saved, and the result is OUT_OF_ORDER.
   string after_message_id = 3;
+  // The log of the group has the message, at this place. With shared, the user's own log
+  // does not need a copy: he reads it there. An older server takes no notice and saves a
+  // copy, which is right too. The sender gets one as well, only for the number.
+  LogPlace place = 4;
+  bool shared = 5;
 }
 
 enum AppendResult {
@@ -178,6 +185,30 @@ enum AppendResult {
 message AppendResponse {
   // Same order as the items.
   repeated AppendResult results = 1;
+}
+
+// GroupAppendRequest adds a message to the log of a group. Chat servers call it among
+// themselves, and only with CHAT_GROUP_LOG. An older server does not have the call: it
+// would take the group for a user.
+message GroupAppendRequest {
+  string group_id = 1;
+  LogEntry entry = 2;
+  // As in AppendItem.
+  string after_message_id = 3;
+}
+
+message GroupAppendResponse {
+  AppendResult result = 1;
+  // Where the group has the entry, if the result is DONE. A repeat gets the same place.
+  // Not set for a message that has expired.
+  LogPlace place = 2;
+}
+
+// LogPlace is where a log has an entry.
+message LogPlace {
+  int64 seq = 1;
+  // The entry before it. Not set if that is not in memory any more.
+  optional int64 prev_seq = 2;
 }
 
 message FollowRequest {

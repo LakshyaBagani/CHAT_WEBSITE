@@ -74,9 +74,9 @@ func TestJournalSettings(t *testing.T) {
 		return loadSettings(func(key string) (string, bool) { v, ok := env[key]; return v, ok })
 	}
 	split := userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true}
-	fixes := userlog.Fixes{TickIDs: true, LinkedWebsite: true, ConfirmSkips: true, CopyOrder: true, BlockedTicks: true}
+	fixes := userlog.Fixes{TickIDs: true, LinkedWebsite: true, ConfirmSkips: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: true}
 	needed := fixes
-	needed.BlockedTicks = false
+	needed.BlockedTicks, needed.ExpiredTicks = false, false
 	for _, tt := range []struct {
 		name   string
 		env    map[string]string
@@ -89,7 +89,8 @@ func TestJournalSettings(t *testing.T) {
 		{"on alone", map[string]string{"CHAT_JOURNAL": "true"}, split, fixes, 256},
 		{"empty is not false", map[string]string{"CHAT_JOURNAL": "1", "CHAT_SPLIT_TASKS": "", "CHAT_FANOUT_CALLS": ""}, split, fixes, 256},
 		{"set by hand", map[string]string{"CHAT_JOURNAL": "true", "CHAT_SPLIT_READ": "true", "CHAT_FIX_BLOCKED_TICKS": "false",
-			"CHAT_FANOUT_CALLS": "8"}, split, needed, 8},
+			"CHAT_FIX_EXPIRED_TICKS": "false",
+			"CHAT_FANOUT_CALLS":      "8"}, split, needed, 8},
 	} {
 		s, err := load(tt.env)
 		if l := s.actors().Limits; err != nil || l.Split != tt.split || l.Fixes != tt.fixes || s.FanoutCalls != tt.fanout {
@@ -120,7 +121,6 @@ func TestJournalSettings(t *testing.T) {
 		names = append(names, name)
 	}
 	refused(all, names...)
-	refused(map[string]string{"CHAT_FIX_EXPIRED_TICKS": "true"}, "CHAT_FIX_EXPIRED_TICKS")
 	if _, err := load(map[string]string{"CHAT_JOURNAL": "perhaps"}); err == nil || !strings.Contains(err.Error(), "CHAT_JOURNAL") {
 		t.Errorf("a wrong value: %v", err)
 	}
@@ -189,6 +189,44 @@ func TestRingChanges(t *testing.T) {
 		got, err := withChange(tt.shards, tt.action, tt.shard)
 		if !slices.Equal(got, tt.want) || (err == nil) != (tt.want != nil) {
 			t.Errorf("%s %s to %v: %v, %v", tt.action, tt.shard, tt.shards, got, err)
+		}
+	}
+}
+
+func TestGroupLogSettings(t *testing.T) {
+	t.Parallel()
+	load := func(changes map[string]string) (settings, error) {
+		env := map[string]string{
+			"APP_ENV": "dev", "SERVICE_NAME": "chat", "INSTANCE_ID": "chat-1", "ADVERTISE_ADDR": "chat-1:9090",
+			"CASSANDRA_HOSTS": "a:9042", "ZOOKEEPER_SERVERS": "z:2181", "REDIS_ADDR": "r:6379", "KAFKA_BROKERS": "k:9092",
+		}
+		maps.Copy(env, changes)
+		return loadSettings(func(key string) (string, bool) { v, ok := env[key]; return v, ok })
+	}
+	for _, tt := range []struct {
+		log, history string
+		shared, kept bool
+	}{
+		{"", "", false, false}, {"off", "false", false, false}, {"shadow", "", false, false}, {"full", "", true, false}, {"full", "true", true, true}, {"off", "true", false, true},
+	} {
+		s, err := load(map[string]string{"CHAT_JOURNAL": "true", "CHAT_GROUP_LOG": tt.log, "CHAT_KEEP_HISTORY": tt.history})
+		if l := s.actors().Limits; err != nil || l.Group || l.Shared != tt.shared || l.KeepHistory != tt.kept {
+			t.Errorf("%+v: %+v, %v", tt, l, err)
+		}
+		if l := s.groupActors().Limits; !l.Group || l.Shared || l.KeepHistory {
+			t.Errorf("%+v: the logs of groups: %+v", tt, l)
+		}
+	}
+	if s, err := load(nil); err != nil || s.GroupLog != groupLogOff || s.KeepHistory {
+		t.Errorf("defaults: %q, %t, %v", s.GroupLog, s.KeepHistory, err)
+	}
+	for name, env := range map[string]map[string]string{
+		"CHAT_GROUP_LOG":    {"CHAT_GROUP_LOG": "full"},
+		"CHAT_KEEP_HISTORY": {"CHAT_KEEP_HISTORY": "true"},
+		"must be off":       {"CHAT_JOURNAL": "true", "CHAT_GROUP_LOG": "on"},
+	} {
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%v: %v", env, err)
 		}
 	}
 }

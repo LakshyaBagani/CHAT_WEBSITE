@@ -21,17 +21,23 @@ type Names interface {
 	Names(ctx context.Context, ids []group.ID) (map[group.ID]logging.Content, error)
 }
 
+// Stays reads when somebody was a member.
+type Stays interface {
+	Stays(ctx context.Context, id group.ID, u group.UserID) ([]group.Stay, int64, error)
+}
+
 // Server implements GroupService.
 type Server struct {
 	groupv1.UnimplementedGroupServiceServer
 	acl   *group.AclSync
 	names Names
+	stays Stays
 	log   *slog.Logger
 }
 
 // NewServer makes it.
-func NewServer(acl *group.AclSync, names Names, log *slog.Logger) *Server {
-	return &Server{acl: acl, names: names, log: log}
+func NewServer(acl *group.AclSync, names Names, stays Stays, log *slog.Logger) *Server {
+	return &Server{acl: acl, names: names, stays: stays, log: log}
 }
 
 // failure logs an error that is not the caller's and hides its details.
@@ -69,7 +75,31 @@ func (s *Server) LoadGroupAcl(ctx context.Context, req *groupv1.LoadGroupAclRequ
 	for i, m := range loaded.Members {
 		resp.Members[i] = &groupv1.Member{UserId: m.User.String(), Role: m.Role.Proto()}
 		if s.acl.JoinTimes {
-			resp.Members[i].JoinedAtMs = m.JoinedAt.UnixMilli()
+			resp.Members[i].JoinedAtMs, resp.Members[i].JoinedVersion = m.JoinedAt.UnixMilli(), m.JoinedVersion
+		}
+	}
+	return resp, nil
+}
+
+// GetStays says when somebody was a member.
+func (s *Server) GetStays(ctx context.Context, req *groupv1.GetStaysRequest) (*groupv1.GetStaysResponse, error) {
+	id, err := parseGroup(req.GroupId)
+	if err != nil {
+		return nil, err
+	}
+	user, err := group.ParseID[group.UserID](req.UserId)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "user_id: not a UUID")
+	}
+	stays, version, err := s.stays.Stays(ctx, id, user)
+	if err != nil {
+		return nil, s.failure(ctx, "GetStays", err)
+	}
+	resp := &groupv1.GetStaysResponse{Version: version, Stays: make([]*groupv1.Stay, len(stays))}
+	for i, stay := range stays {
+		resp.Stays[i] = &groupv1.Stay{JoinedVersion: stay.JoinedVersion, JoinedAtMs: stay.JoinedAt.UnixMilli(), LeftVersion: stay.LeftVersion}
+		if stay.LeftVersion > 0 {
+			resp.Stays[i].LeftAtMs = stay.LeftAt.UnixMilli()
 		}
 	}
 	return resp, nil

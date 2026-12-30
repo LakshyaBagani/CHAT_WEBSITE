@@ -39,7 +39,9 @@ func TestScenarios(t *testing.T) {
 	t.Parallel()
 	for _, s := range modes {
 		for _, c := range scenarios {
-			t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) { t.Parallel(); c.run(t, s.setting) })
+			if c.only == nil || c.only(s.setting) {
+				t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) { t.Parallel(); c.run(t, s.setting) })
+			}
 		}
 	}
 }
@@ -569,28 +571,17 @@ var scenarios = slices.Concat([]scenario{
 		s.again(receipts)
 	}},
 	{name: "45 members change while the copies wait", play: func(s *scene) {
-		list, users := s.people(5, false)
-		group := s.group(s.asha.user, users[0], users[1], users[2])
-		time.Sleep(time.Second)
-		first := s.say(s.asha, userlog.Group(group))
-		time.Sleep(5 * time.Second)
-		s.set(func() { s.holdBack = copies })
-		second := s.say(s.asha, userlog.Group(group))
-		time.Sleep(time.Second)
-		left, came := s.seen.Members(group, users[2], false), s.seen.Members(group, users[3], true)
-		s.set(func() { s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]} })
-		left()
-		came()
-		s.release()
-		time.Sleep(5 * time.Second)
-		s.own = true
-		for i, want := range []bool{true, true, false, true, false} {
-			s.wantMessage(list[i], second, want)
-			s.wantMessage(list[i], first, i < 3)
-			s.wantTick(s.asha.phone, first, list[i], delivered, i < 3 || i == 3) // see websocket.md: a tick is a position
-			s.wantTick(s.asha.phone, second, list[i], delivered, want)
-		}
+		membersChange(s, func(group, left, came string) {
+			s.stay(group, left, false)
+			s.versions[group]++
+			s.stay(group, came, true)
+			s.versions[group]++
+		}, !s.setting.Journal) // without the journal only the clocks count, and he came one second later
 	}},
+	// Of a member without a known time to join, everybody assumes that he was there. A
+	// group with its own log asks for that time, so there it cannot be unknown.
+	{name: "45b members change, and nobody knows when they joined", only: func(at setting) bool { return !at.shared },
+		play: func(s *scene) { membersChange(s, func(string, string, string) {}, true) }},
 	{name: "46 the receiver blocks the sender during delivery", play: func(s *scene) {
 		s.at("after message", func(*master) {
 			s.calls.Go(func() { s.block(s.ravi.user, s.asha.user, true) })
@@ -753,6 +744,36 @@ func (s *scene) outage(of string) {
 	for range 10 {
 		s.write(1)
 		time.Sleep(3 * time.Second)
+	}
+}
+
+// membersChange lets one person leave a group and another one join it, while a message
+// is saved and nobody has it. note is called with the lock when the list changes; late
+// tells whether the one who came after the message gets it.
+func membersChange(s *scene, note func(group, left, came string), late bool) {
+	list, users := s.people(5, false)
+	group := s.group(s.asha.user, users[0], users[1], users[2])
+	time.Sleep(time.Second)
+	first := s.say(s.asha, userlog.Group(group))
+	time.Sleep(5 * time.Second)
+	s.set(func() { s.holdBack = copies })
+	second := s.say(s.asha, userlog.Group(group))
+	time.Sleep(time.Second)
+	left, came := s.seen.Members(group, users[2], false), s.seen.Members(group, users[3], true)
+	s.set(func() {
+		s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]}
+		note(group, users[2], users[3])
+	})
+	left()
+	came()
+	s.release()
+	time.Sleep(5 * time.Second)
+	s.own = true
+	for i, want := range []bool{true, true, false, late, false} {
+		s.wantMessage(list[i], second, want)
+		s.wantMessage(list[i], first, i < 3)
+		s.wantTick(s.asha.phone, first, list[i], delivered, i < 3 || want) // see websocket.md: a tick is a position
+		s.wantTick(s.asha.phone, second, list[i], delivered, want)
 	}
 }
 

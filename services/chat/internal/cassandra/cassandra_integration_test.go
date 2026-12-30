@@ -51,7 +51,7 @@ func open(t *testing.T) (*Store, *proxy) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.Hidden = true
+	store.Hidden, store.GroupProgress = true, true
 	t.Cleanup(store.Close)
 	if err := store.Ping(t.Context()); err != nil {
 		t.Fatal(err)
@@ -63,6 +63,7 @@ func TestCassandra(t *testing.T) {
 	t.Parallel()
 	store, p := open(t)
 	t.Run("contract", func(t *testing.T) { storetest.Run(t, store) })
+	t.Run("groups", func(t *testing.T) { storetest.RunGroups(t, store, Groups{store}, store, store) })
 	t.Run("times to live", func(t *testing.T) { testTTL(t, store) })
 	t.Run("plain writes", func(t *testing.T) { testPlain(t, store) })
 	t.Run("a late claim of the old master", func(t *testing.T) { testLateClaim(t, store) })

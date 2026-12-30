@@ -31,13 +31,16 @@ type mode struct {
 var modes = func() []mode {
 	list := []mode{{"today", today}, {"split", split}}
 	if journalWritten() {
-		list = append(list, mode{"journal", journal})
+		list = append(list, mode{"journal", journal}, mode{"group log beside the copies", setting{Split: journal.Split, groupLog: true}},
+			mode{"group log instead of copies", setting{Split: journal.Split, groupLog: true, shared: true}})
 	}
 	return list
 }()
 
 var settings = append(slices.Clone(modes), []mode{
 	{"journal and batcher for acks", setting{Split: journal.Split, acks: true}},
+	{"history kept with a journal", setting{Split: journal.Split, history: true}},
+	{"history kept with group logs", setting{Split: journal.Split, groupLog: true, shared: true, history: true}},
 	{"receipts only", setting{Split: userlog.Split{Read: true, Receipts: true}}},
 	{"tasks only", setting{Split: userlog.Split{Read: true, Tasks: true}}},
 	{"progress only", setting{Split: userlog.Split{Read: true, Progress: true}}},
@@ -129,6 +132,9 @@ func whateverFails(t testing.TB, seed uint64, s setting, also func(w *world)) {
 		t.Error("Kafka still has work")
 	}
 	w.check()
+	if s.history {
+		w.checkHistory(users)
+	}
 	time.Sleep(2 * idleOut)
 	w.checkRows()
 	w.report()
@@ -143,6 +149,7 @@ func (w *world) checkRows() {
 	w.t.Helper()
 	w.mu.Lock()
 	users := slices.Collect(maps.Keys(w.owned))
+	users = slices.DeleteFunc(users, func(u userlog.UserID) bool { return w.groups[u.String()] != nil })
 	confirmed := map[string]int64{} // by all devices of a user
 	for _, d := range w.devices {
 		if at, known := confirmed[d.user]; !d.removed && (!known || d.saved < at) {
@@ -152,6 +159,9 @@ func (w *world) checkRows() {
 	w.mu.Unlock()
 	if w.setting.Journal {
 		w.checkJournal(users)
+	}
+	if w.setting.groupLog {
+		w.checkGroupLogs()
 	}
 	unfinished, hints, ticks, messages, late := 0, 0, 0, 0, 0
 	for _, u := range users {
@@ -185,6 +195,13 @@ func (w *world) checkRows() {
 		if !split.Receipts {
 			w.t.Errorf("%d confirmed ticks are left", late)
 		}
+	}
+	if w.setting.history { // they wait for their TTL
+		if messages == 0 {
+			w.t.Error("no message was kept")
+		}
+		w.add("messages kept", messages)
+		messages, ticks = 0, 0
 	}
 	if unfinished+hints+ticks+messages > 0 {
 		w.t.Errorf("left in the end: %d unfinished tasks, %d hints, %d ticks, %d messages", unfinished, hints, ticks, messages)
