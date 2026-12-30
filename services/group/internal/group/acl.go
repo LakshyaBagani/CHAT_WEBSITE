@@ -107,7 +107,7 @@ func (a *AclSync) write(ctx context.Context, s Snapshot) (Snapshot, error) {
 func (a *AclSync) aclOf(s Snapshot) Acl {
 	acl := s.Acl()
 	if !a.JoinTimes {
-		acl.JoinedMs = nil
+		acl.JoinedMs, acl.JoinedVersion = nil, nil
 	}
 	return acl
 }
@@ -116,7 +116,7 @@ func (a *AclSync) aclOf(s Snapshot) Acl {
 // harm; they go with the next change of the group.
 func (a *AclSync) same(have, want Acl) bool {
 	return have.Version == want.Version && have.SendPolicy == want.SendPolicy && maps.Equal(have.Members, want.Members) &&
-		(!a.JoinTimes || maps.Equal(have.JoinedMs, want.JoinedMs))
+		(!a.JoinTimes || maps.Equal(have.JoinedMs, want.JoinedMs) && maps.Equal(have.JoinedVersion, want.JoinedVersion))
 }
 
 // Sync writes the newest list.

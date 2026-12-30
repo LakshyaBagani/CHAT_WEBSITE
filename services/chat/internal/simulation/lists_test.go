@@ -15,6 +15,7 @@ import (
 	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
 
 // lists are the blocks and the members of groups, as they were until a moment.
@@ -62,9 +63,27 @@ func (w *world) member(group, user string, in bool) {
 			}
 			w.groups[group] = users
 			w.versions[group]++
+			w.stay(group, user, in)
 		})
 	})
 	w.everywhere(done)
+}
+
+// stay notes that somebody joins or leaves now. w.mu is held.
+func (w *world) stay(group, user string, in bool) {
+	if w.stays[group] == nil {
+		w.stays[group] = map[string][]userlog.Stay{}
+	}
+	list, version, now := w.stays[group][user], 1+w.versions[group], time.Now().UnixMilli()
+	if n := len(list); n > 0 && list[n-1].LeftVersion == 0 {
+		if !in {
+			list[n-1].LeftVersion, list[n-1].LeftMs = version, now
+		}
+		return
+	}
+	if in {
+		w.stays[group][user] = append(list, userlog.Stay{JoinedVersion: version, JoinedMs: now})
+	}
 }
 
 // wasOutside tells whether an answer of the last seconds could say that a user is
@@ -125,6 +144,10 @@ func (r redis) Members(ctx context.Context, group string, _ []string) (access.Gr
 	return r.AllMembers(ctx, group)
 }
 
+func (r redis) Member(ctx context.Context, group, _ string) (access.GroupAcl, error) {
+	return r.AllMembers(ctx, group)
+}
+
 func (r redis) AllMembers(_ context.Context, group string) (access.GroupAcl, error) {
 	r.w.mu.Lock()
 	defer r.w.mu.Unlock()
@@ -136,8 +159,14 @@ func (r redis) AllMembers(_ context.Context, group string) (access.GroupAcl, err
 	}
 	l := r.w.seenLists()
 	g := access.GroupAcl{Known: true, Version: 1 + l.versions[group], Roles: map[string]access.Role{}}
+	g.JoinedVersion, g.JoinedMs = map[string]int64{}, map[string]int64{}
 	for _, u := range l.groups[group] {
 		g.Roles[u] = access.Member
+		for _, s := range r.w.stays[group][u] {
+			if s.JoinedVersion <= g.Version { // it can be an old list
+				g.JoinedVersion[u], g.JoinedMs[u] = s.JoinedVersion, s.JoinedMs
+			}
+		}
 	}
 	return g, nil
 }
@@ -170,7 +199,20 @@ func (d directory) Invoke(_ context.Context, method string, request, reply any, 
 		}
 		answer := &groupv1.LoadGroupAclResponse{Version: 1 + d.w.versions[r.GroupId]}
 		for _, u := range d.w.groups[r.GroupId] {
-			answer.Members = append(answer.Members, &groupv1.Member{UserId: u, Role: groupv1.Role_ROLE_MEMBER})
+			m := &groupv1.Member{UserId: u, Role: groupv1.Role_ROLE_MEMBER}
+			if stays := d.w.stays[r.GroupId][u]; len(stays) > 0 {
+				m.JoinedVersion, m.JoinedAtMs = stays[len(stays)-1].JoinedVersion, stays[len(stays)-1].JoinedMs
+			}
+			answer.Members = append(answer.Members, m)
+		}
+		proto.Merge(reply.(proto.Message), answer)
+	case *groupv1.GetStaysRequest:
+		if time.Now().Before(d.w.noLists) {
+			return status.Error(codes.Unavailable, "the Group service is away")
+		}
+		answer := &groupv1.GetStaysResponse{Version: 1 + d.w.versions[r.GroupId]}
+		for _, s := range d.w.stays[r.GroupId][r.UserId] {
+			answer.Stays = append(answer.Stays, &groupv1.Stay{JoinedVersion: s.JoinedVersion, JoinedAtMs: s.JoinedMs, LeftVersion: s.LeftVersion, LeftAtMs: s.LeftMs})
 		}
 		proto.Merge(reply.(proto.Message), answer)
 	default:

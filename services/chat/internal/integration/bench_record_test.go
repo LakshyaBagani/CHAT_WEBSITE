@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 //	jmx/              what only JMX has, before and after each load
 //	pauses_*          each pause of Cassandra's garbage collector
 //	compactions_*     each compaction
+//	edges.jsonl.gz    processor time of Cassandra's threads at the ends of each load
 type recorder struct {
 	t     *testing.T
 	c     *cluster
@@ -50,6 +52,8 @@ type recorder struct {
 	samples *packed
 	events  *packed
 	loads   *os.File
+	edges   *packed                   // see edge
+	paused  atomic.Bool               // no looks, to see what they cost
 	extra   func() map[string]float64 // the counters of the traffic
 }
 
@@ -115,6 +119,7 @@ func newRecorder(t *testing.T, c *cluster, dir string) *recorder {
 	r.samples = must[*packed](t)(newPacked(filepath.Join(dir, "samples.jsonl.gz")))
 	r.events = must[*packed](t)(newPacked(filepath.Join(dir, "events.csv.gz")))
 	fmt.Fprintln(r.events.w, "round,load,at_ms,kind,class,device,ms")
+	r.edges = must[*packed](t)(newPacked(filepath.Join(dir, "edges.jsonl.gz")))
 	r.loads = must[*os.File](t)(os.Create(filepath.Join(dir, "loads.jsonl")))
 	addrs := []string{c.cassandraAddr}
 	for i, n := range c.cassandra {
@@ -129,7 +134,7 @@ func newRecorder(t *testing.T, c *cluster, dir string) *recorder {
 	t.Cleanup(func() {
 		stop()
 		<-done
-		check(t, errors.Join(r.samples.close(), r.events.close(), r.loads.Close()))
+		check(t, errors.Join(r.samples.close(), r.events.close(), r.edges.close(), r.loads.Close()))
 	})
 	return r
 }
@@ -153,7 +158,9 @@ func (r *recorder) keepLooking(ctx context.Context) {
 	tick := time.NewTicker(lookEvery)
 	defer tick.Stop()
 	for {
-		_ = r.look(ctx)
+		if !r.paused.Load() {
+			_ = r.look(ctx)
+		}
 		select {
 		case <-tick.C:
 		case <-ctx.Done():
@@ -517,7 +524,7 @@ func clock(text string) (seconds float64) {
 func (r *recorder) event(round, load, kind, class, device string, took time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	fmt.Fprintf(r.events.w, "%s,%s,%d,%s,%s,%s,%.2f\n", round, load, time.Now().UnixMilli(), kind, class, device, float64(took)/1e6)
+	fmt.Fprintf(r.events.w, "%q,%q,%d,%s,%s,%s,%.2f\n", round, load, time.Now().UnixMilli(), kind, class, device, float64(took)/1e6)
 }
 
 func (r *recorder) load(line any) {
@@ -570,7 +577,11 @@ func (r *recorder) history(ctx context.Context) {
 			var space, table string
 			var at time.Time
 			var in, out int64
-			rows := n.db.Query(`SELECT keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out FROM system.compaction_history`).IterContext(ctx)
+			db := n.db
+			if !works(ctx, db) {
+				db = r.connect(n.addr)
+			}
+			rows := db.Query(`SELECT keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out FROM system.compaction_history`).IterContext(ctx)
 			for rows.Scan(&space, &table, &at, &in, &out) {
 				fmt.Fprintf(w, "%d,%s,%s,%d,%d\n", at.UnixMilli(), space, table, in, out)
 			}

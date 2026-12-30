@@ -186,7 +186,7 @@ Each entry has one of:
 7. Delete always wins. Between two edits, the later `saved_at_ms` wins, then the higher `message_id`.
 8. A receipt lower than the one already known is ignored. In a group, count a tick only when every current member has reached the message.
    - Only if receipts can have `except`: put them together. A message has the tick if any receipt gives it, and a tick never goes away. A message that was delivered is also read if a `read` receipt has a position at or after it.
-   - Only if the [list of members](http-api.md) has `joined_at_ms`, which the server sends with `GROUP_SEND_JOIN_TIMES`: count the members who joined before the message was saved and still are members.
+   - Only if the [list of members](http-api.md) has `joined_at_ms`, which the server sends unless `GROUP_SEND_JOIN_TIMES` is `false`: count the members who joined before the message was saved and still are members.
 
 ---
 

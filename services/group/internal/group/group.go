@@ -99,6 +99,8 @@ type Member struct {
 	User     UserID
 	Role     Role
 	JoinedAt time.Time
+	// JoinedVersion is the first version of the group with this member. 0: not known.
+	JoinedVersion int64
 }
 
 // Snapshot is a group and its members at one version. The members are in the
@@ -114,6 +116,14 @@ func (s Snapshot) Clone() Snapshot {
 	return s
 }
 
+// Stay is the time of a membership.
+type Stay struct {
+	JoinedAt, LeftAt time.Time // LeftAt is zero while it lasts
+	// The first versions of the group with and without the member. 0: not known, or
+	// still a member.
+	JoinedVersion, LeftVersion int64
+}
+
 // Acl is what other services check before they deliver something to the group.
 type Acl struct {
 	Group      ID
@@ -122,14 +132,20 @@ type Acl struct {
 	Members    map[UserID]Role // empty when the group is deleted
 	// JoinedMs is when each member joined. nil: the copy does not say it.
 	JoinedMs map[UserID]int64
+	// JoinedVersion comes with JoinedMs, for those of whom it is known.
+	JoinedVersion map[UserID]int64
 }
 
 // Acl returns the part of the snapshot that goes to Redis.
 func (s Snapshot) Acl() Acl {
 	acl := Acl{Group: s.ID, Version: s.Version, SendPolicy: s.SendPolicy,
-		Members: make(map[UserID]Role, len(s.Members)), JoinedMs: make(map[UserID]int64, len(s.Members))}
+		Members: make(map[UserID]Role, len(s.Members)), JoinedMs: make(map[UserID]int64, len(s.Members)),
+		JoinedVersion: make(map[UserID]int64, len(s.Members))}
 	for _, m := range s.Members {
 		acl.Members[m.User], acl.JoinedMs[m.User] = m.Role, m.JoinedAt.UnixMilli()
+		if m.JoinedVersion > 0 {
+			acl.JoinedVersion[m.User] = m.JoinedVersion
+		}
 	}
 	return acl
 }

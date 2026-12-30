@@ -43,6 +43,7 @@ type Deps struct {
 	Tasks   TaskSender
 	Users   DeviceLister
 	Slaves  Publisher
+	Groups  *SharedGroups // used only with Limits.Shared
 	Metrics *metrics.Metrics
 	Logger  *slog.Logger
 	// Acks decides for all shards of this server together when acks are saved, and

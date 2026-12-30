@@ -659,6 +659,36 @@ func TestRead(t *testing.T) {
 	}
 }
 
+// A position later than now is only true if this log has just that message.
+func TestReadCannotBeAheadOfTheClock(t *testing.T) {
+	t.Parallel()
+	u := newUser(t, bob)
+	u.register(bobPhone, phone, "")
+	id := newID()
+	saved := u.send(fromAlice(id, "", text("1"))).SavedAtMs
+	later := saved + time.Hour.Milliseconds()
+	before := len(u.tasks())
+	for _, tt := range []struct {
+		name string
+		id   string
+		at   int64
+		tick bool
+	}{
+		{"no such message", newID(), later, false},
+		{"this message, wrong time", id, later, false},
+		{"true", id, saved, true},
+	} {
+		read := Read{Device: bobPhone, Chat: Direct(alice), UpTo: []*chatv1.ReadUpTo{{SenderId: alice,
+			UpTo: &commonv1.Position{SavedAtMs: tt.at, MessageId: tt.id}}}}
+		if err := u.do(func(b *Batch) error { return u.s.PlanRead(b, read) }); err != nil {
+			t.Fatal(tt.name, err)
+		}
+		if got := len(u.tasks()) > before; got != tt.tick {
+			t.Errorf("%s: blue tick %v", tt.name, got)
+		}
+	}
+}
+
 func TestDeletedMessageLosesItsPush(t *testing.T) {
 	t.Parallel()
 	u := newUser(t, bob)

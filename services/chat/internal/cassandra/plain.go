@@ -26,6 +26,14 @@ const (
 
 // LoadPlain implements actor.PlainStore.
 func (s *Store) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainRows, error) {
+	return s.loadPlain(ctx, u, s.newestEntries)
+}
+
+// entriesAbove reads the newest entries of a log, and at least all that a load needs
+// when the ids up to finishedIDs are saved. from is as in PlainRows.
+type entriesAbove func(ctx context.Context, u userlog.UserID, finishedIDs int64) (list []userlog.Message, from int64, err error)
+
+func (s *Store) loadPlain(ctx context.Context, u userlog.UserID, entries entriesAbove) (userlog.PlainRows, error) {
 	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}}
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
@@ -41,6 +49,14 @@ func (s *Store) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainR
 			return err
 		})
 	})
+	if s.GroupProgress {
+		g.Go(func() error {
+			return s.read(ctx, "load_group_progress", func(ctx context.Context) (err error) {
+				rows.Groups, err = scanNumbers[string](ctx, s, `SELECT key, up_to FROM group_progress WHERE user_id = ?`, u)
+				return err
+			})
+		})
+	}
 	g.Go(func() error {
 		// The numbers first: an old master can still say that nothing of a failed
 		// write is left up to a seq, and delete it in the same write. Entries that were
@@ -52,7 +68,7 @@ func (s *Store) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainR
 		if err != nil {
 			return err
 		}
-		rows.Entries, rows.EntriesFrom, err = s.newestEntries(ctx, u, rows.Finished[userlog.WorkIDs])
+		rows.Entries, rows.EntriesFrom, err = entries(ctx, u, rows.Finished[userlog.WorkIDs])
 		return err
 	})
 	return rows, g.Wait()
@@ -228,6 +244,9 @@ func (s *Store) plainBatch(u userlog.UserID, w userlog.PlainWrite) (*gocql.Batch
 		batch.Query(`INSERT INTO receipt_progress (user_id, device_id, up_to) VALUES (?, ?, ?) USING TTL ? AND TIMESTAMP ?`,
 			id, device, seq, int(userlog.ProgressTTL/time.Second), seq)
 	}
+	for key, n := range w.Groups {
+		batch.Query(`INSERT INTO group_progress (user_id, key, up_to) VALUES (?, ?, ?) USING TIMESTAMP ?`, id, key, n, n+1)
+	}
 	for _, g := range w.Burnt {
 		batch.Query(`DELETE FROM user_entries USING TIMESTAMP ? WHERE user_id = ? AND seq > ? AND seq < ?`, ahead, id, g.After, g.Before)
 	}
@@ -251,7 +270,11 @@ func (s *Store) plainBatch(u userlog.UserID, w userlog.PlainWrite) (*gocql.Batch
 func (s *Store) DropPlain(ctx context.Context, u userlog.UserID) error {
 	batch := s.session.Batch(gocql.UnloggedBatch).DefaultTimestamp(false)
 	ahead := s.now().Add(userlog.DeleteAhead).UnixMicro()
-	for _, table := range []string{"user_entries", "entry_ids", "plain_tasks", "finished_tasks", "receipt_progress"} {
+	tables := []string{"user_entries", "entry_ids", "plain_tasks", "finished_tasks", "receipt_progress"}
+	if s.GroupProgress {
+		tables = append(tables, "group_progress")
+	}
+	for _, table := range tables {
 		batch.Query(`DELETE FROM `+table+` USING TIMESTAMP ? WHERE user_id = ?`, ahead, gocql.UUID(u))
 	}
 	return s.repeatable(ctx, "drop_plain", batch)

@@ -86,7 +86,8 @@ var climb = []scene{{Name: "climb", Crowd: city, Of50: mixed, Reads: .5, Steps: 
 // their order, for example ACFFCA; a small letter is the climb in that
 // mode. With COMPARE_SOAK=65m a capital letter is one long load with two faults.
 // With COMPARE_LOADS="mix 40,mix most" it is only these loads, for example to
-// compare one setting in short rounds. COMPARE_SHORT=1 or 3 is only to see that
+// compare one setting in short rounds. With COMPARE_RATES="0,40,160,most" it is the
+// mixed traffic at these rates, for cost.py: what does a message cost Cassandra? COMPARE_SHORT=1 or 3 is only to see that
 // everything works. The raw data go to COMPARE_DIR.
 func TestCompare(t *testing.T) {
 	order := os.Getenv("COMPARE")
@@ -103,6 +104,7 @@ func TestCompare(t *testing.T) {
 	dir := filepath.Join(os.Getenv("COMPARE_DIR"), time.Now().Format("0102-1504"))
 	c := startCluster(t, in)
 	r := newRecorder(t, c, dir)
+	settings(t, c.db, dir)
 	usual, built := slices.Clone(c.env), c.binary
 	const seed = 7
 	manifest(t, dir, order, seed)
@@ -132,13 +134,22 @@ func TestCompare(t *testing.T) {
 				}
 			}
 		}
+		rates := os.Getenv("COMPARE_RATES")
+		if rates != "" {
+			loads = append([]scene{warm}, mixes(t, rates)...)
+		}
 		if short != "" {
 			loads = shorter(loads)
 		}
 		seen[letter]++
 		x := newPlayer(t, c, r, fmt.Sprintf("%02d %s", n+1, strings.ToUpper(letter)))
+		if rates != "" {
+			x.playRates(t.Context(), loads, seed, n == 0)
+			continue
+		}
 		x.playAll(t.Context(), loads, uint64(seed+seen[letter])) // the same traffic in all modes, another one in its next round
 	}
+	r.flights(t)
 }
 
 // playAll plays the loads of a round. The first crowd stays for the whole round,
@@ -174,7 +185,8 @@ func (x *player) playAll(ctx context.Context, loads []scene, seed uint64) {
 // rest stops all servers: what they still had to save comes now, and belongs to
 // the costs of the round too.
 func (x *player) rest(ctx context.Context) {
-	res := x.begin(scene{Name: "after the stop"})
+	x.load = "after the stop"
+	res := x.begin(scene{Name: x.load})
 	res.Began = x.r.look(ctx)
 	res.Counted = res.Began
 	for _, s := range x.c.servers {
@@ -196,7 +208,7 @@ func (x *player) countLeft(ctx context.Context) {
 	rows := map[string]float64{}
 	for _, table := range []string{"task_hints", "plain_tasks"} {
 		var n int64
-		check(x.t, x.c.db.Query("SELECT COUNT(*) FROM "+keyspace+"."+table).ScanContext(ctx, &n))
+		check(x.t, x.c.awake(ctx).Query("SELECT COUNT(*) FROM "+keyspace+"."+table).ScanContext(ctx, &n))
 		rows["left."+table] = float64(n)
 	}
 	x.mu.Lock()
@@ -238,6 +250,7 @@ func manifest(t *testing.T, dir, order string, seed uint64) {
 		"go": says("go", "version"), "machine": says("sysctl", "-n", "machdep.cpu.brand_string", "hw.ncpu", "hw.memsize"), "system": says("sw_vers"),
 		"docker": says("docker", "info", "--format", "{{.ServerVersion}}, {{.NCPU}} processors, {{.MemTotal}} bytes, kernel {{.KernelVersion}}, {{.ContainersRunning}} containers"),
 		"power":  says("pmset", "-g", "batt"), "load": says("uptime"),
+		"rates": os.Getenv("COMPARE_RATES"), "cassandra_heap": os.Getenv("TESTKIT_CASSANDRA_HEAP"), "cassandra_jvm": os.Getenv("TESTKIT_CASSANDRA_JVM"),
 		"cassandra_cpus": os.Getenv("TESTKIT_CASSANDRA_CPUS"), "kafka_cpus": os.Getenv("TESTKIT_KAFKA_CPUS"),
 	}, "", "  "))
 	check(t, os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o644))

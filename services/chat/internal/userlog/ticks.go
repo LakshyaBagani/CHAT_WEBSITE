@@ -140,11 +140,20 @@ func (s *State) MakeTicks(upTo, readUpTo int64, older Ticks, now time.Time) bool
 		if it.entry.Seq > upTo {
 			break
 		}
+		if s.limits.Fixes.ExpiredTicks && !it.expires.After(now) {
+			continue // it was there for too long
+		}
 		ticks.Add(s.owner, it.entry)
 	}
+	r.add(upTo, s.deliveredTasks(ticks, now))
+	return true
+}
+
+// deliveredTasks makes a task for each sender who gets double ticks.
+func (s *State) deliveredTasks(ticks Ticks, now time.Time) []Task {
 	const kind = chatv1.ReceiptKind_RECEIPT_KIND_DELIVERED
 	receipts := receiptsOf(s.owner, ticks, kind, func(key tickKey, p *commonv1.Position) []*chatv1.TimeRange {
-		return s.exceptions(key, p, nil, s.hidden[key.sender])
+		return s.exceptions(key, p, s.hidden[everyone], s.hidden[key.sender])
 	})
 	tasks := make([]Task, 0, len(receipts))
 	for _, sender := range sortedKeys(receipts) {
@@ -153,8 +162,7 @@ func (s *State) MakeTicks(upTo, readUpTo int64, older Ticks, now time.Time) bool
 			Receipts: &chatv1.ReceiptBatch{Meta: meta, ToUserId: sender, Receipts: receipts[sender]},
 		}}})
 	}
-	r.add(upTo, tasks)
-	return true
+	return tasks
 }
 
 // tickID is made from what the ticks say. After a crash the same ticks are made

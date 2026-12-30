@@ -172,12 +172,38 @@ func Run(t *testing.T, store group.Store) {
 	check(t, err)
 	equal(t, "version", version, int64(10))
 
+	// Who was a member, and when.
+	stays := func(u group.UserID) []group.Stay {
+		t.Helper()
+		stays, _, err := store.Stays(ctx, id, u)
+		check(t, err)
+		for i := range stays {
+			stays[i].JoinedAt, stays[i].LeftAt = stays[i].JoinedAt.UTC(), stays[i].LeftAt.UTC()
+		}
+		return stays
+	}
+	if _, _, err := store.Stays(ctx, group.ID{UUID: uuid.New()}, a); !errors.Is(err, group.ErrNotFound) {
+		t.Fatalf("the stays in a missing group: %v", err)
+	}
+	equal(t, "a stay that lasts", stays(c), []group.Stay{{JoinedAt: now.UTC(), JoinedVersion: 2}})
+	equal(t, "stays of a stranger", len(stays(NewUser())), 0)
+	s = change(func(g *group.Snapshot) ([]*group.Event, error) { return g.Remove(a, c) })
+	once := group.Stay{JoinedAt: now.UTC(), JoinedVersion: 2, LeftAt: now.UTC(), LeftVersion: s.Version}
+	equal(t, "a stay that ended", stays(c), []group.Stay{once})
+	now = now.Add(time.Hour)
+	s = change(func(g *group.Snapshot) ([]*group.Event, error) { return g.Add(a, []group.UserID{c}, 3, now) })
+	equal(t, "back again", stays(c), []group.Stay{once, {JoinedAt: now.UTC(), JoinedVersion: s.Version}})
+	_, version, err = store.Stays(ctx, id, c)
+	check(t, err)
+	equal(t, "the version with the stays", version, s.Version)
+
 	// Everyone leaves.
 	for _, u := range []group.UserID{a, b, c} {
 		s = change(func(g *group.Snapshot) ([]*group.Event, error) { return g.Remove(u, u) })
 	}
 	equal(t, "deleted", s.Deleted, true)
 	equal(t, "members", len(s.Members), 0)
+	equal(t, "stays in a deleted group", len(stays(c)), 2)
 	names, err := store.Names(ctx, []group.ID{id, second.ID, {UUID: uuid.New()}})
 	check(t, err)
 	equal(t, "names", names, map[group.ID]logging.Content{second.ID: second.Name})

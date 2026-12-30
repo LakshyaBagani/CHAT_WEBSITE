@@ -87,6 +87,10 @@ type Actor struct {
 	routesKnown bool
 	lookupAt    time.Time
 	lookupWait  time.Duration
+	// A device can have what was in the log at the last load, because an earlier
+	// master may have sent it, and what it got from here. Nothing else.
+	loadedTo int64
+	givenTo  map[userlog.DeviceID]int64
 
 	sending  bool
 	sendAt   time.Time // not before, after a failure
@@ -97,6 +101,7 @@ type Actor struct {
 	checkAt  time.Time
 
 	journal journal          // only with Split.Journal
+	groups  groups           // only with Limits.Shared
 	ticket  *ackbatch.Ticket // only with Deps.Acks, see acks.go; nil: no ack waits
 }
 
@@ -107,7 +112,7 @@ func newActor(r *Registry, u userlog.UserID) *Actor {
 		inbox: make(chan *job, r.config.Inbox), internal: make(chan func(), internalLane), evict: make(chan struct{}, 1),
 		ctx: ctx, stop: stop, stopped: make(chan struct{}),
 		acks: userlog.Acks{}, done: map[string]bool{},
-		routes: map[userlog.DeviceID]*route{}, ended: map[userlog.DeviceID]string{},
+		routes: map[userlog.DeviceID]*route{}, ended: map[userlog.DeviceID]string{}, givenTo: map[userlog.DeviceID]int64{},
 		lastUsed: time.Now(),
 	}
 }
@@ -215,6 +220,7 @@ func (a *Actor) nextWake() time.Time {
 		next = earliest(next, r.resendAt())
 	}
 	next = earliest(next, a.nextTask())
+	next = earliest(next, a.groups.next)
 	if next.IsZero() {
 		return time.Now().Add(a.registry.config.Idle)
 	}
@@ -432,6 +438,11 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		}
 		a.hintEpoch, a.hinted = a.epoch, true
 	}
+	if numbers := b.GroupNumbers(); len(numbers) > 0 {
+		if err := a.registry.deps.Plain.WritePlain(ctx, a.user, userlog.PlainWrite{Groups: numbers}); err != nil {
+			return false, err
+		}
+	}
 	m := a.registry.deps.Metrics
 	m.BatchRequests.Observe(float64(len(jobs)))
 	err = a.registry.deps.Log.Write(ctx, a.user, a.epoch, b)
@@ -506,6 +517,7 @@ type plainSave struct {
 	batch   *userlog.Batch // what is new; nil: nothing, or a batch has taken it along
 	answers []reply        // for jobs, once it is settled
 	asks    bool           // ZooKeeper is asked after the write
+	hints   int64          // the number of the hint that comes first, or 0
 }
 
 func (s *plainSave) over() <-chan error {
@@ -696,6 +708,15 @@ var errRead = errors.New("cannot read the log")
 func (a *Actor) plan(ctx context.Context, op Op, b *userlog.Batch) (any, error) {
 	for {
 		answer, err := op.plan(a, b)
+		var inGroup *userlog.NeedGroupError
+		if errors.As(err, &inGroup) {
+			found, err := a.findInGroup(ctx, inGroup)
+			if err != nil {
+				return nil, errors.Join(errRead, err)
+			}
+			a.state.RememberGroupMessage(inGroup.ID, found)
+			continue
+		}
 		var need *userlog.NeedError
 		if !errors.As(err, &need) {
 			return answer, err
@@ -774,7 +795,7 @@ func (a *Actor) load(ctx context.Context) error {
 	if !ok {
 		return ErrUnavailable
 	}
-	if (limits.Split.Receipts || limits.Fixes.ConfirmSkips) && !term.Owns(a.user, epoch) {
+	if !term.Owns(a.user, epoch) {
 		return ErrNewerMaster // that of another shard; Confirm says nothing about it
 	}
 	since := time.Now()
@@ -791,6 +812,12 @@ func (a *Actor) load(ctx context.Context) error {
 	loaded, plain, err := a.read(ctx, copied == nil)
 	if err != nil {
 		return err
+	}
+	dirty := false
+	if limits.Shared {
+		if dirty, err = a.registry.deps.Groups.Hints.HasHint(ctx, a.user); err != nil {
+			return err
+		}
 	}
 	now, cache := time.Now(), a.registry.deps.Metrics.Cache
 	if copied != nil {
@@ -813,11 +840,16 @@ func (a *Actor) load(ctx context.Context) error {
 	} else if a.keepsSeqs(epoch) {
 		a.state.Resume(a.numbers.last)
 	}
+	if dirty { // a message of a group was taken perhaps, and is in no number
+		a.state.OpenGroups()
+		a.hinted = true
+	}
 	a.numbers = numbers{}
+	a.loadedTo = max(a.loadedTo, a.state.KnownTo())
 	if limits.Split.Read && !limits.Split.Journal {
 		a.state.AddPlain(plain, now)
 		for device, seq := range a.state.Confirmed() {
-			a.confirmed(device, seq)
+			a.confirmed(device, seq, "")
 		}
 	}
 	a.reconcileAcks()
@@ -942,7 +974,7 @@ func (a *Actor) quiet() bool {
 		return false
 	}
 	if a.split().Journal { // saveFacts comes last
-		return len(a.journal.queue) == 0 && a.journal.round == nil && !a.journal.ticking
+		return len(a.journal.queue) == 0 && a.journal.round == nil && !a.journal.ticking && a.groups.quiet()
 	}
 	return a.markAt.IsZero()
 }
@@ -1026,6 +1058,9 @@ func (a *Actor) end() {
 	}
 	a.failAll(a.own, ErrUnavailable)
 	a.failAll(a.journal.round, ErrUnavailable)
+	for _, jobs := range a.groups.opening {
+		a.failAll(jobs, ErrUnavailable)
+	}
 	a.failQueue()
 	a.registry.resize(-a.bytes)
 	close(a.stopped) // helpers that want to report a result give up

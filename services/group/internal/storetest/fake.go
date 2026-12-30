@@ -17,6 +17,7 @@ type row struct {
 	creator group.UserID
 	request group.RequestID
 	synced  int64
+	former  map[group.UserID][]group.Stay
 }
 
 // Fake keeps groups in memory.
@@ -83,7 +84,7 @@ func (f *Fake) Created(_ context.Context, creator group.UserID, request group.Re
 	return f.created(creator, request)
 }
 
-func (f *Fake) Change(_ context.Context, id group.ID, _ time.Time, fn func(*group.Snapshot) ([]*group.Event, error)) (group.Snapshot, error) {
+func (f *Fake) Change(_ context.Context, id group.ID, now time.Time, fn func(*group.Snapshot) ([]*group.Event, error)) (group.Snapshot, error) {
 	unlock, err := f.begin("Change")
 	if err != nil {
 		return group.Snapshot{}, err
@@ -100,6 +101,15 @@ func (f *Fake) Change(_ context.Context, id group.ID, _ time.Time, fn func(*grou
 	}
 	if len(events) > 0 {
 		after.Version++
+		for _, m := range r.Members {
+			if !slices.ContainsFunc(after.Members, func(x group.Member) bool { return x.User == m.User }) {
+				if r.former == nil {
+					r.former = map[group.UserID][]group.Stay{}
+				}
+				r.former[m.User] = append(r.former[m.User], group.Stay{
+					JoinedAt: m.JoinedAt, JoinedVersion: m.JoinedVersion, LeftAt: now, LeftVersion: after.Version})
+			}
+		}
 		r.Snapshot = after
 	}
 	return r.Clone(), nil
@@ -116,6 +126,25 @@ func (f *Fake) Snapshot(_ context.Context, id group.ID) (group.Snapshot, error) 
 		return group.Snapshot{}, err
 	}
 	return r.Clone(), nil
+}
+
+func (f *Fake) Stays(_ context.Context, id group.ID, u group.UserID) ([]group.Stay, int64, error) {
+	unlock, err := f.begin("Stays")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer unlock()
+	r, err := f.find(id)
+	if err != nil {
+		return nil, 0, err
+	}
+	stays := slices.Clone(r.former[u])
+	for _, m := range r.Members {
+		if m.User == u {
+			stays = append(stays, group.Stay{JoinedAt: m.JoinedAt, JoinedVersion: m.JoinedVersion})
+		}
+	}
+	return stays, r.Version, nil
 }
 
 func (f *Fake) Version(_ context.Context, id group.ID) (int64, error) {

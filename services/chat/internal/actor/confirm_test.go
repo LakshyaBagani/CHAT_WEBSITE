@@ -236,20 +236,19 @@ func TestAUserMovesToAnotherShard(t *testing.T) {
 	for _, tt := range []struct {
 		mode  string
 		fixes userlog.Fixes
-		asks  bool // which shard has the user; without Confirm nothing changes
 	}{
-		{"off", userlog.Fixes{}, false},
-		{"progress", userlog.Fixes{}, false},
-		{"receipts", userlog.Fixes{}, true},
-		{"all", userlog.Fixes{}, true},
-		{"off", userlog.Fixes{ConfirmSkips: true}, true},
+		{"off", userlog.Fixes{}},
+		{"progress", userlog.Fixes{}},
+		{"receipts", userlog.Fixes{}},
+		{"all", userlog.Fixes{}},
+		{"off", userlog.Fixes{ConfirmSkips: true}},
 	} {
 		for _, loaded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, skips %v, loaded %v", tt.mode, tt.fixes.ConfirmSkips, loaded), func(t *testing.T) {
 				runPlainMode(t, tt.mode, func(t *testing.T, w *world, c *calls) {
 					w.actors.Close()
 					w.config.Limits.Fixes = tt.fixes
-					var number, asked atomic.Int64
+					var number atomic.Int64
 					number.Store(1)
 					here := w.mastership(1)
 					here.Current = func() (int64, bool) { return number.Load(), true }
@@ -259,7 +258,7 @@ func TestAUserMovesToAnotherShard(t *testing.T) {
 						}
 						return nil
 					}
-					here.Owns = func(_ userlog.UserID, epoch int64) bool { asked.Add(1); return epoch == 1 }
+					here.Owns = func(_ userlog.UserID, epoch int64) bool { return epoch == 1 }
 					w.actors = w.serve(here)
 					if loaded {
 						w.send(newSender()) // sets numbers for ticks aside
@@ -283,12 +282,6 @@ func TestAUserMovesToAnotherShard(t *testing.T) {
 					_, err := w.actors.Do(t.Context(), w.owner, op) // it was on its way to this server
 					time.Sleep(time.Second)
 					synctest.Wait()
-					if !tt.asks {
-						if asked.Load() != 0 {
-							t.Error("the actor asks for the shard of the user")
-						}
-						return
-					}
 					if !errors.Is(err, actor.ErrUnavailable) || w.actors.Has(w.owner) {
 						t.Errorf("answered with %v, goes on: %v", err, w.actors.Has(w.owner))
 					}

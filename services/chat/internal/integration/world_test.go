@@ -68,6 +68,29 @@ type group struct {
 	version    int64
 	adminsOnly bool
 	roles      map[string]groupv1.Role
+	stays      map[string][]*groupv1.Stay // when somebody was a member
+}
+
+// note writes down who came and who left with this version.
+func (g *group) note() {
+	now := time.Now().UnixMilli()
+	for user := range g.roles {
+		if list := g.stays[user]; len(list) == 0 || list[len(list)-1].LeftVersion > 0 {
+			g.stays[user] = append(list, &groupv1.Stay{JoinedVersion: g.version, JoinedAtMs: now})
+		}
+	}
+	for user, list := range g.stays {
+		if last := list[len(list)-1]; g.roles[user] == 0 && last.LeftVersion == 0 {
+			last.LeftVersion, last.LeftAtMs = g.version, now
+		}
+	}
+}
+
+// member is what the lists say about somebody who is in the group now.
+func (g *group) member(user string) *groupv1.Member {
+	list := g.stays[user]
+	last := list[len(list)-1]
+	return &groupv1.Member{UserId: user, Role: g.roles[user], JoinedAtMs: last.JoinedAtMs, JoinedVersion: last.JoinedVersion}
 }
 
 func newDirectory(t *testing.T, r *redis.Client) *directory {
@@ -112,7 +135,8 @@ func (d *directory) saveGroupLocked(id string) error {
 		if role == groupv1.Role_ROLE_ADMIN {
 			letter = "a"
 		}
-		args = append(args, user, letter)
+		m := g.member(user)
+		args = append(args, user, letter, "_j:"+user, m.JoinedAtMs, "_n:"+user, m.JoinedVersion)
 	}
 	return write.Run(context.Background(), d.redis, []string{"acl:group:" + id}, args...).Err()
 }
@@ -134,10 +158,11 @@ func (d *directory) changeGroup(t testing.TB, id string, change func(*group)) (v
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.groups[id] == nil {
-		d.groups[id] = &group{roles: map[string]groupv1.Role{}}
+		d.groups[id] = &group{roles: map[string]groupv1.Role{}, stays: map[string][]*groupv1.Stay{}}
 	}
 	change(d.groups[id])
 	d.groups[id].version++
+	d.groups[id].note()
 	check(t, d.saveGroupLocked(id))
 	return d.groups[id].version
 }
@@ -185,8 +210,22 @@ func (d *directory) LoadGroupAcl(_ context.Context, r *groupv1.LoadGroupAclReque
 	if g.adminsOnly {
 		resp.SendPolicy = groupv1.Policy_POLICY_ADMINS
 	}
-	for user, role := range g.roles {
-		resp.Members = append(resp.Members, &groupv1.Member{UserId: user, Role: role})
+	for user := range g.roles {
+		resp.Members = append(resp.Members, g.member(user))
+	}
+	return resp, nil
+}
+
+func (d *directory) GetStays(_ context.Context, r *groupv1.GetStaysRequest) (*groupv1.GetStaysResponse, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	g := d.groups[r.GroupId]
+	if g == nil {
+		return nil, status.Error(codes.NotFound, "no such group")
+	}
+	resp := &groupv1.GetStaysResponse{Version: g.version}
+	for _, s := range g.stays[r.UserId] {
+		resp.Stays = append(resp.Stays, proto.CloneOf(s))
 	}
 	return resp, nil
 }
@@ -242,6 +281,7 @@ type device struct {
 	saved    int64 // the highest seq that it has
 	log      []*chatv1.LogEntry
 	seqs     map[string]int64
+	again    int // messages of groups that came once more, with another number
 	problems []string
 	silent   bool
 	wakeAck  chan struct{}
@@ -293,18 +333,35 @@ func (c *cluster) device(t *testing.T, user string, kind commonv1.DeviceKind) *d
 	return d
 }
 
+// renumbered reports whether an entry has another number each time that it is
+// sent: a message of somebody else from the log of a group.
+func (d *device) renumbered(e *chatv1.LogEntry) bool {
+	m := e.GetMessage()
+	return d.c.groupLogs() && m.GetChat().GetKind() == commonv1.ChatKind_CHAT_KIND_GROUP && m.SenderId != d.user
+}
+
 // receive is what the app does with entries.
 func (d *device) receive(entries []*chatv1.LogEntry) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, e := range entries {
-		if e.Seq <= d.saved {
+		if e.Seq <= d.saved && !d.renumbered(e) {
 			continue // it has this one
 		}
-		if first, twice := d.seqs[e.EntryId]; twice && e.GetReceipts() == nil {
+		first, twice := d.seqs[e.EntryId]
+		if twice && d.renumbered(e) {
+			// The app knows it by its id.
+			d.saved = max(d.saved, e.Seq)
+			d.again++
+			if d.seen != nil {
+				d.seen(e)
+			}
+			continue
+		}
+		if twice && e.GetReceipts() == nil {
 			d.problems = append(d.problems, fmt.Sprintf("entry %s has the seqs %d and %d", e.EntryId, first, e.Seq))
 		}
-		d.saved = e.Seq
+		d.saved = max(d.saved, e.Seq)
 		if !d.forget {
 			d.seqs[e.EntryId] = e.Seq
 			d.log = append(d.log, e)
@@ -330,10 +387,10 @@ func (d *device) acks(ctx context.Context) {
 		}
 		time.Sleep(d.ackAfter)
 		d.mu.Lock()
-		seq := d.saved
+		seq, conn := d.saved, d.conn
 		d.mu.Unlock()
 		_, err := call(d.c, d.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.AckLogResponse, error) {
-			return chat.AckLog(ctx, &chatv1.AckLogRequest{UserId: d.user, DeviceId: d.id, Seq: seq})
+			return chat.AckLog(ctx, &chatv1.AckLogRequest{UserId: d.user, DeviceId: d.id, Seq: seq, ConnId: conn})
 		})
 		if err != nil && ctx.Err() == nil {
 			d.problem(fmt.Sprintf("ack: %v", err))

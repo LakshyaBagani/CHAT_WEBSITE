@@ -35,6 +35,9 @@ type Store interface {
 	// no members.
 	Snapshot(ctx context.Context, id ID) (Snapshot, error)
 	Version(ctx context.Context, id ID) (int64, error)
+	// Stays returns when a user was a member, in order, and the version of the group at
+	// that moment. ErrNotFound: there never was such a group.
+	Stays(ctx context.Context, id ID, u UserID) ([]Stay, int64, error)
 	// ListFor returns the groups of a user in the order of their ids.
 	ListFor(ctx context.Context, u UserID, after ID, limit int) ([]Summary, error)
 	// Names leaves out groups that do not exist (any more).

@@ -32,6 +32,9 @@ type Store struct {
 	// Hidden makes the store read and delete rows of kind 'hid' too. Set it before
 	// the first call. Without it, each query is what it was before they existed.
 	Hidden bool
+	// GroupProgress makes it read and delete the rows of group_progress too, in the
+	// same way.
+	GroupProgress bool
 
 	session *gocql.Session
 	measure Dependency

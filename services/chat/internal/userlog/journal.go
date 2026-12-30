@@ -25,11 +25,13 @@ import (
 //     the write of that number began.
 
 const (
-	maxDueRows   = 200         // id rows, and gaps, in one plain write
-	idsBehind    = 100         // so far WorkIDs may stay behind; a load must read what is above it
-	maxOldGaps   = 256         // deleted gaps that are remembered
-	clockError   = time.Minute // between two servers
-	maxOpenBytes = 4 << 20     // copies and ticks that not all logs have yet
+	maxDueRows   = 200           // id rows, and gaps, in one plain write
+	groupIDs     = 50            // that the log of a group collects: they are in another partition than its messages
+	idsBehind    = 100           // so far WorkIDs may stay behind; a load must read what is above it
+	maxOldGaps   = 256           // deleted gaps that are remembered
+	clockError   = time.Minute   // between two servers
+	maxOpenBytes = 4 << 20       // copies and ticks that not all logs have yet
+	completeStep = 6 * time.Hour // so much older WorkComplete may be than what is known
 )
 
 // journal is the part of a State that only Split.Journal uses.
@@ -55,6 +57,8 @@ type journal struct {
 
 	proven      int64 // see Prove
 	messageLeft int64 // up to here user_log can have messages that tail does not have
+	complete    int64 // WorkComplete, once everything up to completeSeq is confirmed
+	completeSeq int64
 	toldDeleted int64 // the slaves know that the messages up to here are gone
 
 	plainTasks map[string]bool // unfinished tasks that are in plain_tasks, not in user_log
@@ -62,9 +66,32 @@ type journal struct {
 	untold     map[string]bool // finished tasks of user_log that the slaves still have
 	burntTask  string          // the last key of a plain write that failed; its rows go
 	open       openWork        // without the ticks of rounds
+
+	// links are entries that a batch has saved in the log of a group. They have no
+	// message: they only settle which rows below them count. Who reads the group's
+	// messages reads one table, so a plain write brings them there, before or together
+	// with the first message above them.
+	links []*chatv1.LogEntry
 }
 
 func (s *State) journaled() bool { return s.journal.on }
+
+// Place returns where the log has the entry with an id, once b is saved. The entry
+// before it is not set if nobody knows it without reading. It is nil if there is no such
+// entry.
+func (s *State) Place(b *Batch, id string) *chatv1.LogPlace {
+	row, _ := b.id(id)
+	if row == nil {
+		return nil
+	}
+	if e, ok := b.put[RowKey{KindMessage, SeqKey(row.Seq)}].(*chatv1.LogEntry); ok {
+		return &chatv1.LogPlace{Seq: row.Seq, PrevSeq: e.PrevSeq}
+	}
+	if i, ok := s.find(row.Seq); ok {
+		return &chatv1.LogPlace{Seq: row.Seq, PrevSeq: s.tail[i].entry.PrevSeq}
+	}
+	return &chatv1.LogPlace{Seq: row.Seq}
+}
 
 // NewPlain starts a change that a plain write will save. It is planned like a
 // batch, with PlanAfter and PlanRead. Its entries get seqs that were set aside
@@ -104,7 +131,10 @@ func (s *State) JournalWrite(b *Batch, acks Acks) PlainWrite {
 		s.lastSeq = max(s.lastSeq, b.lastSeq)
 	}
 	s.addFacts(&w, acks)
-	s.addIDs(&w, true)
+	w.Links = slices.Clone(s.journal.links)
+	if !s.limits.Group || len(w.Entries) == 0 || len(s.journal.dueIDs) >= groupIDs || len(s.journal.gaps) > 0 {
+		s.addIDs(&w, true)
+	}
 	if to := s.journal.proven; s.hasRows(to, true) {
 		w.DeleteEntriesTo = to
 	}
@@ -154,6 +184,23 @@ func (s *State) addFacts(w *PlainWrite, acks Acks) {
 	for work, seq := range s.doneNumbers() {
 		w.finish(work, seq)
 	}
+	s.addComplete(w)
+	s.addGroupNumbers(w)
+}
+
+// addComplete adds WorkComplete if it is true once w is saved. While a user is busy
+// that happens rarely; his last write, which has no entries, always brings it.
+func (s *State) addComplete(w *PlainWrite) {
+	j, confirmed := &s.journal, s.deliveredTo()
+	for _, seq := range w.Confirmed {
+		confirmed = max(confirmed, seq)
+	}
+	newer := j.complete - s.completeUntil()
+	if newer >= completeStep.Milliseconds() || newer > 0 && len(w.Entries)+len(w.Confirmed) == 0 {
+		if j.completeSeq <= confirmed {
+			w.finish(WorkComplete, j.complete)
+		}
+	}
 }
 
 // addIDs adds the id rows that are due and, if deletes are allowed, the gaps. The
@@ -189,6 +236,9 @@ func (s *State) clean() int64 {
 	if len(j.gaps) > 0 {
 		to = min(to, j.gaps[0].After)
 	}
+	if len(j.links) > 0 {
+		to = min(to, j.links[0].Seq-1)
+	}
 	return to
 }
 
@@ -208,8 +258,13 @@ func (s *State) FactsSaved(w PlainWrite) {
 	for work, seq := range w.Finished {
 		s.finishedTo[work] = max(s.finishedTo[work], seq)
 	}
+	s.groupNumbersSaved(w.Groups)
 	for _, id := range w.IDs {
 		delete(j.due, id.ID)
+	}
+	if n := len(w.Links); n > 0 { // later ones have a higher seq
+		saved := w.Links[n-1].Seq
+		j.links = slices.DeleteFunc(j.links, func(e *chatv1.LogEntry) bool { return e.Seq <= saved })
 	}
 	if len(w.IDs) > 0 {
 		j.dueIDs = slices.DeleteFunc(j.dueIDs, func(r IDRow) bool { return j.due[r.ID] == nil })
@@ -228,6 +283,12 @@ func (s *State) FactsSaved(w PlainWrite) {
 		}
 	}
 	s.finishPushes(func(p *chatv1.PushTask) bool { return p.Seq > 0 && p.Seq <= phoneHas })
+	if s.limits.KeepHistory { // it stays only in the tables
+		if to := s.everybodyHas(); to > s.tailFrom {
+			n, _ := s.find(to + 1)
+			s.dropTail(n, to)
+		}
+	}
 }
 
 // Settle notes that the entries and tasks of a plain write count: after FactsSaved,
@@ -264,6 +325,9 @@ func (s *State) Settle(b *Batch, w PlainWrite, at time.Time) {
 	}
 	for _, key := range b.Deletes {
 		s.Finish(key.Sort)
+	}
+	for _, key := range b.groupDone {
+		s.Finish(key)
 	}
 }
 
@@ -303,9 +367,17 @@ func (s *State) WantsProof() bool {
 	return to > s.journal.proven && (s.hasRows(to, true) || s.hasRows(to, false))
 }
 
-// needless is the seq up to which nobody needs the entries, as far as it is saved.
-// Above clean a load needs them to tell which rows are real.
+// needless is the seq up to which the entries can be deleted.
 func (s *State) needless() int64 {
+	if s.limits.KeepHistory {
+		return 0 // they expire
+	}
+	return s.everybodyHas()
+}
+
+// everybodyHas is the seq up to which nobody waits for the entries, as far as it is
+// saved. Above clean a load needs them to tell which rows are real.
+func (s *State) everybodyHas() int64 {
 	lowest, ok := s.lowestConfirmed(nil)
 	if !ok || s.Deleted {
 		return 0 // without a device the messages wait for the next one
@@ -319,7 +391,7 @@ func (s *State) HasDue(acks Acks) bool { return !s.JournalWrite(nil, acks).Empty
 // AtRest reports whether nothing is left to do: no task, no tick, and nothing that
 // waits for a write. Then the hint can go.
 func (s *State) AtRest(acks Acks) bool {
-	return s.TaskCount() == 0 && !s.journal.unsure && s.journal.rounds.toldTo() >= s.deliveredTo() && !s.WantsProof() && !s.HasDue(acks)
+	return s.TaskCount() == 0 && !s.journal.unsure && s.journal.rounds.toldTo() >= s.deliveredTo() && !s.WantsProof() && !s.HasDue(acks) && s.groupsAtRest()
 }
 
 // Cursor is the seq up to which a device has everything, as far as it is saved.
@@ -418,8 +490,8 @@ func (s *State) RememberIDs(ids []string, found map[string]*chatv1.IdRow) {
 // device but the one that sent it.
 func (s *State) ownForNobody(devices map[string]*chatv1.DeviceRow, entry *chatv1.LogEntry) bool {
 	m := entry.GetMessage()
-	if m == nil || m.SenderId != s.owner.String() {
-		return false
+	if m == nil || m.SenderId != s.owner.String() || s.limits.KeepHistory {
+		return false // or it is kept for a phone that he gets later
 	}
 	for id, d := range devices {
 		if id != m.SenderDeviceId && d.State != removed {
@@ -469,11 +541,15 @@ func (s *State) AddJournal(rows PlainRows, lastSeq int64, missing []*chatv1.LogE
 	s.finishedTo, s.confirmed = map[Work]int64{}, map[string]int64{}
 	maps.Copy(s.finishedTo, rows.Finished)
 	maps.Copy(s.confirmed, rows.Confirmed)
+	s.loadGroups(rows.Groups)
 
 	idsTo := s.finishedTo[WorkIDs]
 	stray := s.judge(rows.Entries, missing, idsTo)
 	for _, it := range s.tail { // these are from user_log
 		j.batchTop = max(j.batchTop, it.entry.Seq)
+		if s.limits.Group && it.entry.Seq > idsTo {
+			j.links = append(j.links, it.entry)
+		}
 	}
 	for _, e := range missing {
 		j.batchTop = max(j.batchTop, e.Seq)
@@ -483,6 +559,11 @@ func (s *State) AddJournal(rows PlainRows, lastSeq int64, missing []*chatv1.LogE
 	j.top = max(j.top, j.sureTo)
 	if lastSeq > j.top { // an old master can still write there
 		j.gaps = append(j.gaps, Gap{After: j.top, Before: lastSeq + 1})
+		if s.limits.Shared {
+			// Its tasks go with its entries. Without copies there may be no later task whose
+			// row takes them along.
+			j.burntTask = SeqKey(lastSeq + 1)
+		}
 	}
 	s.lastSeq = max(lastSeq, j.top)
 
@@ -614,7 +695,7 @@ func (s *State) GapsIn(after, upTo int64) []Gap {
 // WithoutPrev returns an entry as devices get it: which one came before it is only
 // for servers.
 func WithoutPrev(e *chatv1.LogEntry) *chatv1.LogEntry {
-	if e.PrevSeq == nil {
+	if e.PrevSeq == nil && e.GroupVersion == 0 {
 		return e
 	}
 	return &chatv1.LogEntry{Seq: e.Seq, EntryId: e.EntryId, Own: e.Own, Body: e.Body}

@@ -135,7 +135,7 @@ CREATE TABLE chat.receipt_progress (  -- the device has everything up to this se
 | `user_entries` | the clock; a delete: the clock and 1 day | 30 days; a message that comes late: what is left of 30 days since it was sent | one for each entry that a device has not confirmed; deleted by range |
 | `entry_ids` | the clock | 60 days | one for each entry in `user_entries` except ticks and "read on another device" |
 | `plain_tasks` | the clock; a delete: the clock and 1 day | none | unfinished tasks; deleted by range |
-| `finished_tasks` | the `up_to` | none | at most 7 |
+| `finished_tasks` | the `up_to` | none | at most 8 |
 | `receipt_progress` | the `up_to` | 60 days, longer than the ticks | one for each device |
 
 All writes for a user at one moment go into one `UNLOGGED` batch. The tables have the same partition key, so for Cassandra this is one write, and its limit for the size of a batch (50 KB) does not count. `LOCAL_QUORUM`. After an error it can be repeated: the timestamps stay the same.
@@ -172,13 +172,14 @@ Only what a user sends, changes of his devices, profile and blocks, and deleted 
 | `user_entries` | also copies, own messages for the other devices, "read on another device", group changes, missed calls, muted chats. A message older than 30 days is refused: it is not saved |
 | `entry_ids` | one row for each of them except ticks and "read on another device". It is written later than the entry, when it is certain that the entry counts. So whoever finds an id here knows that the entry is real |
 | `plain_tasks` | notifications of copies and missed calls, and ticks for read messages |
-| `finished_tasks` | three more kinds of `work`, see below |
+| `finished_tasks` | four more kinds of `work`, see below |
 
 | `work` | `up_to` |
 |---|---|
 | `delivered` | seq: the senders of all entries up to here have their double ticks. These ticks are never saved as tasks: after a crash they are made again from the entries above this number |
 | `ids` | seq: all entries up to here have their row in `entry_ids`, and nothing of a failed write is left. Both were saved by earlier writes, never by the one that says so: that one can be on a single replica |
 | `real` | seq: the highest entry that counted when the write began |
+| `complete` | a time in ms: everything that came into the log until then was confirmed by some device, or is in the row `*` of `HiddenRow`. It may be too low, never too high |
 
 **Which rows count.** A write that seemed to fail can still have left rows, or leave them later. Nobody was told about them, and their content comes again with other numbers. So each entry names the real one before it (`LogEntry.prev_seq`, also in `user_log`). A row between the two does not count. Only a load decides this, and only from the top down: a page from the middle does not show it. A load therefore reads all rows above `ids`, however many there are, in one query, because a write without an answer can be on one replica only and another query could miss a part of it. It reads `finished_tasks` before `user_entries`: an old master can raise `ids` and delete such rows in one write, meanwhile.
 
@@ -207,6 +208,25 @@ Rules:
 Checked on one node of Cassandra 5.0.9: a plain write of 400 KB over all tables; a conditional batch of 500 KB with 100 messages; plain deletes between conditional batches, with `IF NOT EXISTS` afterwards; and that 10,000 deletes of a user leave one marker: his load takes a few ms longer until the memtable is flushed.
 
 ---
+
+### 1.5 What `CHAT_GROUP_LOG` adds
+
+`off` writes none of it. The [journal](../lld/journal.md#one-log-for-each-group) explains the rules.
+
+| Table | Key | |
+|---|---|---|
+| `group_messages` | `(group_id, bucket), seq` | the messages of a group, once. `bucket` is `seq >> 12`. A row lives 30 days, whoever has confirmed it. `prev_seq` in the body says [which rows count](#14-what-chat_journal-adds) |
+| `group_progress` | `(user_id), key` | how far a member is in a group, `up_to`. `key` is `<name>/<group id>` |
+
+| Name in `group_progress` | |
+|---|---|
+| `start` | nothing up to here is for him |
+| a device id | the device has everything up to here |
+| `told` | the senders have their double ticks up to here |
+| `pushed` | no notification up to here is needed any more |
+| `cleared` | he deleted the chat with everything that was saved until then, in ms |
+
+The timestamp of a row in `group_progress` is its number and one, so an older number never wins. The ids and finished tasks of a group's log are in the tables of 1.3 under the id of the group.
 
 ## 2. PostgreSQL: common parts
 
@@ -344,9 +364,22 @@ CREATE TABLE members (
   user_id   uuid NOT NULL,
   role      text NOT NULL CHECK (role IN ('member','admin')),
   joined_at timestamptz NOT NULL,
+  joined_version bigint NOT NULL DEFAULT 0,   -- the version of the group with which he joined; 0: not known
   PRIMARY KEY (group_id, user_id)
 );
 CREATE INDEX members_by_user ON members (user_id, group_id);   -- "my groups", account deletion
+
+-- Who was a member, from when to when. Chat asks (GetStays) which waiting messages are
+-- still for a member who left. Needed as long as messages live, 30 days.
+CREATE TABLE former_members (
+  group_id       uuid NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id        uuid NOT NULL,
+  joined_version bigint NOT NULL,             -- 0: not known
+  joined_at      timestamptz NOT NULL,
+  left_version   bigint NOT NULL,             -- the first version without him
+  left_at        timestamptz NOT NULL,
+  PRIMARY KEY (group_id, user_id, left_version)
+);
 ```
 
 Every change locks the `groups` row (`SELECT ... FOR UPDATE`), changes members, `member_count` and `version`, and writes the outbox row in one transaction.

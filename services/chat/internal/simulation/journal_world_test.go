@@ -3,12 +3,12 @@ package simulation
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"time"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
+	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/events"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
@@ -184,7 +184,7 @@ func (w *world) applied(u userlog.UserID, b *userlog.Batch) {
 
 // pointsOfJournal is pointsOfPlain with the journal: one write can have everything.
 func pointsOfJournal(w userlog.PlainWrite) (names []string) {
-	has := map[string]bool{pointPlain: true, pointCursor: len(w.Confirmed) > 0, "ack": len(w.Confirmed) > 0, pointIDs: len(w.IDs) > 0,
+	has := map[string]bool{pointPlain: true, pointCursor: len(w.Confirmed)+len(w.Groups) > 0, "ack": len(w.Confirmed) > 0, pointIDs: len(w.IDs) > 0,
 		pointDelete: len(w.Burnt) > 0 || w.DeleteEntriesTo > 0 || w.DeleteTasksTo != "" || w.DeleteMessagesTo > 0 || w.DeleteLogTasksTo != ""}
 	for _, e := range w.Entries {
 		if e.GetMessage() != nil {
@@ -235,6 +235,7 @@ func (w *world) scatter(u userlog.UserID, p userlog.PlainWrite) error {
 		{Tasks: p.Tasks, DeleteTasksTo: p.DeleteTasksTo},
 		{Finished: p.Finished},
 		{Confirmed: p.Confirmed},
+		{Groups: p.Groups},
 	} {
 		if !part.Empty() {
 			w.calls.Go(func() {
@@ -366,11 +367,16 @@ func (w *world) checkJournal(users []userlog.UserID) {
 		if told := rows.Finished[userlog.WorkDelivered]; told < highest {
 			w.t.Errorf("the devices of %s have everything up to %d, and the ticks are told up to %d", u, highest, told)
 		}
+		w.checkProgress(u)
 		w.mu.Lock()
 		var ids []string
 		for _, d := range w.devices {
 			if d.user == u.String() {
-				ids = slices.AppendSeq(ids, maps.Keys(d.got))
+				for id, m := range d.got {
+					if !w.setting.shared || m.Chat.GetKind() != commonv1.ChatKind_CHAT_KIND_GROUP || m.SenderId == d.user {
+						ids = append(ids, id)
+					}
+				}
 			}
 		}
 		w.mu.Unlock()

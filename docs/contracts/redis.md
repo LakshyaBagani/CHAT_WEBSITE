@@ -21,7 +21,7 @@ With TLS, the certificate must have the host of `REDIS_ADDR` as a name and be si
 | Key | Type | Content | Writer | Readers | TTL |
 |---|---|---|---|---|---|
 | `acl:user:{user_id}` | hash | `_v` version, `_s` `active` or `deleted`, and one field `<blocked user id>` = `1` for each person this user blocked | User | Chat, Call, Presence | none |
-| `acl:group:{group_id}` | hash | `_v` version, `_send` `all` or `admins`, and one field `<user id>` = `m` or `a` for each member. Only with `GROUP_SEND_JOIN_TIMES`, also `_j:<user id>` = the time in ms when the member joined; it comes and goes together with the role | Group | Chat, Call, Presence | none |
+| `acl:group:{group_id}` | hash | `_v` version, `_send` `all` or `admins`, and one field `<user id>` = `m` or `a` for each member. With `GROUP_SEND_JOIN_TIMES` (the default), also `_j:<user id>` = the time in ms when the member joined, and `_n:<user id>` = the version of the group with which he did; it comes and goes together with the role | Group | Chat, Call, Presence | none |
 | `profile:{user_id}` | string | `Profile` protobuf | User | User | 1 hour |
 | `link:{link_id}` | hash | `secret_hash`, `code`, `state` `waiting` or `approved`, `user_id`, `device_id`, `name` | User | User | 3 minutes |
 | `link:code:{code}` | string | link id | User | User | 3 minutes |

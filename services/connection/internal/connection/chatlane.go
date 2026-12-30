@@ -215,7 +215,7 @@ func (s *Server) noteAck(ctx context.Context, c *Conn, in frame.In, st *chatStat
 func (s *Server) sendAck(ctx context.Context, c *Conn, st *chatState) {
 	st.ackWaiting, st.ackSent = false, time.Now()
 	err := s.Chat.AckLog(ctx, &chatv1.AckLogRequest{
-		UserId: c.who.User.String(), DeviceId: c.who.Device.String(), Seq: st.saved,
+		UserId: c.who.User.String(), DeviceId: c.who.Device.String(), Seq: st.saved, ConnId: c.id.String(),
 	})
 	if err != nil && ctx.Err() == nil {
 		s.log.DebugContext(ctx, "cannot pass on an ack", "code", status.Code(err))

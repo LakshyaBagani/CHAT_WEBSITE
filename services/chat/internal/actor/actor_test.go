@@ -51,6 +51,11 @@ type world struct {
 	memory  int64                                        // for all actors of a master; 0: enough
 	newest  int64                                        // the number that a master took last
 	confirm func(ctx context.Context, epoch int64) error // instead of ZooKeeper's answer
+	stays   func() ([]userlog.Stay, error)               // of the owner, in any group
+}
+
+func (w *world) Stays(context.Context, string, userlog.UserID, int64, int64) ([]userlog.Stay, error) {
+	return w.stays()
 }
 
 func (w *world) Push(_ context.Context, to actor.Route, _ userlog.DeviceID, entries []*chatv1.LogEntry) (actor.PushOutcome, error) {
@@ -225,6 +230,7 @@ func (w *world) serve(term actor.Mastership) *actor.Registry {
 	r := actor.NewRegistry(w.config, actor.Deps{
 		Log: w.store, Plain: w.store, Hints: w.store, Devices: w, Routes: w, Tasks: w, Users: w, Slaves: w, Metrics: m,
 		Logger: slog.New(slog.NewJSONHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Groups: &actor.SharedGroups{Rows: storetest.Groups{Memory: w.store}, Stays: w, Hints: w.store},
 	}, term, actor.NewBudget(cmp.Or(w.memory, 64<<20), m))
 	w.set(func() { w.masters = append(w.masters, r) })
 	return r
@@ -282,6 +288,24 @@ func (w *world) connect(conn string) {
 
 func (w *world) attach(conn string) {
 	w.must(actor.Attach{Device: w.phone, Route: actor.Route{Server: "s", Conn: conn}})
+}
+
+// A phone cannot confirm what was never sent to it: the message would be deleted.
+func TestAnAckForMoreThanWasSent(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		w.must(actor.Ack{Device: w.phone, Seq: 1000})
+		time.Sleep(time.Minute)
+		id := w.send(newSender())
+		time.Sleep(time.Minute)
+		w.connect("c1")
+		w.attach("c1")
+		time.Sleep(time.Second)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if got := w.got["c1"]; len(got) != 1 || got[0].EntryId != id {
+			t.Errorf("the phone got %v, want the message", got)
+		}
+	})
 }
 
 const secret = "a secret text"

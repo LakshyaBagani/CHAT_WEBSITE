@@ -100,9 +100,42 @@ sequenceDiagram
 |---|---|
 | `CHAT_JOURNAL=true` | Enough by itself. It turns on the four `CHAT_SPLIT_*` and the `CHAT_FIX_*` that it needs, and sets `CHAT_FANOUT_CALLS` to 256 if it is not set |
 | `CHAT_ACK_BATCH=true` | One queue for the acks of all users instead of a timer for each. Only with the journal |
-| `GROUP_SEND_JOIN_TIMES=true` | In Group, not needed: somebody who joined later does not get a message from before |
+| `CHAT_GROUP_LOG=full` | One log for each group instead of copies, see below. Off |
+| `CHAT_KEEP_HISTORY=true` | Messages stay for 30 days, also after all devices have them, see below. Off |
+| `GROUP_SEND_JOIN_TIMES=true` | In Group, and the default: somebody who joined later does not get a message from before |
 
 All are in [chat.md](chat.md#configuration). Set them before the first message, the same on every Chat server, and do not change them. The service does not check that.
+
+## One log for each group
+
+An experiment, `CHAT_GROUP_LOG`, off. Without it, a message to a group of 100 is written 100 times. With `full` it is written once more, into the log of the group (`group_messages`), and each member has only a few numbers (`group_progress`).
+
+1. **Accept.** As before: one heavy write in the log of the sender, then the single tick.
+2. **The group's log.** A worker gives the message to the master of the group. That is the master of the shard that the group's id belongs to; many groups share a shard. The group's log is a journal like that of a user, with its own numbers.
+3. **Members.** The worker offers the message to each member's master. It answers when it is sure that it, or the next master, will find the message: a hint is saved, and ZooKeeper has confirmed. No row for the message is written.
+4. **Devices.** The master sends it with a number of the member's log that is used only for this one time. After a new connection the message comes again with another number, and the app knows its id.
+5. **Numbers.** Acks are saved together after 200 ms: "this device has the group up to 1007". The numbers only grow. After a crash everything above them is read from the group's log again.
+6. **Who may see it.** The version of the group in each message is compared with the times in which the user was a member (`GetStays`). A former member still gets what was sent before he left.
+
+| | Rule | What goes wrong without it |
+|---|---|---|
+| 1 | A tick is made only for rows that the confirmed one leads to, from name to name (`prev_seq`) | A failed write leaves the row 1006. The phone has 1005 and 1007. A page that is read later shows all three: a false tick |
+| 2 | If two rows contradict each other, a device's number stops at the first until the ticks for both are told | After a crash nobody can tell which of the two the phone had: a lost tick, or a false one |
+| 3 | An ack counts for group messages only if this master sent that number on this connection (`AckLogRequest.conn_id`) | A phone got the entry 68 from the next master. The old one had given it a group message as 66, which was lost on the way, and takes 68 as "has all": lost |
+| 4 | A message that is in the log twice is given twice | With only the later one, a newer message of the same sender overtakes it |
+| 5 | A row that a named later one does not lead to is not sent | It comes before the message that its sender wrote before it |
+| 6 | An ack that does not count leaves the group messages below it waiting; after 30 s they are sent again | They count as arrived for sending, but nobody has them: lost until the phone connects again |
+
+**The price.** All members of a group need one master. If it is slow or away, single ticks go on, but the whole group waits for its messages. Without it only the members on that server wait.
+
+## History on the server
+
+An experiment, `CHAT_KEEP_HISTORY`, off. The HLD deletes a message when all devices of the user have it. With this switch it stays until its 30 days are over, and memory lets it go as before.
+
+- **A new phone** starts at the beginning of its log, and of each group, also if it takes the place of another phone. A website still gets old chats from the phone.
+- **Own direct messages.** They are saved in the log of the receiver. The sender's log has a copy only if he has a second device. With the switch it always has one, or a new phone would show half of each chat.
+- **The price.** More disk: every message for 30 days. And one more plain write for each direct message of somebody with one device, and one more frame to that device.
+- What was deleted before the switch was on does not come back.
 
 ## When a server dies
 
@@ -131,7 +164,6 @@ With the default settings a shard and the Kafka partitions of a killed server ar
 - **An id that is used twice.** Accepting a message does not look into `entry_ids`. A client that takes the id of an old copy for a new message in the same log is refused only if that id is still in memory.
 - **More than about 1,000 entries a minute for one user** cost one read of ids for each write.
 - **Clocks.** Two servers may differ by less than a minute, and deletes are dated one day ahead.
-- `CHAT_FIX_EXPIRED_TICKS` does not work with the journal; the start refuses both together.
 - Not tested: more than one data centre, and data that is days old.
 
 How it was tested and what it costs: [the report](../../CASSANDRA_WRITE_OPTIMIZATION_REPORT.md).

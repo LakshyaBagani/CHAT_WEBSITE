@@ -156,7 +156,7 @@ func serve(ctx context.Context) (err error) {
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 	rpc := grpc.NewServer(append(t.ServerOptions(), grpc.MaxConcurrentStreams(maxRPCs))...)
-	groupv1.RegisterGroupServiceServer(rpc, grpcapi.NewServer(acl, db, log))
+	groupv1.RegisterGroupServiceServer(rpc, grpcapi.NewServer(acl, db, db, log))
 
 	webListener, err := net.Listen("tcp", s.HTTPAddr)
 	if err != nil {

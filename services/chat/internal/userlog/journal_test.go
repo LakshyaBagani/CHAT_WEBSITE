@@ -731,3 +731,35 @@ func TestJournalSlaveBecomesMaster(t *testing.T) {
 		t.Fatal("the row of the finished task stays for ever")
 	}
 }
+
+// With KeepHistory nothing is deleted that all devices have, but memory lets it go. A new
+// phone gets it, also what its owner wrote himself.
+func TestJournalKeepsHistory(t *testing.T) {
+	u := newJournalUser(t)
+	u.s.limits.KeepHistory = true
+	u.save(nil, u.copyOf(newID()), u.message(newID(), bob, ""))
+	for _, key := range slices.Clone(u.s.taskKeys) {
+		u.s.Finish(key)
+	}
+	ack := acked(bobPhone, 2)
+	u.save(ack)
+	_, upTo, _ := u.s.TicksDue()
+	u.s.MakeTicks(upTo, 0, nil, u.now)
+	for _, task := range u.s.Tasks() {
+		u.s.Finish(task.Key)
+	}
+	for range 3 {
+		if w := u.save(ack); w.DeleteEntriesTo+w.DeleteMessagesTo != 0 {
+			t.Fatalf("%+v", w)
+		}
+	}
+	if !u.s.AtRest(ack) || len(u.s.tail) != 0 || u.s.TailFrom() != 2 {
+		t.Errorf("at rest %t, %d entries in memory, from %d", u.s.AtRest(ack), len(u.s.tail), u.s.TailFrom())
+	}
+	for _, inherit := range []string{"", bobPhone} {
+		b, id := u.s.NewBatch(u.now), newID()
+		if err := u.s.PlanRegister(b, id, phone, inherit); err != nil || b.device(id).AckedSeq != 0 {
+			t.Errorf("a new phone starts at %d, %v", b.device(id).AckedSeq, err)
+		}
+	}
+}

@@ -60,3 +60,9 @@ func TestLateEndOfAHint(t *testing.T) {
 		t.Errorf("%d hints are left, %v", m.Hints(u), err)
 	}
 }
+
+func TestGroupsInMemory(t *testing.T) {
+	t.Parallel()
+	m := NewMemory(time.Now)
+	RunGroups(t, m, Groups{m}, m, m)
+}

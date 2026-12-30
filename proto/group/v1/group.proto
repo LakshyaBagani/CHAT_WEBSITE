@@ -12,6 +12,10 @@ service GroupService {
   rpc LoadGroupAcl(LoadGroupAclRequest) returns (LoadGroupAclResponse);
   // GetGroupNames is used by Notification for push titles.
   rpc GetGroupNames(GetGroupNamesRequest) returns (GetGroupNamesResponse);
+  // GetStays says when somebody was a member, also of a group that was deleted.
+  // Caller: Chat, for messages that waited. Stays that ended more than 30 days ago can
+  // be missing. NOT_FOUND if there never was such a group.
+  rpc GetStays(GetStaysRequest) returns (GetStaysResponse);
 }
 
 enum Role {
@@ -33,6 +37,9 @@ message Member {
   // Set only with GROUP_SEND_JOIN_TIMES. A message from before that time is not
   // for this member.
   int64 joined_at_ms = 3;
+  // The version of the group with which the member joined. Comes with
+  // joined_at_ms. 0: not known, the member joined before the service noted it.
+  int64 joined_version = 4;
 }
 
 message LoadGroupAclRequest {
@@ -44,6 +51,27 @@ message LoadGroupAclResponse {
   Policy send_policy = 2;
   // Empty when the group was deleted.
   repeated Member members = 3;
+}
+
+message GetStaysRequest {
+  string group_id = 1;
+  string user_id = 2;
+}
+
+message GetStaysResponse {
+  // The version of the group at that moment.
+  int64 version = 1;
+  // In order of time. Only the last one can still last.
+  repeated Stay stays = 2;
+}
+
+message Stay {
+  // The first version with the member. 0: not known.
+  int64 joined_version = 1;
+  int64 joined_at_ms = 2;
+  // The first version without the member. 0: still a member.
+  int64 left_version = 3;
+  int64 left_at_ms = 4;
 }
 
 message GetGroupNamesRequest {

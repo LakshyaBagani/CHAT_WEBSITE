@@ -166,6 +166,12 @@ func serve(ctx context.Context) (err error) {
 		acks = ackbatch.New(s.AckBatch.config(), time.Now, m.Acks)
 		metrics.WatchAcks(tel.Registry, acks.Load)
 	}
+	var groupLogs *shard.GroupLogs
+	if s.GroupLog != groupLogOff {
+		groupLogs = &shard.GroupLogs{Actors: s.groupActors(),
+			Deps: actor.Deps{Log: db, Plain: cassandra.Groups{Store: db}, Hints: db, Slaves: shard.NewHub(log), Metrics: m, Logger: log}}
+	}
+	db.GroupProgress = s.GroupLog == groupLogFull
 	shards := map[shardroute.ShardID]*shard.Shard{}
 	var parts []cluster.Shard
 	for _, id := range s.shards() {
@@ -174,7 +180,9 @@ func serve(ctx context.Context) (err error) {
 			ActorDeps: actor.Deps{
 				Log: db, Plain: db, Hints: db, Devices: deliver.New(connections), Routes: cache,
 				Tasks: tasks, Users: checker, Metrics: m, Logger: log, Acks: acks,
+				Groups: &actor.SharedGroups{Rows: cassandra.Groups{Store: db}, Stays: checker, Hints: db},
 			},
+			Groups: groupLogs,
 			Budget: budget, Hints: db, Peers: peers, Watcher: watcher, SweepEvery: s.SweepEvery,
 			BalanceAfter: s.BalanceAfter, Ready: ready, Metrics: m, Log: log,
 		})
@@ -185,6 +193,18 @@ func serve(ctx context.Context) (err error) {
 	router.Metrics = m
 	fanout := events.FanoutDeps{Logs: router, Members: checker, Calls: s.FanoutCalls, Fixes: userlog.Fixes(s.Fixes),
 		Settler: router, TicksTogether: s.Split.Journal, Metrics: m, Log: log}
+	if groupLogs != nil {
+		fanout.Groups, fanout.SharedGroups = router, s.GroupLog == groupLogFull
+		router.SharedGroups = s.GroupLog == groupLogFull
+		router.GroupLogs = func(group userlog.UserID) (*actor.Registry, bool) {
+			for _, sh := range shards {
+				if logs, ok := sh.Groups(group); ok {
+					return logs, true
+				}
+			}
+			return nil, false
+		}
+	}
 	offsets := events.NewOffsets(producer, log)
 	tasks.Connect(fanout, offsets)
 

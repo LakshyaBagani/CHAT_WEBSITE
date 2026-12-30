@@ -373,6 +373,7 @@ func (w *world) newMaster(epoch int64, warm map[userlog.UserID]*userlog.State) *
 		Log: store{m}, Hints: store{m}, Devices: m, Routes: m, Tasks: events.NewTasks(producer{w}, w.tel), Users: m, Slaves: m.hub,
 		Metrics: w.metrics, Logger: w.log,
 	}), actor.Mastership{
+		Owns:    func(userlog.UserID, int64) bool { return true },
 		Current: func() (int64, bool) { return epoch, !m.over.Load() },
 		Warm: func(u userlog.UserID) *userlog.State {
 			w.mu.Lock()
@@ -587,6 +588,10 @@ func (r redis) about(user, other string) access.UserAcl {
 }
 
 func (r redis) Members(ctx context.Context, group string, _ []string) (access.GroupAcl, error) {
+	return r.AllMembers(ctx, group)
+}
+
+func (r redis) Member(ctx context.Context, group, _ string) (access.GroupAcl, error) {
 	return r.AllMembers(ctx, group)
 }
 

@@ -24,7 +24,7 @@ type settings struct {
 	// JoinTimes tells the apps and the Chat service when each member joined, so that
 	// a new one gets no older message and does not count for its ticks. All servers
 	// of this service must have this version first.
-	JoinTimes bool `env:"GROUP_SEND_JOIN_TIMES" default:"false"`
+	JoinTimes bool `env:"GROUP_SEND_JOIN_TIMES" default:"true"`
 }
 
 // check finds what the type of a variable cannot tell. It lists all problems.

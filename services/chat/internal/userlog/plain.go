@@ -56,6 +56,10 @@ const (
 	WorkIDs Work = "ids"
 	// WorkReal: the entry with this seq is real, and all masters know it.
 	WorkReal Work = "real"
+	// WorkComplete is no seq but a time in ms. Everything that came into the log
+	// until then was confirmed by some device, or is in the row of everybody. Only
+	// with Fixes.ExpiredTicks. It may be too low, never too high.
+	WorkComplete Work = "complete"
 )
 
 func workOf(t *chatv1.TaskRow) Work {
@@ -85,10 +89,12 @@ func taskSeq(key string) int64 {
 // PlainWrite is a change that is saved without a condition.
 type PlainWrite struct {
 	Entries   []*chatv1.LogEntry // new, with their seq
+	Links     []*chatv1.LogEntry // only of a group, see journal.links
 	Tasks     []PlainTask
 	IDs       []IDRow          // of entries that are settled
 	Finished  map[Work]int64   // everything of this kind up to this number is finished
 	Confirmed map[string]int64 // this device has everything up to this seq
+	Groups    map[string]int64 // how far the user is in the logs of his groups; the migration explains the keys
 
 	Burnt            []Gap  // their rows in user_entries go
 	DeleteEntriesTo  int64  // rows of user_entries that no device waits for; 0: none
@@ -111,7 +117,7 @@ type IDRow struct {
 
 // Empty reports whether there is nothing to save.
 func (w PlainWrite) Empty() bool {
-	return len(w.Entries)+len(w.Tasks)+len(w.IDs)+len(w.Finished)+len(w.Confirmed)+len(w.Burnt) == 0 &&
+	return len(w.Entries)+len(w.Links)+len(w.Tasks)+len(w.IDs)+len(w.Finished)+len(w.Confirmed)+len(w.Groups)+len(w.Burnt) == 0 &&
 		w.DeleteEntriesTo == 0 && w.DeleteTasksTo == "" && w.DeleteMessagesTo == 0 && w.DeleteLogTasksTo == ""
 }
 
@@ -124,6 +130,7 @@ type PlainRows struct {
 	Tasks       map[string]*chatv1.TaskRow // by key, finished ones too
 	Finished    map[Work]int64
 	Confirmed   map[string]int64
+	Groups      map[string]int64 // only with Limits.Shared
 }
 
 // LastSeq is the highest seq that was given out, or that must count as such.
@@ -144,6 +151,10 @@ func (s *State) Settled() int64 {
 	}
 	return s.lastSeq
 }
+
+// KnownTo is the highest seq that a device can have when the log was just loaded:
+// what an earlier master has sent is in the log.
+func (s *State) KnownTo() int64 { return max(s.journal.top, s.Settled()) }
 
 // Room is how many ticks can get a number without a batch.
 func (s *State) Room() int { return int(s.LogSeq - s.lastSeq) }

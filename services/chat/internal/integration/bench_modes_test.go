@@ -52,6 +52,11 @@ var modes = map[string]mode{
 	"F": {Name: "journal", Env: journal},
 	"G": {Name: "split tables, repaired, with the calls of the journal", Env: slices.Concat(repaired, []string{"CHAT_FANOUT_CALLS=256"})},
 
+	"S": {Name: "journal, and the group log beside the copies", Env: slices.Concat(journal, []string{"CHAT_GROUP_LOG=shadow"})},
+	"L": {Name: "journal, and the group log instead of the copies", Env: slices.Concat(journal, []string{"CHAT_GROUP_LOG=full"})},
+	"H": {Name: "journal, history kept", Env: slices.Concat(journal, []string{"CHAT_KEEP_HISTORY=true"})},
+	"K": {Name: "journal, group log instead of the copies, history kept", Env: slices.Concat(journal, []string{"CHAT_GROUP_LOG=full", "CHAT_KEEP_HISTORY=true"})},
+
 	// Only for the experiment with the write threads.
 	"P": {Name: "original, 128 write threads", Writes: 128},
 	"Q": {Name: "original, 256 write threads", Writes: 256},
@@ -130,7 +135,7 @@ func buildChat(t *testing.T) string {
 // TestModes needs no servers.
 func TestModes(t *testing.T) {
 	built := buildChat(t)
-	if err := checkModes(t.Context(), "ACcaGPQ", built); err != nil {
+	if err := checkModes(t.Context(), "ACcaGPQSLHK", built); err != nil {
 		t.Error(err)
 	}
 	if err := checkModes(t.Context(), "AX", built); err == nil {
@@ -178,7 +183,7 @@ func (c *cluster) change(t *testing.T, m mode, env []string, binary string) {
 
 func (c *cluster) empty(ctx context.Context, tables ...string) {
 	for _, table := range tables {
-		check(c.t, c.db.Query("TRUNCATE "+keyspace+"."+table).ExecContext(ctx))
+		check(c.t, c.awake(ctx).Query("TRUNCATE "+keyspace+"."+table).ExecContext(ctx))
 	}
 }
 

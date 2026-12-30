@@ -36,6 +36,10 @@ type Batch struct {
 	dropped   int                      // unfinished ones of them
 	needed    bool                     // also if it changes nothing
 	skips     int
+
+	groupNumbers map[string]int64 // see GroupNumbers
+	groupDone    []string         // tasks of groups that end with the batch
+	groupsGone   bool             // see PlanGroupsGone
 }
 
 // NewBatch starts an empty batch on top of the state. now is the time of

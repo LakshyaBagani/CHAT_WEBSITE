@@ -56,6 +56,24 @@ func (o Append) plan(a *Actor, b *userlog.Batch) (any, error) {
 }
 func (o Append) size() int { return proto.Size(o.Entry) }
 
+// AppendToGroup adds a message to the log of a group. Answer: *chatv1.LogPlace, or nil
+// if the message has expired. One of its errors is userlog.ErrOutOfOrder.
+type AppendToGroup struct{ Append }
+
+func (o AppendToGroup) plan(a *Actor, b *userlog.Batch) (any, error) {
+	if _, err := o.Append.plan(a, b); err != nil {
+		return nil, err
+	}
+	return a.state.Place(b, o.Entry.EntryId), nil
+}
+
+// reserve is for a group whose log needs a batch before the next plain write: to set
+// seqs aside, or to settle which entries count. Its messages never go into a batch,
+// because their readers would not find them there.
+type reserve struct{ noEffect }
+
+func (reserve) plan(_ *Actor, b *userlog.Batch) (any, error) { b.Need(); return nil, nil }
+
 // MarkRead passes on what the user has read.
 type MarkRead struct {
 	noEffect
@@ -159,10 +177,11 @@ type Ack struct {
 	noEffect
 	Device userlog.DeviceID
 	Seq    int64
+	Conn   string // on which the device said it
 }
 
 func (o Ack) plan(*Actor, *userlog.Batch) (any, error) { return nil, nil }
-func (o Ack) saved(a *Actor)                           { a.confirmed(o.Device, o.Seq) }
+func (o Ack) saved(a *Actor)                           { a.confirmed(o.Device, o.Seq, o.Conn) }
 
 // Wake makes sure that the user's unfinished tasks are worked on.
 type Wake struct{ noEffect }
@@ -190,7 +209,15 @@ func (o devicesChecked) saved(a *Actor) {
 	}
 }
 
-var _ = []Op{Send{}, Append{}, MarkRead{}, DeleteChat{}, RegisterDevice{}, UserEvent{}, Attach{}, Detach{}, Ack{}, Wake{}, devicesChecked{}}
+// noteExpired saves which messages have expired before any device had them.
+type noteExpired struct{ noEffect }
+
+func (noteExpired) plan(a *Actor, b *userlog.Batch) (any, error) {
+	a.state.PlanExpired(b)
+	return nil, nil
+}
+
+var _ = []Op{Send{}, Append{}, MarkRead{}, DeleteChat{}, RegisterDevice{}, UserEvent{}, Attach{}, Detach{}, Ack{}, Wake{}, devicesChecked{}, noteExpired{}, AppendToGroup{}, reserve{}}
 
 // job is an Op on its way through the inbox.
 type job struct {

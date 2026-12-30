@@ -44,7 +44,9 @@ func (s *State) Finish(key string) {
 	j := &s.journal
 	t := s.tasks[key]
 	if t == nil {
-		j.rounds.finish(key)
+		if !s.finishGroupTask(key) {
+			j.rounds.finish(key)
+		}
 		return
 	}
 	d := doneTask{key: key, work: workOf(t), plain: j.plainTasks[key]}

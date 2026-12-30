@@ -173,9 +173,11 @@ var onlyJournal = slices.Concat([]scenario{
 		list, users := s.people(30, false)
 		group := s.group(append(users, s.asha.user)...)
 		time.Sleep(time.Second)
-		slow := s.masterOf(s.asha).at
+		// With a log for the group, the server of that log is one that everybody needs, like
+		// that of the sender: see J16b.
+		slow, log := s.masterOf(s.asha).at, s.masterOf(&person{user: group}).at
 		for _, p := range list {
-			if at := s.masterOf(p).at; at != slow {
+			if at := s.masterOf(p).at; at != slow && (at != log || !s.setting.groupLog) {
 				slow = at
 				break
 			}
@@ -201,6 +203,32 @@ var onlyJournal = slices.Concat([]scenario{
 		time.Sleep(time.Minute)
 		for _, p := range list {
 			s.wantMessage(p, last, true)
+		}
+	}},
+	{name: "J16b the server with the log of a group answers after five seconds, for three minutes", only: func(at setting) bool { return at.groupLog }, play: func(s *scene) {
+		list, users := s.people(10, false)
+		group := s.group(append(users, s.asha.user)...)
+		for s.masterOf(&person{user: group}).at == s.masterOf(s.asha).at {
+			group = s.group(append(users, s.asha.user)...)
+		}
+		time.Sleep(time.Second)
+		slow := s.masterOf(&person{user: group}).at
+		s.set(func() { s.slowAt[slow.addr] = 5 * time.Second })
+		before := s.counted()
+		var all []*message
+		for range 20 {
+			all = append(all, s.say(s.asha, userlog.Group(group))) // she gets her single ticks
+			time.Sleep(8 * time.Second)
+		}
+		if tries := s.counted()["direct try"] - before["direct try"]; tries == 0 || tries > 60 {
+			s.t.Errorf("%d direct tries in three minutes", tries)
+		}
+		s.set(func() { delete(s.slowAt, slow.addr) })
+		time.Sleep(time.Minute)
+		for _, p := range list {
+			for _, m := range all {
+				s.wantMessage(p, m, true)
+			}
 		}
 	}},
 	{name: "J17 for two minutes nobody can read who is in a group", play: func(s *scene) {

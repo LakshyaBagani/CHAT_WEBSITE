@@ -203,7 +203,7 @@ func (s *server) AckLog(ctx context.Context, r *chatv1.AckLogRequest) (*chatv1.A
 	if r.Seq < 0 {
 		return nil, invalid("seq")
 	}
-	resp, _, err := do(ctx, s, u, cluster.Just(actor.Ack{Device: d, Seq: r.Seq}), r, chatv1.ChatServiceClient.AckLog)
+	resp, _, err := do(ctx, s, u, cluster.Just(actor.Ack{Device: d, Seq: r.Seq, Conn: r.ConnId}), r, chatv1.ChatServiceClient.AckLog)
 	return resp, err
 }
 
