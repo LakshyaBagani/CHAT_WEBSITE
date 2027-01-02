@@ -87,7 +87,7 @@ func TestNamesOfSignalsAndRules(t *testing.T) {
 			t.Errorf("rule %s: stops a run is %v, but its ceiling is %q", r.Name, r.Stop, r.Ceiling)
 		}
 	}
-	if stops != 10 {
+	if stops != 10 { // with bookkeeper_disk
 		t.Errorf("%d rules stop the run", stops)
 	}
 }
@@ -275,7 +275,7 @@ func TestWhatASearchMustKnow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Backlog == nil || *s.Backlog != 1 || s.Oldest == nil || *s.Oldest != 2 || s.Spread == nil || *s.Spread != 3 || s.DiskLeft == nil || *s.DiskLeft != 4 || s.Age < 19 {
+	if s.Backlog == nil || *s.Backlog != 1 || s.Oldest == nil || *s.Oldest != 2 || s.Spread == nil || *s.Spread != 3 || s.Connected == nil || *s.Connected != 4 || s.DiskLeft == nil || *s.DiskLeft != 5 || s.Age < 19 {
 		t.Errorf("%+v", s)
 	}
 	if len(s.Open) != 1 || s.Open[0].Ceiling != search.Safety {

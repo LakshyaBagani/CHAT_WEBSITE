@@ -1,5 +1,5 @@
 // Package simulation runs the whole Chat service in memory: the real handlers,
-// router, actors and event handlers, with fakes for Cassandra, Kafka, Redis and
+// router, actors and event handlers, with fakes for the store, Kafka, Redis and
 // the devices. Everything runs in a bubble with its own time.
 package simulation
 
@@ -25,6 +25,7 @@ import (
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/bkstore"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/events"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
@@ -55,13 +56,35 @@ var (
 // off.
 type setting struct {
 	userlog.Split
+	// history: messages stay in the tables when all devices have them. Only with a journal.
+	history bool
+	// bk: the real store, on ledgers in memory. Without it a store of this test that is
+	// harder to live with: it has no fence, and it can save a part of a plain write.
+	bk    bool
 	acks  bool          // each server has one batcher for the acks of all its users
 	kafka time.Duration // that a confirmation takes; 0: 2 ms
 	off   func(*userlog.Fixes)
+	way   way
+}
+
+// way is how copies and ticks go to the logs, and who says that a master is still the
+// master. A scenario that is about one of the ways is always played in that one.
+type way string
+
+const (
+	byFlags way = ""     // as -relay and -proves say
+	slowWay way = "slow" // through Kafka, and ZooKeeper says it
+	fastWay way = "fast" // through the relay, and a write in BookKeeper proves it
+)
+
+func (s setting) relayed() bool { return s.way == fastWay || s.way == byFlags && *relayed }
+
+func (s setting) proves() bool {
+	return s.bk && (s.way == fastWay || s.way == byFlags && *proves)
 }
 
 func (s setting) fixes() userlog.Fixes {
-	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: !s.Journal, ConfirmSkips: true}
+	f := userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, BlockedTicks: true, ExpiredTicks: true, ConfirmSkips: true}
 	if s.off != nil {
 		s.off(&f)
 	}
@@ -71,7 +94,7 @@ func (s setting) fixes() userlog.Fixes {
 // configOf returns the settings of the actors on a server with these switches.
 func configOf(s setting) actor.Config {
 	return actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond,
-		Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes()}}
+		Limits: userlog.Limits{MaxTasks: 1000, PushWait: 5 * time.Second, Split: s.Split, Fixes: s.fixes(), KeepHistory: s.history}}
 }
 
 const shardCount = 6
@@ -81,6 +104,9 @@ type world struct {
 	t       testing.TB
 	setting setting // the switches of all servers
 	store   *storetest.Memory
+	look    tables // to see what is saved
+	ledgers bkstore.Ledgers
+	relays  []*events.Relay // of all masters there have been
 	ring    *shardroute.Ring
 	api     chatv1.ChatServiceClient
 	servers []*server
@@ -106,10 +132,14 @@ type world struct {
 	rnd      *rand.Rand               // for delays and failures
 	points   map[string]func(*master) // called once when something gets there
 	blocked  map[[2]string]bool       // the first one has blocked the second one
-	holdBack string                   // records of this topic wait in held
+	holdBack string                   // records of this topic wait in held, and calls of the relay in onHold
 	held     []*kgo.Record
-	dropped  map[*kgo.Record]bool // Kafka has confirmed these, and lost them
-	loseNext map[string]int       // so many of a topic will be lost
+	onHold   []chan struct{}                   // each is closed when its call can go on
+	given    map[string][][]*chatv1.AppendItem // by the relays, by the topic that would have it otherwise
+	gathered map[string]bool                   // entries with the ticks of several others
+	full     chan struct{}                     // what fills the relays ends when it is closed
+	dropped  map[*kgo.Record]bool              // Kafka has confirmed these, and lost them
+	loseNext map[string]int                    // so many of a topic will be lost
 	lose     func(*device, []*chatv1.LogEntry) bool
 	past     []lists       // the lists of blocks and members as they were
 	staleBy  time.Duration // an answer about them can be as old as this
@@ -133,7 +163,8 @@ type world struct {
 	devices  map[string]*device
 	conns    map[string]*device
 	groups   map[string][]string
-	copies   map[userlog.UserID]*userlog.State // of the slaves
+	stays    map[string]map[string][]membership // when somebody was in a group, by group and user
+	copies   map[userlog.UserID]*userlog.State  // of the slaves
 	savedBy  map[got]time.Time
 	readBy   map[got]bool
 	sent     map[string]*message
@@ -191,10 +222,11 @@ func newWorld(t testing.TB, seed uint64, s setting, rare int) *world {
 		ids: rand.New(rand.NewPCG(seed, 1)), rnd: rand.New(rand.NewPCG(seed, 2)), n: counts{},
 		points: map[string]func(*master){}, blocked: map[[2]string]bool{},
 		owned: map[userlog.UserID]int64{}, epochs: map[shardroute.ShardID]int64{}, masters: map[shardroute.ShardID]*master{}, old: map[shardroute.ShardID]*master{},
-		devices: map[string]*device{}, conns: map[string]*device{}, groups: map[string][]string{},
+		devices: map[string]*device{}, conns: map[string]*device{}, groups: map[string][]string{}, stays: map[string]map[string][]membership{},
 		copies: map[userlog.UserID]*userlog.State{}, savedBy: map[got]time.Time{}, readBy: map[got]bool{},
 		sent: map[string]*message{}, order: map[tick][]*message{},
 		dropped: map[*kgo.Record]bool{}, loseNext: map[string]int{}, versions: map[string]int64{}, logSeq: map[userlog.UserID]int64{}, suspects: map[string]bool{},
+		given: map[string][][]*chatv1.AppendItem{}, gathered: map[string]bool{},
 		used: map[userlog.UserID]map[int64]use{}, stuck: map[string]time.Time{}, slowAt: map[string]time.Duration{},
 	}
 	if s.kafka > 0 {
@@ -208,6 +240,11 @@ func newWorld(t testing.TB, seed uint64, s setting, rare int) *world {
 		w.wg.Go(w.sweeps)
 	}
 	w.store.Around = w.database
+	w.look = w.store
+	if s.bk {
+		w.ledgers = bkstore.NewFake(seed, 4*time.Millisecond, w.ledgerFails)
+		w.look = ranges{w}
+	}
 	if s.Journal {
 		w.store.Applied = w.applied
 		w.store.Between = w.amidLoad
@@ -244,6 +281,9 @@ func (w *world) fanout(l events.Logs) events.FanoutDeps {
 func (w *world) end() {
 	w.stop()
 	w.wg.Wait()
+	for _, r := range w.relays {
+		r.Close()
+	}
 	for _, s := range w.servers {
 		s.router.Close()
 	}
@@ -251,7 +291,7 @@ func (w *world) end() {
 	masters := slices.Clone(w.all)
 	w.mu.Unlock()
 	for _, m := range masters {
-		m.registry.Close()
+		m.close()
 	}
 	w.calls.Wait()
 	w.tellStory()
@@ -263,6 +303,8 @@ type master struct {
 	at       *server
 	epoch    int64
 	registry *actor.Registry
+	db       database
+	relay    *events.Relay // nil: Kafka gets everything
 
 	// guarded by w.mu
 	dead   bool          // crashed: no call has an effect any more
@@ -270,10 +312,21 @@ type master struct {
 	paused chan struct{} // closed when it goes on; nil: it runs
 }
 
+// close ends all actors of the term.
+func (m *master) close() {
+	m.registry.Close()
+	if r, ok := m.db.(bookkeeper); ok {
+		r.Close()
+	}
+}
+
 var errDead = errors.New("the process is gone")
 
 func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *master {
-	m := &master{w: w, epoch: epoch, at: at}
+	m := &master{w: w, epoch: epoch, at: at, db: w.store}
+	if w.setting.bk {
+		m.db = m.rangeFor(id)
+	}
 	// ZooKeeper knows who took the last number, whatever this server thinks.
 	look := func() error {
 		w.mu.Lock()
@@ -310,10 +363,14 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *maste
 	}
 	tasks := events.NewTasks(&producer{w: w, m: m}, tel())
 	tasks.Connect(w.fanout(at.router), at.offsets)
-	m.registry = actor.NewRegistry(configOf(w.setting), actor.Deps{
-		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: sender{tasks, m}, Users: m, Slaves: m,
-		Metrics: w.metrics, Logger: discard, Acks: at.acks,
-	}, actor.Mastership{
+	if w.setting.relayed() {
+		deps := w.fanout(relayLogs{at.router, m})
+		deps.Members = relayMembers{w}
+		m.relay = events.NewRelay(deps, tel())
+		tasks.Use(m.relay)
+		w.set(func() { w.relays = append(w.relays, m.relay) })
+	}
+	term := actor.Mastership{
 		Current: func() (int64, bool) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
@@ -322,7 +379,12 @@ func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *maste
 		Warm:    func(u userlog.UserID) *userlog.State { return w.warm(u) },
 		Confirm: confirm,
 		Owns:    func(userlog.UserID, int64) bool { return true }, // the ring never changes
-	}, actor.NewBudget(1<<30, w.metrics))
+	}
+	m.registry = actor.NewRegistry(configOf(w.setting), actor.Deps{
+		Log: m, Plain: m, Hints: m, Devices: m, Routes: m, Tasks: sender{tasks, m}, Users: m, Slaves: m,
+		Metrics: w.metrics, Logger: discard, Acks: at.acks,
+		Proves: w.setting.proves(),
+	}, term, actor.NewBudget(1<<30, w.metrics))
 	w.mu.Lock()
 	w.all = append(w.all, m)
 	w.mu.Unlock()
@@ -366,8 +428,8 @@ func outsideErr(m *master, call func() error) error {
 	return err
 }
 
-// Cassandra. A claim is one SERIAL read, and a conditional write if the owner is
-// new or numbers are set aside. A load of the log is three reads, one of the plain
+// The store. In the counts a claim is one read, and a conditional write if the owner
+// is new or numbers are set aside. A load of the log is three reads, one of the plain
 // tables four, and with the journal five.
 
 func (m *master) Claim(ctx context.Context, u userlog.UserID, epoch int64, o actor.ClaimOptions) (userlog.Claimed, error) {
@@ -379,12 +441,12 @@ func (m *master) Claim(ctx context.Context, u userlog.UserID, epoch int64, o act
 		m.w.owned[u] = max(m.w.owned[u], epoch)
 	}
 	m.w.mu.Unlock()
-	return through(m, u.String(), []string{pointClaim}, func() (userlog.Claimed, error) { return m.w.store.Claim(ctx, u, epoch, o) })
+	return through(m, u.String(), []string{pointClaim}, func() (userlog.Claimed, error) { return m.db.Claim(ctx, u, epoch, o) })
 }
 
 func (m *master) Load(ctx context.Context, u userlog.UserID) (userlog.Loaded, error) {
 	m.w.add("read", 3)
-	return through(m, u.String(), []string{pointLoad}, func() (userlog.Loaded, error) { return m.w.store.Load(ctx, u) })
+	return through(m, u.String(), []string{pointLoad}, func() (userlog.Loaded, error) { return m.db.Load(ctx, u) })
 }
 
 func (m *master) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.PlainRows, error) {
@@ -392,27 +454,27 @@ func (m *master) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.Plain
 	if m.w.setting.Journal {
 		m.w.add("read", 1)
 	}
-	return through(m, u.String(), []string{pointLoad}, func() (userlog.PlainRows, error) { return m.w.store.LoadPlain(ctx, u) })
+	return through(m, u.String(), []string{pointLoad}, func() (userlog.PlainRows, error) { return m.db.LoadPlain(ctx, u) })
 }
 
 func (m *master) Row(ctx context.Context, u userlog.UserID, k userlog.RowKey) (proto.Message, error) {
 	m.w.add("read", 1)
-	return outside(m, func() (proto.Message, error) { return m.w.store.Row(ctx, u, k) })
+	return outside(m, func() (proto.Message, error) { return m.db.Row(ctx, u, k) })
 }
 
 func (m *master) Messages(ctx context.Context, u userlog.UserID, a, b int64, limit int) ([]*chatv1.LogEntry, error) {
 	m.w.add("read", 1)
-	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.w.store.Messages(ctx, u, a, b, limit) })
+	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.db.Messages(ctx, u, a, b, limit) })
 }
 
 func (m *master) Entries(ctx context.Context, u userlog.UserID, a, b int64, limit int) ([]*chatv1.LogEntry, error) {
 	m.w.add("read", 1)
-	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.w.store.Entries(ctx, u, a, b, limit) })
+	return outside(m, func() ([]*chatv1.LogEntry, error) { return m.db.Entries(ctx, u, a, b, limit) })
 }
 
 func (m *master) IDs(ctx context.Context, u userlog.UserID, ids []string) (map[string]*chatv1.IdRow, error) {
 	m.w.add("read", 2)
-	return outside(m, func() (map[string]*chatv1.IdRow, error) { return m.w.store.IDs(ctx, u, ids) })
+	return outside(m, func() (map[string]*chatv1.IdRow, error) { return m.db.IDs(ctx, u, ids) })
 }
 
 func (m *master) Write(ctx context.Context, u userlog.UserID, epoch int64, b *userlog.Batch) error {
@@ -423,11 +485,11 @@ func (m *master) Write(ctx context.Context, u userlog.UserID, epoch int64, b *us
 	m.w.add("conditional", 1)
 	m.w.add("rows, conditional", rows)
 	return throughErr(m, u.String(), pointsOf(b, m.w.refills(u, b)), func() error {
-		err := m.w.store.Write(ctx, u, epoch, b)
+		err := m.db.Write(ctx, u, epoch, b)
 		if err == nil {
 			m.w.set(func() { m.w.logSeq[u] = b.Static.LogSeq })
 		}
-		if err == nil && b.AddsTasks() && m.w.store.Hints(u) == 0 {
+		if err == nil && b.AddsTasks() && m.w.look.Hints(u) == 0 {
 			// After a crash no sweep would find the user.
 			m.w.t.Errorf("work is left for %s, and no hint says so", u)
 		}
@@ -467,6 +529,9 @@ func (m *master) WritePlain(ctx context.Context, u userlog.UserID, w userlog.Pla
 		m.w.numbered(u, w)
 	}
 	names := pointsOfPlain(w, m.w.setting.Journal)
+	if m.w.hasGathered(w) {
+		names = append(names, pointGathered)
+	}
 	m.w.add("ordinary, "+names[0], 1)
 	return throughErr(m, u.String(), names, func() error {
 		m.w.mu.Lock()
@@ -476,28 +541,28 @@ func (m *master) WritePlain(ctx context.Context, u userlog.UserID, w userlog.Pla
 		if m.w.scatters() {
 			return m.w.scatter(u, w)
 		}
-		return m.w.store.WritePlain(ctx, u, w)
+		return m.db.WritePlain(ctx, u, w)
 	})
 }
 
 func (m *master) DropPlain(ctx context.Context, u userlog.UserID) error {
 	m.w.add("ordinary", 1)
-	return outsideErr(m, func() error { return m.w.store.DropPlain(ctx, u) })
+	return outsideErr(m, func() error { return m.db.DropPlain(ctx, u) })
 }
 
 func (m *master) PutHint(ctx context.Context, u userlog.UserID, epoch int64) error {
 	m.w.add("ordinary", 1)
 	m.w.add("ordinary, hints", 1)
-	return throughErr(m, u.String(), []string{pointHint}, func() error { return m.w.store.PutHint(ctx, u, epoch) })
+	return throughErr(m, u.String(), []string{pointHint}, func() error { return m.db.PutHint(ctx, u, epoch) })
 }
 
 func (m *master) DeleteHints(ctx context.Context, u userlog.UserID, epoch int64) error {
 	m.w.add("ordinary", 1)
 	m.w.add("ordinary, hints", 1)
-	return throughErr(m, u.String(), []string{"end of the hint"}, func() error { return m.w.store.DeleteHints(ctx, u, epoch) })
+	return throughErr(m, u.String(), []string{"end of the hint"}, func() error { return m.db.DeleteHints(ctx, u, epoch) })
 }
 
-// database gives each call to Cassandra its time, and perhaps a failure.
+// database gives each call to the store its time, and perhaps a failure.
 func (w *world) database(operation string, do func() error) error {
 	switch operation {
 	case "claim", "write":
@@ -516,7 +581,7 @@ func (w *world) database(operation string, do func() error) error {
 	}
 	// The result of a read goes to the caller, so it cannot come later.
 	canBeLate := slices.Contains([]string{"claim", "write", "write_plain", "drop_plain", "put_hint", "delete_hints"}, operation)
-	return w.faults.carry("cassandra", canBeLate, do)
+	return w.faults.carry("store", canBeLate, do)
 }
 
 // Slaves.

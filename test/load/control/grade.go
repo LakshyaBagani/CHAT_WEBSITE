@@ -78,7 +78,7 @@ func (r *run) grade(s step) grade {
 	windows := r.between(time.Duration(first)*stats.Width, time.Duration(last)*stats.Width)
 	switch {
 	case len(windows) > 0:
-		g.Checks = gate.Judge(windows, r.want(windows), r.Limits)
+		g.Checks, g.Minutes = r.hold(s, windows, r.want(windows))
 		g.settle(windows)
 	case g.health == "" && g.ceiling == search.Money:
 		g.health = search.Invalid
@@ -89,6 +89,10 @@ func (r *run) grade(s step) grade {
 	case g.health == "":
 		g.health, g.ceiling, g.Why = search.Invalid, search.Tool, "there are no numbers of it"
 	}
+	r.mu.Lock()
+	unbroken := r.unbroken(s)
+	r.mu.Unlock()
+	g.weighStrike(unbroken)
 	if i := slices.IndexFunc(marks, func(m mark) bool { return m.ceiling == search.Setting }); i >= 0 && g.ceiling == search.Goal && g.health == search.Missed {
 		g.ceiling, g.Why = search.Setting, marks[i].why+": "+g.Why
 	}
@@ -193,4 +197,10 @@ func (r *run) burst(s step, windows []stats.Window) gate.Burst {
 	r.mu.Unlock()
 	waiting = slices.DeleteFunc(waiting, func(w gate.Waiting) bool { return w.At > calm })
 	return gate.NewBurst(windows, r.between(end, calm), waiting, s.Stage.Sent(s.Before, s.until.Sub(s.Start)), begin, end, r.Limits)
+}
+
+// FullMinutes is how many whole minutes of a hold are judged at least. Its first and last
+// windows are seldom whole.
+func FullMinutes(s plan.Stage) int {
+	return int(max(s.Hold-stats.Width+1, 0) / time.Minute)
 }

@@ -16,8 +16,8 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
 
-// cells is one user's part of a table that is written without a condition. As in
-// Cassandra, the order in which writes arrive means nothing. Of two writes of a
+// cells is one user's part of a table that is written without a condition. The
+// order in which writes arrive means nothing. Of two writes of a
 // value the one with the higher timestamp stays, and a delete hides all values
 // whose timestamp is not higher than its own, even if they come later.
 type cells[K cmp.Ordered] struct {
@@ -58,7 +58,7 @@ func (t *cells[K]) put(key K, c cell) {
 	}
 }
 
-// wins follows Cells.reconcile of Cassandra 5.0 for two values.
+// wins says which of two values stays.
 func wins(a, b cell) bool {
 	switch {
 	case a.at != b.at:
@@ -120,8 +120,8 @@ func (c cell) entry() (*chatv1.LogEntry, error) {
 	return e, proto.Unmarshal(c.value, e)
 }
 
-// LoadPlain implements actor.PlainStore. As in Cassandra, the entries are read
-// after the numbers.
+// LoadPlain implements actor.PlainStore. The entries are read after the
+// numbers, as in a store where that is two reads.
 func (m *Memory) LoadPlain(_ context.Context, u userlog.UserID) (rows userlog.PlainRows, err error) {
 	err = m.call("load_plain", func(now time.Time) (err error) {
 		rows, err = m.loadNumbers(u, now)

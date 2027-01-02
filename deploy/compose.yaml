@@ -111,51 +111,69 @@ services:
       timeout: 3s
       retries: 12
 
-  cassandra:
-    <<: *defaults
-    image: cassandra:5.0.9
-    # By default Cassandra confirms a write up to 10 seconds before it is on the
-    # disk. With one copy, a crash would then lose confirmed messages. "batch"
-    # confirms after the disk has it; writes that wait together share one flush.
-    entrypoint:
-      - bash
-      - -ec
-      - |
-        sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' /etc/cassandra/cassandra.yaml
-        grep -qx 'commitlog_sync: batch' /etc/cassandra/cassandra.yaml
-        # Also show slow reads on stdout. Only once: a restart keeps the file.
-        grep -q SLOW_READS /etc/cassandra/logback.xml || sed -i '/<\/root>/r /slow-reads.xml' /etc/cassandra/logback.xml
-        grep -q SLOW_READS /etc/cassandra/logback.xml
-        exec docker-entrypoint.sh cassandra -f
-    environment:
-      CASSANDRA_CLUSTER_NAME: chatapp
-      MAX_HEAP_SIZE: 768M
-      HEAP_NEWSIZE: 192M
-    ports:
-      - 127.0.0.1:19042:9042
-    volumes:
-      - cassandra:/var/lib/cassandra
-      - ./cassandra/slow-reads.xml:/slow-reads.xml:ro
-    mem_limit: 2g
+  # BookKeeper keeps the messages. Every entry has a copy on 3 of the 4 bookies, and 2
+  # of them must have it on their disks before the sender hears that it is saved.
+  # "make up" builds the image: the bridge is a Java program of services/chat.
+  bookkeeper-init:
+    <<: *init
+    image: chatapp/bookkeeper
+    build: &bookkeeper { context: .., dockerfile: deploy/image/bookkeeper.Dockerfile }
+    command: [init]
+    mem_limit: 256m
+    depends_on:
+      zookeeper: { condition: service_healthy }
+
+  bookie-1: &bookie
+    <<: *defaults # a bookie that was paused for longer than its session in ZooKeeper ends itself
+    image: chatapp/bookkeeper
+    build: *bookkeeper
+    hostname: bookie-1 # the cluster knows a bookie by this name
+    command: [bookie]
+    environment: { PACK_EVERY: "3300" } # seconds, and no two bookies the same: see bookkeeper/bookie.conf
+    volumes: [bookie-1-journal:/journal, bookie-1-ledgers:/ledgers]
+    mem_limit: 768m
     stop_grace_period: 60s
-    healthcheck:
-      # The CQL port opens last. cqlsh would start Python at every check.
-      test: [CMD, bash, -c, 'exec 3<>/dev/tcp/127.0.0.1/9042']
+    healthcheck: &port
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/3181"]
       interval: 5s
       timeout: 3s
-      retries: 12
-      start_period: 180s
-
-  cassandra-init:
-    <<: *init
-    image: cassandra:5.0.9
-    entrypoint: [cqlsh, cassandra, --request-timeout=30, -f, /keyspace.cql]
-    volumes:
-      - ./cassandra/keyspace.cql:/keyspace.cql:ro
-    tmpfs: [/var/lib/cassandra]
-    mem_limit: 128m
+      retries: 24
     depends_on:
-      cassandra: { condition: service_healthy }
+      bookkeeper-init: { condition: service_completed_successfully }
+  bookie-2:
+    <<: *bookie
+    hostname: bookie-2
+    environment: { PACK_EVERY: "3600" }
+    volumes: [bookie-2-journal:/journal, bookie-2-ledgers:/ledgers]
+  bookie-3:
+    <<: *bookie
+    hostname: bookie-3
+    environment: { PACK_EVERY: "3900" }
+    volumes: [bookie-3-journal:/journal, bookie-3-ledgers:/ledgers]
+  bookie-4:
+    <<: *bookie
+    hostname: bookie-4
+    environment: { PACK_EVERY: "4200" }
+    volumes: [bookie-4-journal:/journal, bookie-4-ledgers:/ledgers]
+
+  # The way from each Chat server to the bookies. It keeps nothing itself.
+  bridge-1: &bridge
+    <<: *defaults
+    image: chatapp/bookkeeper
+    build: *bookkeeper
+    command: [bridge]
+    environment: { HEAP: 192m, DIRECT: 96m, BRIDGE_WORKERS: "1", BRIDGE_IO_THREADS: "1" }
+    mem_limit: 448m
+    healthcheck:
+      <<: *port
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9500"]
+    depends_on:
+      bookie-1: { condition: service_healthy }
+      bookie-2: { condition: service_healthy }
+      bookie-3: { condition: service_healthy }
+      bookie-4: { condition: service_healthy }
+  bridge-2: *bridge
+  bridge-3: *bridge
 
   kafka:
     <<: *defaults
@@ -217,8 +235,8 @@ services:
     ports:
       - 127.0.0.1:12181:2181
     volumes:
-      # Keep these together with Cassandra's volume: the counter for master
-      # numbers must never fall behind the numbers in user_log.
+      # Keep these together with the volumes of the bookies: ZooKeeper has the list
+      # of ledgers, and without it nobody finds the messages.
       - zookeeper-data:/data
       - zookeeper-log:/datalog
     tmpfs: [/logs]
@@ -422,7 +440,14 @@ services:
 
 volumes:
   postgres:
-  cassandra:
+  bookie-1-journal:
+  bookie-1-ledgers:
+  bookie-2-journal:
+  bookie-2-ledgers:
+  bookie-3-journal:
+  bookie-3-ledgers:
+  bookie-4-journal:
+  bookie-4-ledgers:
   kafka:
   zookeeper-data:
   zookeeper-log:

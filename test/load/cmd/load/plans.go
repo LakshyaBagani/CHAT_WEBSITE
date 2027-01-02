@@ -25,7 +25,19 @@ func planFlags(f *flag.FlagSet, profile *string, o *plan.Options) {
 	f.BoolVar(&o.Reconnect, "reconnect", o.Reconnect, "core and climb: 10,000 phones lose their connection at once")
 	f.BoolVar(&o.Pause, "pause", o.Pause, "core and climb: a Chat master is paused; needs -pause-command")
 	f.BoolVar(&o.Break, "break", o.Break, "sudden random waves that grow until something fails")
+	f.BoolVar(&o.Faults, "faults", o.Faults, "plans with a fixed crowd: at the end, break one thing after the other")
 	f.IntVar(&o.Seed, "seed", o.Seed, "of the waves; the same seed gives the same waves")
+	f.StringVar(&o.Steps, "steps", o.Steps, plan.P0+": the JSON `file` with its stages; default: what "+stepsSetting+" says")
+}
+
+// stepsSetting is the setting with the file of p0, for scripts that start many runs.
+const stepsSetting = "LOAD_STEPS"
+
+// findSteps looks for the file of a plan that has its stages in one.
+func findSteps(profile string, o *plan.Options) {
+	if profile == plan.P0 && o.Steps == "" {
+		o.Steps = os.Getenv(stepsSetting)
+	}
 }
 
 // noticed is how long a run takes to end a stage that goes wrong: two bad minutes,
@@ -53,9 +65,9 @@ func dryRun(_ context.Context, args []string) error {
 		planFlags(f, &profile, &o)
 		f.IntVar(&chats, "workers", chats, "workers that write")
 		f.IntVar(&medias, "media-workers", medias, "workers that call")
-		f.Float64Var(&backend.Sends, "if-sends", 0, "axes250 and axes_small: show the way of the run if the backend can take only so many messages a second")
+		f.Float64Var(&backend.Sends, "if-sends", 0, "a plan that looks for limits: show the way of the run if the backend can take only so many messages a second")
 		f.IntVar(&backend.Users, "if-users", 0, "the same for connected users")
-		f.DurationVar(&extra, "extra", extra, "how much longer than the plan the load may last, for small steps, repairs and long holds; negative: in proportion, 2h for axes250")
+		f.DurationVar(&extra, "extra", extra, "how much longer than the plan the load may last, for small steps, repairs and long holds; negative: what is usual for the plan")
 		f.DurationVar(&broken, "repair-at", 0, "show the way of the run if a program ends at this `time` and is started again")
 		f.StringVar(&file, "json", "", "also write the stages with their times into this `file`")
 	})
@@ -68,6 +80,7 @@ func dryRun(_ context.Context, args []string) error {
 	if broken < 0 || broken != broken.Truncate(time.Second) || extra > 0 && extra != extra.Truncate(time.Second) {
 		return errors.New("-repair-at and -extra are whole seconds, and -repair-at cannot be negative")
 	}
+	findSteps(profile, &o)
 	t, err := plan.New(profile, o)
 	if err != nil {
 		return err
@@ -189,6 +202,9 @@ func findings(to io.Writer, w search.Way) {
 			continue
 		}
 		fmt.Fprintf(to, "  %s, ended by: %s\n", a.Phase, a.Ceiling)
+		if a.Class != "" {
+			fmt.Fprintf(to, "    result: %s\n", a.Class)
+		}
 		if a.Label != "" {
 			fmt.Fprintf(to, "    %s\n", a.Label)
 		}

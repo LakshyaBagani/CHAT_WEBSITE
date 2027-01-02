@@ -30,9 +30,10 @@ const (
 
 // Shared by all tests of a run; set in TestMain.
 var (
-	backend *app.Client
-	pushes  *stack.Pushes
-	docker  *stack.Docker
+	backend  *app.Client   // the first of all
+	backends []*app.Client // one for each gateway
+	pushes   *stack.Pushes
+	docker   *stack.Docker
 )
 
 func TestMain(m *testing.M) { os.Exit(run(m)) }
@@ -43,7 +44,10 @@ func run(m *testing.M) int {
 	// come back only after an hour.
 	nextNumber.Store(time.Now().Unix() * 140)
 	ctx, cancel := context.WithCancel(context.Background())
-	backend = app.NewClient(stack.Gateway, stack.Origin)
+	for _, gateway := range stack.Gateways {
+		backends = append(backends, app.NewClient(gateway, stack.Origin))
+	}
+	backend = backends[0]
 	pushes = stack.NewPushes()
 	docker = &stack.Docker{}
 	if _, err := backend.Do(ctx, app.Request{Method: "GET", Path: "/v1/me"}, nil); !refused(err, http.StatusUnauthorized) {
@@ -148,7 +152,10 @@ func newNumber() app.Number {
 func newPerson(t testing.TB) *person {
 	t.Helper()
 	ctx := within(t, slow)
-	p := &person{number: newNumber(), install: app.Install{Client: backend, Codes: stack.Code, InstallID: uuid.NewString()}}
+	// People who sign up one after the other are on different servers, if there are several.
+	number := newNumber()
+	server := backends[nextNumber.Load()%int64(len(backends))]
+	p := &person{number: number, install: app.Install{Client: server, Codes: stack.Code, InstallID: uuid.NewString()}}
 	login, err := p.install.LogIn(ctx, p.number, false)
 	check(t, err)
 	p.Device = login.Device

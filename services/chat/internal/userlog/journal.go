@@ -25,11 +25,12 @@ import (
 //     the write of that number began.
 
 const (
-	maxDueRows   = 200         // id rows, and gaps, in one plain write
-	idsBehind    = 100         // so far WorkIDs may stay behind; a load must read what is above it
-	maxOldGaps   = 256         // deleted gaps that are remembered
-	clockError   = time.Minute // between two servers
-	maxOpenBytes = 4 << 20     // copies and ticks that not all logs have yet
+	maxDueRows   = 200           // id rows, and gaps, in one plain write
+	idsBehind    = 100           // so far WorkIDs may stay behind; a load must read what is above it
+	maxOldGaps   = 256           // deleted gaps that are remembered
+	clockError   = time.Minute   // between two servers
+	maxOpenBytes = 4 << 20       // copies and ticks that not all logs have yet
+	completeStep = 6 * time.Hour // so much older WorkComplete may be than what is known
 )
 
 // journal is the part of a State that only Split.Journal uses.
@@ -54,12 +55,14 @@ type journal struct {
 	since  time.Time // all ids that came later are in memory
 
 	proven      int64 // see Prove
-	messageLeft int64 // up to here user_log can have messages that tail does not have
+	messageLeft int64 // up to here there can be rows of messages that tail does not have
+	complete    int64 // WorkComplete, once everything up to completeSeq is confirmed
+	completeSeq int64
 	toldDeleted int64 // the slaves know that the messages up to here are gone
 
-	plainTasks map[string]bool // unfinished tasks that are in plain_tasks, not in user_log
+	plainTasks map[string]bool // unfinished tasks that a plain write has saved, not a batch
 	done       []doneTask      // finished, but their rows are not deleted yet; by key
-	untold     map[string]bool // finished tasks of user_log that the slaves still have
+	untold     map[string]bool // finished tasks of batches that the slaves still have
 	burntTask  string          // the last key of a plain write that failed; its rows go
 	open       openWork        // without the ticks of rounds
 }
@@ -154,6 +157,22 @@ func (s *State) addFacts(w *PlainWrite, acks Acks) {
 	for work, seq := range s.doneNumbers() {
 		w.finish(work, seq)
 	}
+	s.addComplete(w)
+}
+
+// addComplete adds WorkComplete if it is true once w is saved. While a user is busy
+// that happens rarely; his last write, which has no entries, always brings it.
+func (s *State) addComplete(w *PlainWrite) {
+	j, confirmed := &s.journal, s.deliveredTo()
+	for _, seq := range w.Confirmed {
+		confirmed = max(confirmed, seq)
+	}
+	newer := j.complete - s.completeUntil()
+	if newer >= completeStep.Milliseconds() || newer > 0 && len(w.Entries)+len(w.Confirmed) == 0 {
+		if j.completeSeq <= confirmed {
+			w.finish(WorkComplete, j.complete)
+		}
+	}
 }
 
 // addIDs adds the id rows that are due and, if deletes are allowed, the gaps. The
@@ -228,6 +247,12 @@ func (s *State) FactsSaved(w PlainWrite) {
 		}
 	}
 	s.finishPushes(func(p *chatv1.PushTask) bool { return p.Seq > 0 && p.Seq <= phoneHas })
+	if s.limits.KeepHistory { // it stays only in the tables
+		if to := s.everybodyHas(); to > s.tailFrom {
+			n, _ := s.find(to + 1)
+			s.dropTail(n, to)
+		}
+	}
 }
 
 // Settle notes that the entries and tasks of a plain write count: after FactsSaved,
@@ -303,9 +328,17 @@ func (s *State) WantsProof() bool {
 	return to > s.journal.proven && (s.hasRows(to, true) || s.hasRows(to, false))
 }
 
-// needless is the seq up to which nobody needs the entries, as far as it is saved.
-// Above clean a load needs them to tell which rows are real.
+// needless is the seq up to which the entries can be deleted.
 func (s *State) needless() int64 {
+	if s.limits.KeepHistory {
+		return 0 // they expire
+	}
+	return s.everybodyHas()
+}
+
+// everybodyHas is the seq up to which nobody waits for the entries, as far as it is
+// saved. Above clean a load needs them to tell which rows are real.
+func (s *State) everybodyHas() int64 {
 	lowest, ok := s.lowestConfirmed(nil)
 	if !ok || s.Deleted {
 		return 0 // without a device the messages wait for the next one
@@ -351,19 +384,13 @@ func (s *State) id(id string) (row *chatv1.IdRow, known bool) {
 	if row = s.journal.due[id]; row != nil {
 		return row, true
 	}
-	body, known := s.ids.get(id)
-	row, _ = body.(*chatv1.IdRow)
-	return row, known
+	return s.ids.get(id)
 }
 
 // putID notes the record of an id, or with nil that there is none. at is when it came,
 // or zero if it was read. If another id is forgotten for it, that counts for isNew.
 func (s *State) putID(id string, row *chatv1.IdRow, at time.Time) {
-	var body proto.Message
-	if row != nil {
-		body = row
-	}
-	if dropped, ok := s.ids.putAt(id, body, at); ok && dropped.After(s.journal.since) {
+	if dropped, ok := s.ids.put(id, row, at); ok && dropped.After(s.journal.since) {
 		s.journal.since = dropped
 	}
 }
@@ -418,8 +445,8 @@ func (s *State) RememberIDs(ids []string, found map[string]*chatv1.IdRow) {
 // device but the one that sent it.
 func (s *State) ownForNobody(devices map[string]*chatv1.DeviceRow, entry *chatv1.LogEntry) bool {
 	m := entry.GetMessage()
-	if m == nil || m.SenderId != s.owner.String() {
-		return false
+	if m == nil || m.SenderId != s.owner.String() || s.limits.KeepHistory {
+		return false // or it is kept for a phone that he gets later
 	}
 	for id, d := range devices {
 		if id != m.SenderDeviceId && d.State != removed {
@@ -445,7 +472,7 @@ func (s *State) PlanAfter(b *Batch, entry *chatv1.LogEntry, after string, trace 
 	return s.PlanAppend(b, entry, trace)
 }
 
-// MissingRows returns the range (after, upTo] of user_log that AddJournal needs but
+// MissingRows returns the range (after, upTo] of messages that AddJournal needs but
 // that is not in memory: Judge must see all rows above the saved number of ids. A row
 // of a failed write can be on one replica only, so that this load does not find it, but
 // a later one does. Only the entries above it show that its seq is in a gap. Nothing is
@@ -472,7 +499,7 @@ func (s *State) AddJournal(rows PlainRows, lastSeq int64, missing []*chatv1.LogE
 
 	idsTo := s.finishedTo[WorkIDs]
 	stray := s.judge(rows.Entries, missing, idsTo)
-	for _, it := range s.tail { // these are from user_log
+	for _, it := range s.tail { // these are rows of messages
 		j.batchTop = max(j.batchTop, it.entry.Seq)
 	}
 	for _, e := range missing {
@@ -549,7 +576,7 @@ func (s *State) judge(plain []Message, missing []*chatv1.LogEntry, idsTo int64) 
 	return stray
 }
 
-// addRows puts the real rows of user_entries beside the messages.
+// addRows puts the rows of plain entries beside the messages.
 func (s *State) addRows(rows PlainRows, stray map[int64]bool, idsTo int64, now time.Time) {
 	from := max(s.tailFrom, rows.EntriesFrom)
 	s.deletedTo, s.ticksDeleted, s.ticksLeft, s.open = 0, 0, rows.EntriesFrom, 0

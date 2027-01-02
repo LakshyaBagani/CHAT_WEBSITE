@@ -35,6 +35,7 @@ type entry struct {
 	Loaded *loaded   `json:"loaded,omitempty"`
 	Done   *done     `json:"done,omitempty"`
 	Known  *known    `json:"known,omitempty"`
+	Struck *strike   `json:"struck,omitempty"`
 }
 
 // began: a controller takes the run.
@@ -90,9 +91,10 @@ type marked struct {
 
 // looked is what the monitor said about the work that waits.
 type looked struct {
-	At      time.Duration `json:"at_ns"`
-	Backlog *float64      `json:"backlog,omitempty"`
-	Oldest  *float64      `json:"oldest_s,omitempty"`
+	At        time.Duration `json:"at_ns"`
+	Backlog   *float64      `json:"backlog,omitempty"`
+	Oldest    *float64      `json:"oldest_s,omitempty"`
+	Connected *float64      `json:"connected,omitempty"`
 }
 
 // repaired is a question to repair.State, with its answer. An order in it is sent

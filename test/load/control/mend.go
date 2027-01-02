@@ -25,12 +25,12 @@ type RepairLine struct {
 	Operator string `json:"operator,omitempty"` // who carries out the orders
 }
 
-// mend asks every ten seconds what is to be repaired. Only one call of the
-// operator is on its way at a time.
+// mend asks every ten seconds what is to be repaired. An order goes out
+// at once, and nothing is looked up while a call is on its way.
 func (r *run) mend(ctx context.Context) {
-	answers, busy := make(chan repair.Result, 1), false
+	answers, busy := make(chan repair.Result, 1), 0 // so many calls are on their way
 	call := func(ask func(context.Context, repair.Order) (repair.Result, error), o repair.Order) {
-		busy = true
+		busy++
 		go func() {
 			ctx, cancel := context.WithTimeout(ctx, orderMost)
 			defer cancel()
@@ -44,9 +44,15 @@ func (r *run) mend(ctx context.Context) {
 		}()
 	}
 	var last *repair.Result // that nobody has been told yet
-	take := func(a repair.Result) { last, busy = &a, false }
+	take := func(a repair.Result) {
+		if busy--; r.landed(a) { // the mender does not need to know it
+			r.answered(a)
+			return
+		}
+		last = &a
+	}
 	defer func() {
-		if busy { // it ends with ctx
+		for busy > 0 { // they end with ctx
 			take(<-answers)
 		}
 		if last != nil {
@@ -69,11 +75,20 @@ func (r *run) mend(ctx context.Context) {
 			continue
 		}
 		in.Result, last = last, nil
-		switch d := r.treat(in); {
-		case d.Order != nil:
+		d := r.treat(in)
+		if d.Order != nil {
 			call(r.Operator.Send, *d.Order)
-		case d.Find != nil && !busy:
+			continue
+		}
+		if busy > 0 {
+			continue
+		}
+		if d.Find != nil {
 			call(r.Operator.Find, *d.Find)
+		} else if o, ok := r.strike(d); ok {
+			call(r.Operator.Send, o)
+		} else if o := r.open(); o != nil {
+			call(r.Operator.Find, *o)
 		}
 	}
 }
@@ -91,6 +106,9 @@ func (r *run) symptoms() (in repair.Input, ok bool) {
 	}
 	in = repair.Input{At: now.Sub(r.start), Up: q.state.Up, Calm: calm, Stop: cmp.Or(r.urgent, q.poor, late(now, r.End, r.recovery()))}
 	for _, i := range q.state.Open {
+		if r.ours(i) {
+			continue
+		}
 		if c, ok := repair.Classify(i, r.start); ok {
 			in.Cases = append(in.Cases, c)
 		}

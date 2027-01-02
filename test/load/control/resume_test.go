@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -100,7 +101,7 @@ func (w ward) State(context.Context) (monitor.State, error) {
 		s.Open = append(s.Open, monitor.Incident{Rule: "app_cpu", Text: "a server is too busy", Ceiling: search.Goal})
 	}
 	if w.has("full") {
-		s.Open = append(s.Open, monitor.Incident{Rule: "cassandra_disk", Text: "a disk is full", Ceiling: search.Safety})
+		s.Open = append(s.Open, monitor.Incident{Rule: "bookkeeper_disk", Text: "a disk is full", Ceiling: search.Safety})
 	}
 	return s, nil
 }
@@ -156,6 +157,7 @@ func (f fate) options() (Options, error) {
 	o := Options{Site: f.Site, Token: token, Dir: f.Dir, Seed: 3, Log: slog.New(slog.DiscardHandler), timeline: f.Timeline, pace: quick, searcher: &steps{list: f.Stages}}
 	w := ward{dir: f.Backend}
 	o.Watch, o.Operator, o.mender = w, w, &nurse{}
+	o.Breakable = map[string]repair.Target{"chat": {Host: "h", Service: "chat"}}
 	return o, json.Unmarshal(f.Options, &o.Limits)
 }
 
@@ -200,6 +202,8 @@ func part(e entry) string {
 	switch {
 	case e.Repair != nil && e.Repair.Decision.Order != nil:
 		return "order"
+	case e.Struck != nil:
+		return "struck"
 	case e.Asked != nil:
 		return "asked"
 	case e.Placed != nil:
@@ -460,14 +464,16 @@ func TestAnotherControllerComesTooLate(t *testing.T) {
 func TestWhatCannotGoOn(t *testing.T) {
 	t.Parallel()
 	place := &site.Site{RunID: "x", Workers: []site.Worker{{ID: "a", Role: site.Chat}}}
-	good := Manifest{RunID: "x", Workers: place.Ordered(), Timeline: plan.Timeline{home}}
+	good := Manifest{RunID: "x", Workers: place.Ordered(), Timeline: plan.Timeline{home}, Arch: runtime.GOARCH}
 	for name, c := range map[string]struct {
 		change func(t *testing.T, dir string, m *Manifest) bool // false: there is no manifest
 		want   string
 	}{
-		"it has not begun":     {func(*testing.T, string, *Manifest) bool { return false }, "before its first message"},
-		"another kind of run":  {func(_ *testing.T, _ string, m *Manifest) bool { m.Timeline = plan.Timeline{{Name: "x"}}; return true }, "looks for limits"},
-		"it belongs to others": {func(_ *testing.T, _ string, m *Manifest) bool { m.Workers = nil; return true }, "other machines"},
+		"it has not begun":          {func(*testing.T, string, *Manifest) bool { return false }, "before its first message"},
+		"another kind of run":       {func(_ *testing.T, _ string, m *Manifest) bool { m.Timeline = plan.Timeline{{Name: "x"}}; return true }, "looks for limits"},
+		"it belongs to others":      {func(_ *testing.T, _ string, m *Manifest) bool { m.Workers = nil; return true }, "other machines"},
+		"made on another processor": {func(_ *testing.T, _ string, m *Manifest) bool { m.Arch = "pdp11"; return true }, "another schedule"},
+		"made before it was noted":  {func(_ *testing.T, _ string, m *Manifest) bool { m.Arch = ""; return true }, "another schedule"},
 		"it has ended": {func(t *testing.T, dir string, _ *Manifest) bool {
 			return write(filepath.Join(dir, ResultFile), 1) == nil
 		}, "its result"},
@@ -539,14 +545,24 @@ func TestTheJournalIsReadAgain(t *testing.T) {
 
 // The same questions must have the same answers after they were on the disk.
 func TestTheSearchSaysTheSameAgain(t *testing.T) {
-	timeline, err := plan.New(plan.AxesSmall, plan.Options{})
+	for _, profile := range []string{plan.AxesSmall, plan.FixedSmall, plan.Fixed200, plan.BK300, plan.BK200, plan.BKSmall} {
+		t.Run(profile, func(t *testing.T) { saysTheSame(t, profile) })
+	}
+}
+
+func saysTheSame(t *testing.T, profile string) {
+	timeline, err := plan.New(profile, plan.Options{Faults: profile == plan.FixedSmall || profile == plan.Fixed200})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tooMuch := 100.0
+	if timeline.Fixed() {
+		tooMuch = 2.5 * plan.ReferenceOf(timeline)
+	}
 	var entries []entry
-	s, at, news, stages := search.New(timeline, time.Hour), time.Duration(0), []heard(nil), 0
+	s, at, news, stages := search.For(timeline, time.Hour), time.Duration(0), []heard(nil), 0
 	for range 500 {
-		room := search.Room{Users: 100_000, Sends: 1e5}
+		room := search.Room{Users: 300_000, Sends: 1e5}
 		if len(entries) == 20 {
 			room.Hold = "something is repaired"
 		}
@@ -569,7 +585,7 @@ func TestTheSearchSaysTheSameAgain(t *testing.T) {
 		}
 		for _, x := range step.Stages {
 			h := heard{Outcome: search.Outcome{Index: stages, Stage: x, Level: x.Level, Health: search.Healthy, From: at, To: at + x.Length()}, Final: true}
-			if x.Phase == plan.Throughput && x.Level.Sends > 100 || x.Phase == plan.Connections && x.Level.Users > 1200 {
+			if x.Phase == plan.Throughput && x.Level.Sends > tooMuch || x.Phase == plan.Connections && x.Level.Users > 1200 {
 				h.Health, h.Ceiling, h.Why = search.Missed, search.Goal, "too much"
 			}
 			news, at, stages = append(news, h), h.To, stages+1
@@ -579,11 +595,11 @@ func TestTheSearchSaysTheSameAgain(t *testing.T) {
 		t.Fatalf("only %d questions", len(entries))
 	}
 	r := questing(t, &script{}, time.Minute)
-	r.quest.searcher = search.New(timeline, time.Hour)
+	r.quest.searcher = search.For(timeline, time.Hour)
 	if odd := r.replay(entries); odd != "" {
 		t.Error(odd)
 	}
-	r.quest.searcher = search.New(timeline, time.Hour)
+	r.quest.searcher = search.For(timeline, time.Hour)
 	entries[3].Asked.Step.Stages[0].Hold++
 	if odd := r.replay(entries); !strings.Contains(odd, "something else") {
 		t.Errorf("another answer was not noticed: %q", odd)

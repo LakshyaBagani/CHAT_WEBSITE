@@ -13,11 +13,17 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/clients"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 )
 
 // tryFor is short, because the call only puts entries into a queue. It is tried
 // once: after a failure the actor looks for the device again.
 const tryFor = 500 * time.Millisecond
+
+// Manners say how the calls to a Connection server travel in a lane.
+func Manners(wait time.Duration) map[string]lane.Manners {
+	return map[string]lane.Manners{connectionv1.ConnectionService_Push_FullMethodName: {Wait: wait, Answer: wait}}
+}
 
 // Deliverer calls the server that holds a connection.
 type Deliverer struct{ servers *clients.Pool }

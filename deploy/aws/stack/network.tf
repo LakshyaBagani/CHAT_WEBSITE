@@ -9,7 +9,20 @@ locals {
     public  = "10.0.0.0/24" # only the control host
     servers = "10.0.1.0/24" # the backend
     test    = "10.0.2.0/24" # LiveKit, coturn and the workers: all that coturn may relay to
-    standby = "10.0.3.0/24" # second zone, only for the second copies of the databases
+    standby = "10.0.3.0/24" # another zone. It is empty: RDS asks for two zones, even for one server
+  }
+  zones = { for name in keys(local.subnets) : name => name == "standby" ? var.standby_zone : var.zone }
+}
+
+# Asks AWS, before anything is made, whether the name and the id of the only zone are
+# the same place. There is no other zone to go to if not.
+data "aws_availability_zone" "only" {
+  name = var.zone
+  lifecycle {
+    postcondition {
+      condition     = self.zone_id == var.zone_id
+      error_message = "${var.zone} is ${self.zone_id} in this account, and zone_id is ${var.zone_id}. Nothing is made."
+    }
   }
 }
 
@@ -24,7 +37,7 @@ resource "aws_subnet" "all" {
   for_each          = local.subnets
   vpc_id            = aws_vpc.main.id
   cidr_block        = each.value
-  availability_zone = each.key == "standby" ? var.standby_zone : var.zone
+  availability_zone = local.zones[each.key]
   tags              = { Name = "${local.project}-${each.key}" }
 }
 

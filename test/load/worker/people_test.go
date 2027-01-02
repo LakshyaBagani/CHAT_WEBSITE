@@ -422,3 +422,17 @@ func TestW15TheOldControllerLeadsNoMore(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Without names, the services do work that real people do not cause.
+func TestEverybodyHasAName(t *testing.T) {
+	t.Parallel()
+	b := fake.New()
+	crewWith(t, fleet.Shape{Seed: 5, Users: 10, Chats: 1}, talk.Daily(5), b)
+	names := map[string]bool{}
+	for _, name := range b.Names() {
+		names[name] = true
+	}
+	if len(names) != 10 || names[""] {
+		t.Errorf("10 people have the names %v", names)
+	}
+}

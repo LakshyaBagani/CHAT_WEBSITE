@@ -32,14 +32,16 @@ type scene struct {
 	own        bool // it has checked the messages and ticks itself
 }
 
-// TestScenarios plays the scenarios of docs/split-table.md, by their number. Each
+// TestScenarios plays scenarios that are named by their number. Each
 // one ends with the check that everybody has every message once and in order,
 // that every tick is there and true, and that nothing unfinished is left.
 func TestScenarios(t *testing.T) {
 	t.Parallel()
 	for _, s := range modes {
 		for _, c := range scenarios {
-			t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) { t.Parallel(); c.run(t, s.setting) })
+			if c.only == nil || c.only(s.setting) {
+				t.Run(fmt.Sprintf("%s/%s", s.name, c.name), func(t *testing.T) { t.Parallel(); c.run(t, s.setting) })
+			}
 		}
 	}
 }
@@ -65,6 +67,7 @@ func (c scenario) runSeed(t *testing.T, s setting, seed uint64) {
 }
 
 func (c scenario) playIn(t testing.TB, s setting, seed uint64) {
+	s.way = c.way
 	w := newWorld(t, seed, s, 1<<30)
 	w.faults.next = map[string]string{}
 	w.heal()
@@ -181,6 +184,10 @@ func (s *scene) restartConsumers(topic string) {
 
 // again gives all records of a topic to it again.
 func (s *scene) again(topic string) {
+	if s.setting.relayed() {
+		s.giveAgain(topic)
+		return
+	}
 	s.mu.Lock()
 	var list []*kgo.Record
 	for _, p := range s.topics[topic].parts {
@@ -199,15 +206,9 @@ func (s *scene) again(topic string) {
 }
 
 func (s *scene) release() {
-	s.mu.Lock()
-	list := s.held
-	s.held, s.holdBack = nil, ""
-	s.mu.Unlock()
-	if len(list) == 0 {
+	s.set(func() { s.holdBack = "" })
+	if s.releaseSome() == 0 {
 		s.t.Error("nothing was held back")
-	}
-	for _, r := range list {
-		s.append(r)
 	}
 }
 
@@ -279,6 +280,8 @@ type scenario struct {
 	breaks func(setting) bool
 	// only, if set, says for which switches it can be played.
 	only func(setting) bool
+	// way, if set, is the only one in which it makes sense.
+	way way
 }
 
 var scenarios = slices.Concat([]scenario{
@@ -304,18 +307,18 @@ var scenarios = slices.Concat([]scenario{
 			s.t.Error("the second answer has another time")
 		}
 	}},
-	{name: "04 a message is sent many times", play: func(s *scene) {
+	{name: "04 a message is sent many times", way: slowWay, play: func(s *scene) {
 		id, chat := s.newID(), userlog.Direct(s.ravi.user)
 		for range 5 {
 			s.calls.Go(func() { s.send(s.asha.phone, chat, id, "") })
 		}
 		time.Sleep(10 * time.Second)
 		s.send(s.asha.phone, chat, id, "")
-		if n := s.counted()["kafka "+copies]; n != 1 {
-			s.t.Errorf("%d copies went to Kafka", n)
+		if n := s.counted()[s.wayOf(copies)]; n != 1 {
+			s.t.Errorf("%d copies were passed on", n)
 		}
 	}},
-	{name: "14 delivered arrives after read", play: func(s *scene) {
+	{name: "14 delivered arrives after read", way: slowWay, play: func(s *scene) {
 		s.set(func() { s.holdBack = receipts })
 		m := s.write(1)[0]
 		time.Sleep(2 * time.Second) // delivered waits in Kafka
@@ -327,7 +330,7 @@ var scenarios = slices.Concat([]scenario{
 		time.Sleep(2 * time.Second)
 		s.wantTick(s.asha.phone, m, s.ravi, wasRead, true)
 	}},
-	{name: "10 the same receipt many times", play: func(s *scene) {
+	{name: "10 the same receipt many times", way: slowWay, play: func(s *scene) {
 		m := s.write(3)[2]
 		time.Sleep(time.Second)
 		s.read(s.ravi.phone, m)
@@ -339,12 +342,13 @@ var scenarios = slices.Concat([]scenario{
 		s.wantTick(s.asha.phone, m, s.ravi, delivered, true)
 		s.wantTick(s.asha.phone, m, s.ravi, wasRead, true)
 	}},
-	{name: "15 an old worker does a finished task again", play: func(s *scene) {
-		s.at("before kafka "+receipts, s.pauseLong) // the new master finishes it first
+	{name: "15 an old worker does a finished task again", way: slowWay, play: func(s *scene) {
+		s.at("before "+s.wayOf(receipts), s.pauseLong) // the new master finishes it first
 		s.write(2)
 		time.Sleep(time.Minute)
-		if n := s.counted()["kafka "+receipts]; n < 2 {
-			s.t.Errorf("%d receipts: nobody did it twice", n)
+		n := s.counted()
+		if n[s.wayOf(receipts)] < 2 || s.setting.relayed() && n["given by an old master"] == 0 {
+			s.t.Errorf("%d receipts, %d from an old master: nobody did it twice", n[s.wayOf(receipts)], n["given by an old master"])
 		}
 	}},
 	{name: "16 a finished task that is not deleted yet", play: func(s *scene) {
@@ -373,7 +377,7 @@ var scenarios = slices.Concat([]scenario{
 		time.Sleep(5 * time.Second)
 		s.wantTick(web, m, s.ravi, delivered, true)
 	}},
-	{name: "18 the sender's website is online, the phone offline", play: func(s *scene) {
+	{name: "18 the sender's website is online, the phone offline", way: slowWay, play: func(s *scene) {
 		web := s.web(s.asha)
 		s.connect(web)
 		time.Sleep(time.Second)
@@ -390,7 +394,7 @@ var scenarios = slices.Concat([]scenario{
 		time.Sleep(5 * time.Second)
 		s.wantTick(s.asha.phone, m, s.ravi, delivered, true)
 	}},
-	{name: "19 both devices of the sender are offline", play: func(s *scene) {
+	{name: "19 both devices of the sender are offline", way: slowWay, play: func(s *scene) {
 		web := s.web(s.asha)
 		s.set(func() { s.holdBack = receipts })
 		m := s.write(2)[1]
@@ -512,7 +516,7 @@ var scenarios = slices.Concat([]scenario{
 		})
 		s.write(3)
 	}},
-	{name: "37 Cassandra is down for 20 seconds", play: func(s *scene) { s.outage("cassandra") }},
+	{name: "37 the store is down for 20 seconds", play: func(s *scene) { s.outage("store") }},
 	{name: "38 Kafka is down for 20 seconds", play: func(s *scene) { s.outage("kafka") }},
 	{name: "39 more messages for one person than can be saved", play: func(s *scene) {
 		others, _ := s.people(600, false)
@@ -554,43 +558,34 @@ var scenarios = slices.Concat([]scenario{
 		s.crash(s.masterOf(list[0]))
 		s.say(s.asha, userlog.Group(group))
 	}},
-	{name: "44 a group gets its copies again", play: func(s *scene) {
+	{name: "44 a group gets its copies again", way: slowWay, play: func(s *scene) {
 		_, users := s.people(20, true)
 		group := s.group(append(users, s.asha.user)...)
 		time.Sleep(time.Second)
 		for range 3 {
 			s.say(s.asha, userlog.Group(group))
 		}
-		s.at("after the consumer of "+copies, func(*master) { s.restartConsumers(copies) })
+		if s.setting.relayed() {
+			s.at("before "+pointRelayCopy, func(*master) { s.set(func() { s.faults.next[pointRelayCopy] = "arrives twice" }) })
+		} else {
+			s.at("after the consumer of "+copies, func(*master) { s.restartConsumers(copies) })
+		}
 		s.say(s.asha, userlog.Group(group))
 		time.Sleep(5 * time.Second)
 		s.again(copies)
 		time.Sleep(5 * time.Second)
 		s.again(receipts)
 	}},
-	{name: "45 members change while the copies wait", play: func(s *scene) {
-		list, users := s.people(5, false)
-		group := s.group(s.asha.user, users[0], users[1], users[2])
-		time.Sleep(time.Second)
-		first := s.say(s.asha, userlog.Group(group))
-		time.Sleep(5 * time.Second)
-		s.set(func() { s.holdBack = copies })
-		second := s.say(s.asha, userlog.Group(group))
-		time.Sleep(time.Second)
-		left, came := s.seen.Members(group, users[2], false), s.seen.Members(group, users[3], true)
-		s.set(func() { s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]} })
-		left()
-		came()
-		s.release()
-		time.Sleep(5 * time.Second)
-		s.own = true
-		for i, want := range []bool{true, true, false, true, false} {
-			s.wantMessage(list[i], second, want)
-			s.wantMessage(list[i], first, i < 3)
-			s.wantTick(s.asha.phone, first, list[i], delivered, i < 3 || i == 3) // see websocket.md: a tick is a position
-			s.wantTick(s.asha.phone, second, list[i], delivered, want)
-		}
+	{name: "45 members change while the copies wait", way: slowWay, play: func(s *scene) {
+		membersChange(s, func(group, left, came string) {
+			s.stay(group, left, false)
+			s.versions[group]++
+			s.stay(group, came, true)
+			s.versions[group]++
+		}, !s.setting.Journal) // without the journal only the clocks count, and he came one second later
 	}},
+	// Of a member without a known time to join, everybody assumes that he was there.
+	{name: "45b members change, and nobody knows when they joined", way: slowWay, play: func(s *scene) { membersChange(s, func(string, string, string) {}, true) }},
 	{name: "46 the receiver blocks the sender during delivery", play: func(s *scene) {
 		s.at("after message", func(*master) {
 			s.calls.Go(func() { s.block(s.ravi.user, s.asha.user, true) })
@@ -666,7 +661,7 @@ var scenarios = slices.Concat([]scenario{
 	}},
 },
 	each("05 a write of a message ", []string{"is lost", "works without an answer", "arrives late"}, func(s *scene, how string) {
-		s.at("before message", func(*master) { s.set(func() { s.faults.next["cassandra"] = how }) })
+		s.at("before message", func(*master) { s.set(func() { s.faults.next["store"] = how }) })
 		s.write(3)
 	}),
 	each("06 crash before the ack is saved ", []string{"one message", "ten messages"}, func(s *scene, how string) {
@@ -677,34 +672,34 @@ var scenarios = slices.Concat([]scenario{
 			s.write(1)
 		}
 	}),
-	each("P a whole server is paused, replaced and goes on, ", stops, func(s *scene, point string) { s.meanwhile(point, pausedLong) }),
-	each("P a whole server is killed, ", stops, func(s *scene, point string) { s.meanwhile(point, killed) }),
-	crashes("07 crash after the ack is saved, before Kafka", "before kafka "+receipts),
-	crashes("08 crash after Kafka has the receipt, before it is noted", "after kafka "+receipts),
+	slowAt(each("P a whole server is paused, replaced and goes on, ", stops, func(s *scene, point string) { s.meanwhile(point, pausedLong) }), "kafka "+copies, "kafka "+receipts),
+	slowAt(each("P a whole server is killed, ", stops, func(s *scene, point string) { s.meanwhile(point, killed) }), "kafka "+copies, "kafka "+receipts),
+	slow(crashes("07 crash after the ack is saved, before Kafka", "before kafka "+receipts)),
+	slow(crashes("08 crash after Kafka has the receipt, before it is noted", "after kafka "+receipts)),
 	crashes("08 crash before the finished task is saved", "before tasks"),
 	crashes("16 crash after the finished task is saved", "after tasks"),
 	crashes("11 crash of the sender's master before the tick is saved", "before ticks"),
 	crashes("13 crash after the tick is saved, before the sender gets it", "after ticks"),
-	each("09 a receipt in Kafka ", []string{"works without an answer", "arrives late", "is lost"}, func(s *scene, how string) {
+	slow(each("09 a receipt in Kafka ", []string{"works without an answer", "arrives late", "is lost"}, func(s *scene, how string) {
 		s.at("before kafka "+receipts, func(*master) { s.set(func() { s.faults.next["kafka"] = how }) })
 		s.write(3)
-	}),
+	})),
 	each("05 a tick ", []string{"is lost", "works without an answer", "arrives late"}, func(s *scene, how string) {
-		s.at("before ticks", func(*master) { s.set(func() { s.faults.next["cassandra"] = how }) })
+		s.at("before ticks", func(*master) { s.set(func() { s.faults.next["store"] = how }) })
 		s.write(3)
 	}),
 	each("05 the check after a tick ", []string{"is lost", "works without an answer", "takes long"}, func(s *scene, how string) {
 		s.at("after ticks", func(*master) { s.set(func() { s.faults.next["zookeeper"] = how }) })
 		s.write(3)
 	}),
-	each("11+12 the consumer stops ", []string{"before", "after"}, func(s *scene, when string) {
+	slow(each("11+12 the consumer stops ", []string{"before", "after"}, func(s *scene, when string) {
 		for _, topic := range []string{copies, receipts} {
 			s.at(when+" the consumer of "+topic, func(*master) { s.restartConsumers(topic) })
 		}
 		m := s.write(3)[2]
 		time.Sleep(5 * time.Second)
 		s.read(s.ravi.phone, m)
-	}),
+	})),
 	each("41+42 a group with others: ", []string{"10", "100", "500", "1000"}, func(s *scene, size string) {
 		var n int
 		_, _ = fmt.Sscan(size, &n)
@@ -753,6 +748,36 @@ func (s *scene) outage(of string) {
 	for range 10 {
 		s.write(1)
 		time.Sleep(3 * time.Second)
+	}
+}
+
+// membersChange lets one person leave a group and another one join it, while a message
+// is saved and nobody has it. note is called with the lock when the list changes; late
+// tells whether the one who came after the message gets it.
+func membersChange(s *scene, note func(group, left, came string), late bool) {
+	list, users := s.people(5, false)
+	group := s.group(s.asha.user, users[0], users[1], users[2])
+	time.Sleep(time.Second)
+	first := s.say(s.asha, userlog.Group(group))
+	time.Sleep(5 * time.Second)
+	s.set(func() { s.holdBack = copies })
+	second := s.say(s.asha, userlog.Group(group))
+	time.Sleep(time.Second)
+	left, came := s.seen.Members(group, users[2], false), s.seen.Members(group, users[3], true)
+	s.set(func() {
+		s.groups[group] = []string{s.asha.user, users[0], users[1], users[3]}
+		note(group, users[2], users[3])
+	})
+	left()
+	came()
+	s.release()
+	time.Sleep(5 * time.Second)
+	s.own = true
+	for i, want := range []bool{true, true, false, late, false} {
+		s.wantMessage(list[i], second, want)
+		s.wantMessage(list[i], first, i < 3)
+		s.wantTick(s.asha.phone, first, list[i], delivered, i < 3 || want) // see websocket.md: a tick is a position
+		s.wantTick(s.asha.phone, second, list[i], delivered, want)
 	}
 }
 

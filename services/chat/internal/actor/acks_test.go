@@ -316,7 +316,7 @@ func TestScenario33AcksDuringAWrite(t *testing.T) {
 	}
 }
 
-// Cassandra stands still, and the memory fills up: at 70% nobody waits for the timer
+// The store stands still, and the memory fills up: at 70% nobody waits for the timer
 // any more, at 90% new messages are refused, and at 100% acks are. Afterwards the
 // refused devices name their numbers again, and nothing is missing.
 func TestQ03Scenarios34To36TheMemoryFillsUp(t *testing.T) {
@@ -489,9 +489,9 @@ func TestQ06ProducersTimersAndStops(t *testing.T) {
 	}
 }
 
-// Cassandra fails for 20 seconds. The tries are limited, also all together, a user
+// The store fails for 20 seconds. The tries are limited, also all together, a user
 // has one place at most, and afterwards nobody waits for long.
-func TestQ07CassandraIsAway(t *testing.T) {
+func TestQ07TheStoreIsAway(t *testing.T) {
 	t.Parallel()
 	c := production
 	c.Writes = 8
@@ -536,10 +536,13 @@ func TestQ08AQuietUserDoesNotWaitLonger(t *testing.T) {
 	batched(t, c, func(t *testing.T, w *batching) {
 		people := w.people(6, 1)
 		quiet, hot := people[:5], person{user: userlog.UserID(uuid.New()), phone: userlog.DeviceID(uuid.New())}
+		before := w.server(1) // it gave the phone the messages
+		w.do(before, hot.user, actor.RegisterDevice{Device: hot.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
+		w.message(before, &hot, 1000)
+		before.Close()
 		r := w.server(2)
 		defer r.Close()
-		w.do(r, hot.user, actor.RegisterDevice{Device: hot.phone, Kind: commonv1.DeviceKind_DEVICE_KIND_PHONE})
-		w.message(r, &hot, 1000)
+		w.wake(r, hot)
 		w.wake(r, quiet...)
 		time.Sleep(time.Minute)
 		w.set(func() {
@@ -615,6 +618,8 @@ func TestAnAckForTicksTakesNoPlace(t *testing.T) {
 		p := people[0]
 		r := w.server(2)
 		defer r.Close()
+		w.set(func() { w.alive["c1"] = true })
+		w.do(r, p.user, actor.Attach{Device: p.phone, Route: actor.Route{Server: "s", Conn: "c1"}})
 		w.do(r, p.user, p.ack(1))
 		time.Sleep(time.Minute)
 		w.do(r, p.user, tick(uuid.NewString()))

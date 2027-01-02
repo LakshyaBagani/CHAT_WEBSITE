@@ -16,8 +16,8 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit/oracle"
 )
 
-// TestMatrix plays the rows of the test matrix that the scenarios of
-// docs/split-table.md do not have. The name begins with the row.
+// TestMatrix plays more cases, one row for each thing that can go wrong. The name
+// begins with the row.
 func TestMatrix(t *testing.T) {
 	t.Parallel()
 	for _, s := range modes {
@@ -38,14 +38,47 @@ var (
 )
 
 var matrix = slices.Concat([]scenario{
-	{name: "M08 the sweep finds a user whom nobody opens", play: func(s *scene) {
+	{name: "M08 the sweep finds a user whom nobody opens", way: slowWay, play: func(s *scene) {
 		s.disconnect(s.ravi.phone)
 		s.at("after "+pointAppend, s.stop(killed))
 		s.sendOnce(s.asha.phone, s.ravi) // the phone is closed before it hears anything
 		s.close(s.asha.phone)
 		time.Sleep(2 * time.Minute)
-		if n := s.counted(); n["kafka "+copies] == 0 || n["kafka notify.push"] == 0 {
-			s.t.Errorf("%d copies and %d notifications went to Kafka", n["kafka "+copies], n["kafka notify.push"])
+		if n := s.counted(); n[s.wayOf(copies)] == 0 || n["kafka notify.push"] == 0 {
+			s.t.Errorf("%d copies were passed on, and %d notifications went to Kafka", n[s.wayOf(copies)], n["kafka notify.push"])
+		}
+	}},
+	{name: "M08 a shard comes back to a server, with work of the one between, and nobody connects", way: slowWay, play: func(s *scene) {
+		s.disconnect(s.ravi.phone)
+		first := s.masterOf(s.ravi) // a direct message is saved for the one who gets it
+		id := s.shardIDOf(first)
+		s.set(func() { first.over = true })
+		first.end(id)
+		for _, other := range s.servers {
+			if other != first.at {
+				s.takeOverBy(id, other)
+				break
+			}
+		}
+		time.Sleep(3 * time.Second) // all servers have heard of it: the phone sends only once
+		before, back := s.counted(), make(chan struct{})
+		s.at("after "+pointAppend, func(m *master) {
+			if at := s.shardIDOf(m); at != id {
+				s.t.Errorf("the message is saved in %s, and not in %s", at, id)
+			}
+			s.set(func() { m.dead = true })
+			s.calls.Go(m.registry.Close)
+			s.calls.Go(func() { time.Sleep(5 * time.Second); s.takeOverBy(id, first.at); close(back) })
+		})
+		s.sendOnce(s.asha.phone, s.ravi)
+		s.close(s.asha.phone)
+		select {
+		case <-back:
+		case <-time.After(time.Minute): // at says that nobody got to the point
+		}
+		time.Sleep(10 * time.Second) // the first sweep finds it, and not one that comes a minute later
+		if n := s.counted(); n[s.wayOf(copies)] == before[s.wayOf(copies)] || n["kafka notify.push"] == before["kafka notify.push"] {
+			s.t.Error("nobody has taken up the work")
 		}
 	}},
 	{name: "R02 a phone is closed after it has saved, before it confirms", play: func(s *scene) {
@@ -64,7 +97,7 @@ var matrix = slices.Concat([]scenario{
 		for i, p := range list {
 			s.say(p, userlog.Direct(list[(i+1)%len(list)].user))
 		}
-		s.set(func() { s.faults.some = map[string]int{"cassandra": 2} })
+		s.set(func() { s.faults.some = map[string]int{"store": 2} })
 		time.Sleep(400 * time.Millisecond)
 		for i := range shardCount { // whoever was not saved is forgotten now
 			s.mu.Lock()
@@ -195,7 +228,7 @@ var matrix = slices.Concat([]scenario{
 		s.say(s.asha, userlog.Direct(p.user))
 	}),
 	each("M08 a hint ", []string{"is lost", "works without an answer", "arrives late"}, func(s *scene, how string) {
-		s.at("before "+pointHint, func(*master) { s.set(func() { s.faults.next["cassandra"] = how }) })
+		s.at("before "+pointHint, func(*master) { s.set(func() { s.faults.next["store"] = how }) })
 		p := s.person(true, false, delay{20 * time.Millisecond, 40 * time.Millisecond})
 		s.say(s.asha, userlog.Direct(p.user))
 	}),
@@ -208,12 +241,12 @@ var matrix = slices.Concat([]scenario{
 		}),
 		each("M09 the write that sets numbers aside ", []string{"is lost", "works without an answer", "arrives late"}, func(s *scene, how string) {
 			s.untilRefill(func() {
-				s.at("before "+pointRefill, func(*master) { s.set(func() { s.faults.next["cassandra"] = how }) })
+				s.at("before "+pointRefill, func(*master) { s.set(func() { s.faults.next["store"] = how }) })
 			})
 		}),
 	)),
 	broken(noJournal, slices.Concat(
-		each("B05 Kafka loses one record of ", []string{copies, receipts}, func(s *scene, topic string) {
+		slow(each("B05 Kafka loses one record of ", []string{copies, receipts}, func(s *scene, topic string) {
 			web := s.web(s.asha)
 			s.connect(web)
 			time.Sleep(time.Second)
@@ -221,8 +254,8 @@ var matrix = slices.Concat([]scenario{
 			s.write(1)
 			time.Sleep(5 * time.Second)
 			s.wantForgotten()
-		}),
-		each("B05 Kafka loses everything that waits in ", []string{copies, receipts}, func(s *scene, topic string) {
+		})),
+		slow(each("B05 Kafka loses everything that waits in ", []string{copies, receipts}, func(s *scene, topic string) {
 			s.connect(s.web(s.asha))
 			time.Sleep(time.Second)
 			s.set(func() { s.holdBack = topic })
@@ -231,8 +264,8 @@ var matrix = slices.Concat([]scenario{
 			s.forgetTopic(topic)
 			s.release()
 			s.wantForgotten()
-		}),
-		each("B05 Kafka loses the end of ", []string{copies, receipts}, func(s *scene, topic string) {
+		})),
+		slow(each("B05 Kafka loses the end of ", []string{copies, receipts}, func(s *scene, topic string) {
 			s.connect(s.web(s.asha))
 			time.Sleep(time.Second)
 			s.stopConsumers(topic)
@@ -241,8 +274,8 @@ var matrix = slices.Concat([]scenario{
 			s.forgetEnd(topic)
 			s.restartConsumers(topic)
 			s.wantForgotten()
-		}),
-		[]scenario{{name: "B05 Kafka starts with an old disk", play: func(s *scene) {
+		})),
+		[]scenario{{name: "B05 Kafka starts with an old disk", way: slowWay, play: func(s *scene) {
 			_, users := s.people(5, false)
 			group := s.group(append(users, s.asha.user)...)
 			time.Sleep(time.Second)
@@ -271,6 +304,29 @@ func around(points ...string) (list []string) {
 func for_(only func(setting) bool, list []scenario) []scenario {
 	for i := range list {
 		list[i].only = only
+	}
+	return list
+}
+
+// slow makes all of them play through Kafka and ZooKeeper.
+func slow(list []scenario) []scenario { return inWay(slowWay, list) }
+
+// fast makes all of them play through the relay, with a store that proves the master.
+func fast(list []scenario) []scenario { return inWay(fastWay, list) }
+
+func inWay(w way, list []scenario) []scenario {
+	for i := range list {
+		list[i].way = w
+	}
+	return list
+}
+
+// slowAt is slow for those that are about one of the points.
+func slowAt(list []scenario, points ...string) []scenario {
+	for i := range list {
+		if slices.ContainsFunc(points, func(p string) bool { return strings.HasSuffix(list[i].name, " "+p) }) {
+			list[i].way = slowWay
+		}
 	}
 	return list
 }
@@ -317,14 +373,18 @@ func (s *scene) wantForgotten() {
 }
 
 // releaseSome is release for a topic in which perhaps nothing has waited.
-func (s *scene) releaseSome() {
+func (s *scene) releaseSome() (n int) {
 	s.mu.Lock()
-	list := s.held
-	s.held = nil
+	list, calls := s.held, s.onHold
+	s.held, s.onHold = nil, nil
 	s.mu.Unlock()
 	for _, r := range list {
 		s.append(r)
 	}
+	for _, goesOn := range calls {
+		close(goesOn)
+	}
+	return len(list) + len(calls)
 }
 
 // stopConsumers stops the consumers of a topic. restartConsumers starts them.
@@ -503,19 +563,28 @@ func TestCrashPoints(t *testing.T) {
 		if s.Journal {
 			list = append(list, pointCopy, pointReport, pointDirect)
 		}
+		relay := []string{pointRelayCopy, pointRelayTick, pointGathered, pointDirect}
+		if s.bk {
+			relay = append(relay, pointProof)
+		}
 		for _, how := range []change{killed, pausedLong} {
-			for _, c := range each("a server is "+string(how)+", ", around(list...), func(s *scene, point string) {
+			stop := func(s *scene, point string) {
 				s.calls.Go(func() { // somebody new, and a new master, so that every point is reached
 					time.Sleep(3 * time.Second)
 					s.say(s.asha, userlog.Direct(s.person(true, true, delay{20 * time.Millisecond, 300 * time.Millisecond}).user))
 					s.faults.changeMaster(shardID(1), handedOver)
 				})
-				if strings.HasSuffix(point, pointDirect) { // Kafka loses something, so a master must do it
+				if strings.HasSuffix(point, pointDirect) { // Kafka or the relay loses something, so a master must do it
 					s.forgetNext(copies, 5)
 					s.forgetNext(receipts, 5)
 				}
 				s.meanwhile(point, how)
-			}) {
+			}
+			cases := slowAt(each("a server is "+string(how)+", ", around(list...), stop), pointConfirm, pointPublish, pointDirect)
+			if s.Journal {
+				cases = append(cases, fast(each("with the relay, a server is "+string(how)+", ", around(relay...), stop))...)
+			}
+			for _, c := range cases {
 				for seed := range seeds {
 					t.Run(fmt.Sprintf("%s/%s/%d", s.name, c.name, *firstSeed+seed), func(t *testing.T) { t.Parallel(); c.runSeed(t, s.setting, *firstSeed+seed) })
 				}

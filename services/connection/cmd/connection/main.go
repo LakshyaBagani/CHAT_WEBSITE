@@ -24,6 +24,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/connection/internal/redis"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/connection/internal/token"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/config"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/logging"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/telemetry"
@@ -61,7 +62,7 @@ func main() {
 func run(ctx context.Context, s settings, times stopTimes) error {
 	options := logging.Options{Service: s.Service, Instance: s.Instance, Level: s.LogLevel}
 	tel, err := telemetry.New(ctx, telemetry.Options{
-		Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint,
+		Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint, Profiles: s.Profiles,
 	}, logging.New(os.Stdout, options))
 	if err != nil {
 		return err
@@ -89,6 +90,11 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 	store := redis.New(s.RedisAddr, s.RedisPassword.Reveal(), redisTLS, tel.Dependency, tel.SetBreaker)
 	defer store.Close()
 	chat := clients.NewChat(masters, tel.SetBreaker, tel.DialOptions("chat")...)
+	if s.Lanes {
+		chat.UseLanes(func(conn *grpc.ClientConn) *lane.Client {
+			return lane.NewClient(conn, clients.Manners(s.LanesAckWait), tel.LaneClient("chat"))
+		})
+	}
 	defer chat.Close()
 	presence, err := clients.NewPresence(s.PresenceAddr, tel.SetBreaker, tel.DialOptions("presence")...)
 	if err != nil {
@@ -122,7 +128,8 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 	grpcServer := grpc.NewServer(append(tel.ServerOptions(), grpc.ChainUnaryInterceptor(grpcapi.Recover(log)))...)
-	grpcapi.Register(grpcServer, server)
+	lanes := lane.NewServer(grpcServer, tel.LaneServer(), grpcapi.Recover(log)) // it costs nothing when nobody uses it
+	grpcapi.Register(lanes, server)
 
 	// Both ports are open before /readyz can answer.
 	httpListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.HTTPAddr)
@@ -189,8 +196,10 @@ func run(ctx context.Context, s settings, times stopTimes) error {
 	stopBackground()
 	err = errors.Join(err, background.Wait())
 	stopCalls := context.AfterFunc(stopping, grpcServer.Stop)
+	lanes.Stop()
 	grpcServer.GracefulStop()
 	stopCalls()
+	lanes.Wait()
 	err = errors.Join(err, servers.Wait())
 	stopLast()
 	err = errors.Join(err, last.Wait())

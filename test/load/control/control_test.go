@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,47 @@ func TestAGoodRun(t *testing.T) {
 	}
 	if _, err := Run(t.Context(), s.options); err == nil {
 		t.Error("a second run wrote into the same folder")
+	}
+}
+
+// A run of p0 has no phases, and yet its people behave as on a day: as in the plans for the
+// goal, or its numbers would say nothing about them.
+func TestAMeasuringRunImitatesADay(t *testing.T) {
+	t.Parallel()
+	crowd := level(60, 30, 4)
+	s := newStand(t, plan.Timeline{{Name: "steady", Level: crowd, Ramp: 5 * time.Second, Hold: 80 * time.Second, Purpose: plan.P0}}, site.Chat, site.Chat)
+	s.options.Site.Profile = plan.P0
+	res, err := Run(t.Context(), s.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != audit.Pass || len(res.Stages) != 1 || res.Stages[0].Verdict != Met || len(res.Stages[0].Minutes) != 1 {
+		t.Errorf("%s: %v: %+v", res.Verdict, res.Why, res.Stages)
+	}
+	var m Manifest
+	if err := read(filepath.Join(s.options.Dir, ManifestFile), &m); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Shape.Daily || m.Shape.Turn == 0 || m.Limits.TwoTicks != gate.TwoTicks || m.Arch != runtime.GOARCH || res.Goal != nil {
+		t.Errorf("%+v", m)
+	}
+	if _, err := os.Stat(filepath.Join(s.options.Dir, WorkloadFile)); err != nil {
+		t.Error(err)
+	}
+	actions := int64(0)
+	raw, err := os.ReadFile(filepath.Join(s.options.Dir, WindowsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(raw)) {
+		var w stats.Window
+		if err := json.Unmarshal([]byte(line), &w); err != nil {
+			t.Fatal(err)
+		}
+		actions += w.Counts[phone.ActionsConfirmed]
+	}
+	if actions == 0 {
+		t.Error("nobody has reacted, edited or deleted anything")
 	}
 }
 
@@ -423,12 +465,12 @@ func TestAnAlarmInAWaveIsTheBreak(t *testing.T) {
 		wave("up", 40, 10, 40*time.Second), wave("calm", 10, 1, 60*time.Second),
 		{Name: "down", Level: level(4, 2, plan.Probe), Hold: 10 * time.Second, Descent: true, Check: plan.CheckNone},
 	}, site.Chat)
-	s.options.Watch = watcher{"cassandra-2 is gone", time.Now().Add(30 * time.Second)}
+	s.options.Watch = watcher{"bookie-2 is gone", time.Now().Add(30 * time.Second)}
 	res, err := Run(t.Context(), s.options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Verdict != audit.Fail || res.Broke == nil || res.Broke.Name != "wave_1" || res.Broke.Why != "cassandra-2 is gone" || res.Stopped == "" {
+	if res.Verdict != audit.Fail || res.Broke == nil || res.Broke.Name != "wave_1" || res.Broke.Why != "bookie-2 is gone" || res.Stopped == "" {
 		t.Errorf("%s: %v, broke %+v, stopped %q", res.Verdict, res.Why, res.Broke, res.Stopped)
 	}
 }
@@ -446,7 +488,7 @@ func TestGoesOnUntilTheEnd(t *testing.T) {
 	}, site.Chat)
 	s.options.GoOn = true
 	s.options.End = time.Now().Add(50 * time.Second)
-	s.options.Watch = watcher{"cassandra-2 is gone; a disk is full", time.Now().Add(20 * time.Second)}
+	s.options.Watch = watcher{"bookie-2 is gone; a disk is full", time.Now().Add(20 * time.Second)}
 	res, err := Run(t.Context(), s.options)
 	if err != nil {
 		t.Fatal(err)
@@ -454,7 +496,7 @@ func TestGoesOnUntilTheEnd(t *testing.T) {
 	if res.Verdict != audit.Fail || res.Broke != nil || res.Stopped != outOfTime || res.Seconds < 30 || res.Seconds > 150 {
 		t.Errorf("%s after %.0f s: %v, broke %+v, stopped %q", res.Verdict, res.Seconds, res.Why, res.Broke, res.Stopped)
 	}
-	if len(res.Signs) != 2 || res.Signs[0].What != "cassandra-2 is gone" || res.Signs[0].Tool {
+	if len(res.Signs) != 2 || res.Signs[0].What != "bookie-2 is gone" || res.Signs[0].Tool {
 		t.Errorf("signs: %+v", res.Signs)
 	}
 	if res.Audit == nil || res.Audit.Missing != 0 {

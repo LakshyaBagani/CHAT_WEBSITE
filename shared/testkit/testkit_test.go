@@ -33,7 +33,7 @@ func TestImagesAreTheOnesInCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, image := range []string{postgresImage, redisImage, kafkaImage, cassandraImage, zookeeperImage, storageImage} {
+	for _, image := range []string{postgresImage, redisImage, kafkaImage, bookKeeperImage, zookeeperImage, storageImage} {
 		if !strings.Contains(string(compose), "image: "+image+"\n") {
 			t.Errorf("%s is not in deploy/compose.yaml", image)
 		}

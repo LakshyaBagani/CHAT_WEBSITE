@@ -3,7 +3,6 @@ package search
 import (
 	"cmp"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
@@ -178,15 +177,7 @@ func (s *Search) give(stages plan.Timeline) plan.Timeline {
 	return stages
 }
 
-func (s *Search) unique(name string) string {
-	used := func(n string) bool { return slices.ContainsFunc(s.log, func(t *trial) bool { return t.Name == n }) }
-	for i, n := 2, name; ; i++ {
-		if !used(n) {
-			return n
-		}
-		n = fmt.Sprintf("%s_%d", name, i)
-	}
-}
+func (s *Search) unique(name string) string { return uniqueIn(s.log, name) }
 
 func (s *Search) note(what, why string, args ...any) {
 	s.notes = append(s.notes, Note{What: what, Why: fmt.Sprintf(why, args...)})

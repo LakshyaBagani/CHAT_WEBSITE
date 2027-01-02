@@ -178,7 +178,7 @@ func (s *State) PlanRegister(b *Batch, id string, kind commonv1.DeviceKind, inhe
 			// yet, because that can be missing in the copy of the chats.
 			d.AckedSeq = min(b.Static.DeliveredSeq, b.phoneCursor())
 		}
-	} else if inheritFrom != "" {
+	} else if inheritFrom != "" && !s.limits.KeepHistory {
 		d.AckedSeq = b.cursor(inheritFrom, b.device(inheritFrom))
 	}
 	if s.limits.Fixes.ExpiredTicks {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,11 @@ import (
 
 func TestCommands(t *testing.T) {
 	t.Setenv("LOAD_TOKEN", "short")
+	t.Setenv(stepsSetting, "")
+	steps, err := filepath.Abs(filepath.Join("..", "..", "plan", "testdata", "p0.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(t.TempDir())
 	for args, want := range map[string]string{
 		"":                               "choose a command",
@@ -23,6 +29,8 @@ func TestCommands(t *testing.T) {
 		"dry-run -profile enormous":      "unknown profile",
 		"dry-run small":                  `what is "small"`,
 		"dry-run -profile core -stretch": "no such optional part",
+		"dry-run -profile p0":            "needs a file",
+		"dry-run -steps x":               "its own stages",
 		"worker":                         "LOAD_TOKEN must have at least",
 		"agent":                          "LOAD_TOKEN must have at least",
 		"monitor":                        "LOAD_TOKEN must have at least",
@@ -38,6 +46,10 @@ func TestCommands(t *testing.T) {
 			t.Errorf("load %s: got %v, want %q", args, err, want)
 		}
 	}
+	if err := start(context.Background(), []string{"dry-run", "-profile", plan.P0, "-steps", steps}); err != nil {
+		t.Error(err)
+	}
+	t.Setenv(stepsSetting, steps) // as the scripts do that start many runs
 	for _, name := range plan.Profiles {
 		if err := start(context.Background(), []string{"dry-run", "-profile", name, "-workers", "2"}); err != nil {
 			t.Errorf("%s: %v", name, err)

@@ -16,14 +16,18 @@ import tempfile
 import time
 import unittest
 
+import placement_test
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN = "r12261530"
 BUCKET = "chat-load-test-artifacts-x"
-MACHINES = {"app": (6, "c7g.xlarge"), "worker": (3, "c7g.xlarge"), "control": (1, "m7g.xlarge")}
+ZONE_ID = "aps1-az7"  # made up: no such zone
+VCPUS = {"bk300": 300, "bk200": 200}
+TYPES = {"app": "c7g.xlarge", "bookie": "r7g.xlarge", "kafka": "m7g.2xlarge", "media": "c7g.xlarge", "workers": "c7g.xlarge", "control": "m7g.xlarge"}
 IMAGES = [
     f"images/{f}"
-    for f in ("images.env", "app.tar.gz", "cassandra.tar.gz", "kafka.tar.gz", "media.tar.gz", "control.tar.gz",
-              "bin/load", "bin/docker-compose", "bin/jmx-exporter.jar")
+    for f in ("images.env", "app.tar.gz", "bookie.tar.gz", "kafka.tar.gz", "media.tar.gz", "control.tar.gz",
+              "bin/load", "bin/e2e", "bin/docker-compose", "bin/jmx-exporter.jar")
 ]  # fmt: skip
 PARAMETERS = ["log_min_duration_statement", "log_lock_waits", "log_error_verbosity"]
 
@@ -51,6 +55,8 @@ def aws(world, args):
         if "--summarize" in args:
             print(f"\nTotal Objects: {world['evidence'][0]}\n   Total Size: {world['evidence'][1]}")
         return 0 if world["images"] else 1
+    elif command == "s3 cp" and args[-1] == "-":
+        print(world["versions"])
     elif command == "s3 sync":
         for name, text in world["download"].items():
             with open(os.path.join(args[-1], name), "w", encoding="utf-8") as f:
@@ -68,8 +74,14 @@ def aws(world, args):
             print("An error occurred (PendingVerification)", file=sys.stderr)
             return 254
         print("i-" + option["--instance-type"])
-    elif command == "ec2 describe-instances" and "CpuOptions" in option["--query"]:
+    elif command == "ec2 describe-instances" and "CpuOptions" in option.get("--query", ""):
         print(json.dumps(world["others"]))
+    elif command == "ec2 describe-availability-zones":
+        print(world["zone_id"] + "\tavailable")
+    elif command in ("ec2 describe-instances", "ec2 describe-subnets") and "--query" not in args and world["found"]:
+        print(json.dumps(world["found"][args[1] == "describe-subnets"]))
+    elif command == "elasticache describe-cache-clusters" and "ReplicationGroupId" in option["--query"]:
+        print(world["cache"])
     elif command == "ec2 describe-instance-type-offerings":
         print("\t".join(world["types"]))
     elif command == "rds describe-engine-default-parameters":
@@ -77,7 +89,7 @@ def aws(world, args):
     elif command in ("rds describe-orderable-db-instance-options", "elasticache describe-cache-engine-versions"):
         print(world["offers"])
     elif command == "rds describe-db-instances" and "--db-instance-identifier" in args:
-        print(world["zone"])
+        print(world["zone"] + ("\tFalse" if "MultiAZ" in option["--query"] else ""))
     elif command == "rds describe-db-log-files":
         print("error/postgresql.log.2026-12-26-10")
     elif args[1] in ("get-role", "get-user", "get-function"):
@@ -104,6 +116,14 @@ def terraform(world, args):
     return 0
 
 
+def ssh(world, args):
+    """world["ssh"] is the exit code, or one for each command that fails."""
+    codes = world["ssh"]
+    if not isinstance(codes, dict):
+        return codes
+    return next((code for part, code in codes.items() if part in " ".join(args)), 0)
+
+
 def stand_in(tool, args):
     with open(os.environ["WORLD"], encoding="utf-8") as f:
         world = json.load(f)
@@ -119,7 +139,7 @@ def stand_in(tool, args):
     if tool == "curl":
         print(world["address"])
         return 0
-    return {"aws": aws, "terraform": terraform, "ssh": lambda *_: world["ssh"]}[tool](world, args)
+    return {"aws": aws, "terraform": terraform, "ssh": ssh}[tool](world, args)
 
 
 # ---- The tests ----
@@ -129,26 +149,30 @@ def machine(kind, run="r01010000", spot=None, cores=4):
     return {"type": kind, "spot": spot, "cores": cores, "threads": 1, "run": run}
 
 
-def plan():
+def fleet(profile):
+    """The machines of a profile, and what AWS says about them."""
+    planned = placement_test.inventory(profile)
+    for n in planned:
+        n["type"] = TYPES[n["cluster"]]
+    text = json.dumps([planned, *placement_test.answers(planned)])
+    return json.loads(text.replace("ap-south-1x", "ap-south-1a").replace("fixture-A", ZONE_ID))
+
+
+def plan(profile, machines):
     def resource(address, kind, **values):
         return {"address": address, "type": kind, "values": values, "change": {"actions": ["create"]}}
 
-    resources = [
-        resource(f'aws_instance.node["{name}-{i}"]', "aws_instance", instance_type=size, tags={"role": name})
-        for name, (count, size) in MACHINES.items()
-        for i in range(count)
-    ] + [
+    resources = [resource(f'aws_instance.node["{n["name"]}"]', "aws_instance", instance_type=n["type"], tags={"role": n["cluster"]}) for n in machines] + [
         resource("aws_db_instance.postgres", "aws_db_instance", engine_version="18.7", instance_class="db.r7g.large"),
         resource("aws_db_parameter_group.postgres", "aws_db_parameter_group", parameter=[{"name": n} for n in PARAMETERS]),
         resource("aws_elasticache_replication_group.redis", "aws_elasticache_replication_group", engine_version="9.1"),
     ]
     with open(os.path.join(HERE, "prices.json"), encoding="utf-8") as f:
         lines = json.load(f)["lines"]
-    bill = {line["id"]: line["quantity"]["pilot"] for line in lines if line["counted"] == "fleet"}
+    bill = {line["id"]: line["quantity"][profile] for line in lines if line["counted"] == "fleet"}
     return {
-        "variables": {"zone": {"value": "ap-south-1a"}, "standby_zone": {"value": "ap-south-1b"}},
         "planned_values": {
-            "outputs": {"bill": {"value": bill}, "vcpus": {"value": 68}},
+            "outputs": {"bill": {"value": bill}, "vcpus": {"value": VCPUS[profile]}, "inventory": {"value": machines}},
             "root_module": {"resources": resources},
         },
         "resource_changes": resources,
@@ -165,7 +189,7 @@ APPROVALS = [
     ({"runtime": "3599"}, "APPROVED_MAX_RUNTIME_SECONDS is 3599"),
     ({"runtime": "86401"}, "more than a day"),
     ({"reserve": ""}, "CLEANUP_COST_RESERVE_USD is missing"),
-    ({"reserve": "150"}, "leaves nothing"),
+    ({"reserve": "70"}, "leaves nothing"),
 ]
 
 
@@ -174,7 +198,7 @@ class Scripts(unittest.TestCase):
         self.folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.folder)
         for file in os.listdir(HERE):
-            if file.endswith(".sh") or file == "prices.json":
+            if file.endswith(".sh") or file in ("prices.json", "placement.py", "traffic.py", "traffic.json"):
                 shutil.copy(os.path.join(HERE, file), self.folder)
         for folder in ("bin", "guard", "stack"):
             os.mkdir(self.path(folder))
@@ -187,16 +211,21 @@ class Scripts(unittest.TestCase):
         self.write(
             "settings.env",
             f"AWS_PROFILE=test\nACCOUNT_ID=123456789012\nOPERATOR_CIDR=203.0.113.7/32\nSSH_PUBLIC_KEY_FILE={self.path('key.pub')}\n"
-            "APPROVED_MAX_COST_USD=150\nAPPROVED_MAX_RUNTIME_SECONDS=28800\nCLEANUP_COST_RESERVE_USD=10\n",
+            "APPROVED_MAX_COST_USD=70\nAPPROVED_MAX_RUNTIME_SECONDS=21600\nCLEANUP_COST_RESERVE_USD=5\n"
+            # Made up, as a measurement would have found them.
+            "QUALIFIED_SERVER_USERS=9000\nQUALIFIED_WORKER_USERS=20600\nQUALIFIED_WORKER_SENDS=1100\nQUALIFIED_WORKER_CALLS=210\n"
+            f"PLACEMENT_ZONE=ap-south-1a\nPLACEMENT_ZONE_ID={ZONE_ID}\n",
         )
         self.price_date(time.time())
+        # Two prices are not known yet, and up.sh does not start without them. These are made up.
+        traffic = json.loads(self.read("traffic.json"))
+        for rate in traffic["rates"].values():
+            rate["usd"] = 0.01 if rate["usd"] is None else rate["usd"]
+        self.write("traffic.json", json.dumps(traffic))
 
-        ends = utc(time.time() + 2.5 * 3600)
+        ends = utc(time.time() + 4.95 * 3600)
         found = {kind: [] for kind in ("instances", "databases", "caches", "volumes", "addresses", "endpoints")}
         report = {"project": "chat-load-test", "run_id": RUN, "expires_at": ends, "found": found, "deleted": found, "errors": []}
-        machines = sum(count for count, _ in MACHINES.values())
-        everything = {**found, "instances": [f"i-{i}" for i in range(machines)], "databases": ["db"], "caches": ["redis"]}
-        fleet = {"hosts": [{"name": "control", "ip": "10.0.0.10"}, {"name": "app-1", "ip": "10.0.1.11"}] + [{"name": f"x{i}", "ip": "10.0.1.99"} for i in range(machines - 2)]}
         self.world = {
             "account": "123456789012",
             "guard": {"run_id": RUN, "expires_at": ends, "artifact_bucket": BUCKET},
@@ -206,17 +235,21 @@ class Scripts(unittest.TestCase):
             "schedule": "ENABLED",
             "clock": None,  # the run that it is set for, if it is not that of the guard
             "images": IMAGES,
-            "quota": 256.0,
+            "versions": "SERVICES_TAG=x",  # what images.env in the bucket says
+            "quota": 200.0,
             "disks": 50.0,
             "others": [],
             "refused": [],
             "stops": "",
             "address": "203.0.113.7",
-            "types": ["c7g.xlarge", "m7g.xlarge", "t4g.nano"],
+            "types": ["c7g.xlarge", "m7g.xlarge", "m7g.2xlarge", "r7g.xlarge", "t4g.nano"],
             "parameters": PARAMETERS,
             "offers": 1,
             "zone": "ap-south-1a",
-            "plan": plan(),
+            "zone_id": ZONE_ID,
+            "cache": "ap-south-1a",
+            "found": None,  # what describe-instances and describe-subnets say after the start
+            "plan": None,
             "state": [],
             "left": {},
             "free": [],
@@ -227,13 +260,31 @@ class Scripts(unittest.TestCase):
             "fails": [],
             "after": {
                 "stack apply": {
-                    "report": {**report, "found": everything},
-                    "stack": {"fleet": fleet, "control_address": "198.51.100.4", "postgres_id": "chat-load-test-1", "redis_id": "chat-load-test-1"},
+                    "report": report,
+                    "stack": {"control_address": "198.51.100.4", "postgres_id": "chat-load-test-1", "redis_id": "chat-load-test-1"},
                     "state": ["aws_instance.node"],
                 },
                 "stack destroy": {"state": [], "left": {}},
             },
         }  # fmt: skip
+        self.fleet("bk200")
+
+    def fleet(self, profile, planned=lambda machines: None, found=lambda instances, subnets: None):
+        """The world for one of the two fleets, as it should be, and then with changes."""
+        machines, instances, subnets = fleet(profile)
+        planned(machines)
+        found(instances["Reservations"][0]["Instances"], subnets["Subnets"])
+        made = self.world["after"].get("stack apply", self.world)
+        made["stack"] = {**made["stack"], "fleet": {"hosts": machines}}
+        made["report"] = {**self.world["report"], "found": {
+            **{kind: [] for kind in ("volumes", "addresses")}, "instances": [f"i-{i}" for i in range(len(machines))],
+            "databases": ["db"], "caches": ["redis"], "endpoints": ["vpce-1", "vpce-2", "vpce-3"],
+        }}  # fmt: skip
+        self.world.update(quota=float(VCPUS[profile]), plan=plan(profile, machines), found=[instances, subnets])
+
+    def settings(self, **values):
+        lines = [line for line in self.read("settings.env").splitlines() if line.partition("=")[0] not in values]
+        self.write("settings.env", "\n".join([*lines, *(f"{name}={value}" for name, value in values.items() if value is not None), ""]))
 
     def path(self, *parts):
         return os.path.join(self.folder, *parts)
@@ -247,10 +298,13 @@ class Scripts(unittest.TestCase):
         with open(self.path(name), encoding="utf-8") as f:
             return f.read()
 
-    def approve(self, cost="150", runtime="28800", reserve="10"):
-        others = [line for line in self.read("settings.env").splitlines() if not line.startswith(("APPROVED_", "CLEANUP_"))]
-        self.write("settings.env", "\n".join([*others, f"APPROVED_MAX_COST_USD={cost}", f"APPROVED_MAX_RUNTIME_SECONDS={runtime}",
-                                              f"CLEANUP_COST_RESERVE_USD={reserve}", ""]))  # fmt: skip
+    def approve(self, cost="70", runtime="21600", reserve="5"):
+        self.settings(APPROVED_MAX_COST_USD=cost, APPROVED_MAX_RUNTIME_SECONDS=runtime, CLEANUP_COST_RESERVE_USD=reserve)
+
+    def ends_in(self, hours):
+        at = utc(time.time() + hours * 3600)
+        for where in (self.world["guard"], self.world["report"], self.world["after"]["stack apply"]["report"]):
+            where["expires_at"] = at
 
     def price_date(self, seconds):
         prices = json.loads(self.read("prices.json"))
@@ -269,8 +323,8 @@ class Scripts(unittest.TestCase):
         )  # fmt: skip
         return done.returncode, done.stdout, self.read("calls")
 
-    def up(self, *args, typed=RUN + "\n", **env):
-        return self.script("up.sh", "--profile", "pilot", "--approve-spend", *args, typed=typed, **env)
+    def up(self, *args, profile="bk200", typed=RUN + "\n", **env):
+        return self.script("up.sh", "--profile", profile, "--approve-spend", *args, typed=typed, PAUSE="0", **env)
 
     def refuses(self, result, why):
         code, text, calls = result
@@ -280,45 +334,73 @@ class Scripts(unittest.TestCase):
 
 
 class Up(Scripts):
+    says = {"bk300": "70 machines, 300 vCPUs", "bk200": "47 machines, 200 vCPUs"}
+
     def test_makes_the_machines(self):
-        code, text, calls = self.up()
-        self.assertEqual(code, 0, text)
-        self.assertIn("6 x c7g.xlarge for app\n", text)  # the list of machines
-        self.assertIn("PostgreSQL with a standby", text)  # the bill
-        self.assertLess(calls.index("lambda invoke"), calls.index("stack apply"))
-        self.assertNotIn("reboot-db-instance", calls)
-        given = json.loads(self.read("stack/run.auto.tfvars.json"))
-        self.assertEqual((given["run_id"], given["expires_at"]), (RUN, self.world["guard"]["expires_at"]))
-        self.assertEqual(json.loads(self.read(f".run/runs/{RUN}.json"))["profile"], "pilot")
-        self.assertIn("Host app-1\n  HostName 10.0.1.11\n  ProxyJump control\n", self.read(".run/ssh_config"))
-        self.assertIn("Host control\n  HostName 198.51.100.4\n", self.read(".run/ssh_config"))
-
-    def test_storage_mode(self):
-        for line, want in [("", "journal"), ("STORAGE_MODE=\n", "journal"), ("STORAGE_MODE=today\n", "today"), ("STORAGE_MODE=split\n", "split")]:
-            with self.subTest(line):
-                settings = self.read("settings.env")
-                self.write("settings.env", settings + line)
-                code, text, _ = self.up()
-                self.write("settings.env", settings)
+        for profile, servers in (("bk300", 44), ("bk200", 23)):
+            with self.subTest(profile):
+                shutil.rmtree(self.path(".run"), ignore_errors=True)
+                self.fleet(profile)
+                self.approve(cost={"bk300": "150", "bk200": "70"}[profile])
+                code, text, calls = self.up(profile=profile)
                 self.assertEqual(code, 0, text)
-                self.assertIn(f"Storage mode of Chat: {want}\n", text)
-                self.assertEqual(json.loads(self.read("stack/run.auto.tfvars.json"))["storage_mode"], want)
-        self.write("settings.env", settings + "STORAGE_MODE=jurnal\n")
-        self.refuses(self.up(), "STORAGE_MODE must be today, split or journal")
+                self.assertEqual(text.count(f"{self.says[profile]}, all in ap-south-1a ({ZONE_ID})"), 2, text)  # before and after
+                self.assertIn(f"{VCPUS[profile]} vCPUs, of at most 300, with the workers and the control host.", text)
+                self.assertIn(f"{servers} x c7g.xlarge for app\n", text)  # the list of machines
+                self.assertIn("services of AWS and not in this number", text)
+                self.assertNotIn("LOOK AT THIS FIRST", text)
+                self.assertLess(calls.index("lambda invoke"), calls.index("stack apply"))
+                given = json.loads(self.read("stack/run.auto.tfvars.json"))
+                self.assertEqual((given["run_id"], given["expires_at"], given["profile"]), (RUN, self.world["guard"]["expires_at"], profile))
+                self.assertEqual((given["zone"], given["zone_id"], given["standby_zone"]), ("ap-south-1a", ZONE_ID, "ap-south-1b"))
+                self.assertEqual(given["caps"], {"server_users": 9000, "worker_users": 20600, "worker_sends": 1100, "worker_calls": 210})
+                self.assertEqual((given["keep_history"], given["chat_lanes"], given["chat_threads"]), (False, True, None))
+                self.assertEqual(json.loads(self.read(f".run/runs/{RUN}.json"))["profile"], profile)
+                self.assertRegex(self.read(".run/ssh_config"), r"Host app-1\n  HostName 10\.0\.1\.\d+\n  ProxyJump control\n")
+                self.assertIn("Host control\n  HostName 198.51.100.4\n", self.read(".run/ssh_config"))
 
-    def test_moves_the_database_into_the_right_zone(self):
-        self.world["zone"] = "ap-south-1b"
-        code, text, calls = self.up()
-        self.assertEqual(code, 0, text)
-        self.assertIn("reboot-db-instance --db-instance-identifier chat-load-test-1 --force-failover", calls)
+    def test_the_switches(self):
+        for lanes, on in (("true", True), ("false", False)):
+            with self.subTest(lanes=lanes):
+                self.settings(KEEP_HISTORY="true", CHAT_LANES=lanes, CHAT_THREADS="4")
+                code, text, _ = self.up()
+                self.assertEqual(code, 0, text)
+                self.assertIn("all stay for 30 days", text)
+                # Nobody has measured anything without the lanes, so this is never silent.
+                self.assertEqual("CHAT_LANES is false." in text, not on, text)
+                given = json.loads(self.read("stack/run.auto.tfvars.json"))
+                self.assertEqual((given["keep_history"], given["chat_lanes"], given["chat_threads"]), (True, on, 4))
 
-    def test_a_refused_change_of_places_does_not_hide_the_way_in(self):
-        self.world["zone"] = "ap-south-1b"
-        self.world["fails"] = ["reboot-db-instance"]
-        code, text, _ = self.up()
-        self.assertEqual(code, 0, text)
-        self.assertIn("IT DID NOT CHANGE", text)
-        self.assertIn("Host control\n", self.read(".run/ssh_config"))
+    def test_never_more_than_300_vcpus(self):
+        """Whatever the account allows, and whoever has changed the fleet."""
+        self.approve(cost="150")
+        for name, planned, vcpus, why in [
+            ("Terraform counts more", lambda machines: None, 304, "This would have 304 vCPUs. The most for a run is 300, and nothing raises it."),
+            ("one server more", lambda m: m.append({**m[0], "name": "app-45", "ip": "10.0.1.200"}), 300, "304 vCPUs, and the most for a run is 300"),
+            ("nobody has counted", lambda machines: None, None, "This would have null vCPUs"),
+        ]:
+            with self.subTest(name):
+                self.fleet("bk300", planned=planned)
+                self.world["quota"] = 5000.0
+                self.world["plan"]["planned_values"]["outputs"]["vcpus"]["value"] = vcpus
+                self.refuses(self.up(profile="bk300"), why)
+        for option in (("-var", "app=45"), ("--vcpus", "400"), ("--most", "400")):
+            with self.subTest(option):
+                result = self.up(*option, profile="bk300")
+                self.refuses(result, "unknown option")
+                self.assertEqual(result[2], "", "it asked AWS something")
+
+    def test_never_asks_aws_for_more(self):
+        self.fleet("bk300")
+        self.approve(cost="150")
+        self.world["quota"] = 200.0
+        code, text, calls = self.up(profile="bk300")
+        self.refuses((code, text, calls), "needs 300 vCPUs, and the account may use 200.0. bk200 is the same load on 200.")
+        self.assertNotIn("request-service-quota-increase", calls)
+        for file in os.listdir(HERE):
+            if file.endswith((".sh", ".py")) and file != "operator_test.py":
+                with open(os.path.join(HERE, file), encoding="utf-8") as f:
+                    self.assertNotIn("quota-increase", f.read(), file)
 
     def test_keys_from_a_file(self):
         """The scripts take keys from a file as text, and then use no profile."""
@@ -353,19 +435,19 @@ class Up(Scripts):
         self.refuses(self.up(), "both empty")
 
     def test_needs_the_approval_before_anything_else(self):
-        result = self.script("up.sh", "--profile", "pilot", typed=RUN + "\n")
+        result = self.script("up.sh", "--profile", "bk200", typed=RUN + "\n")
         self.refuses(result, "--approve-spend")
         self.assertEqual(result[2], "", "it asked AWS something")
 
     def test_refuses(self):
         now = time.time()
-        report = self.world["report"]
+        report, guard = self.world["report"], self.world["guard"]
         for name, change, why in [
             ("another account", {"account": "999999999999"}, "another account"),
             ("no switch", {"guard": {}}, "Run arm.sh first"),
-            ("too long", {"guard": {**self.world["guard"], "expires_at": utc(now + 6.2 * 3600)}}, "more than 6 hours"),
-            ("too short", {"guard": {**self.world["guard"], "expires_at": utc(now + 1800)}}, "less than an hour"),
-            ("over", {"guard": {**self.world["guard"], "expires_at": utc(now - 60)}}, "less than an hour"),
+            ("too long", {"guard": {**guard, "expires_at": utc(now + 6.2 * 3600)}}, "more than 6 hours"),
+            ("too short", {"guard": {**guard, "expires_at": utc(now + 1800)}}, "less than an hour"),
+            ("over", {"guard": {**guard, "expires_at": utc(now - 60)}}, "less than an hour"),
             ("switch for another run", {"report": {**report, "run_id": "r01010000"}}, "dead-man switch does not work"),
             ("switch for another time", {"report": {**report, "expires_at": utc(now)}}, "dead-man switch does not work"),
             ("switch that cannot look", {"report": {**report, "errors": ["databases: denied"]}}, "dead-man switch does not work"),
@@ -375,12 +457,25 @@ class Up(Scripts):
             ("no room for disks", {"disks": 1.0}, "GB of gp3 disks, and the account may use 1.0 TiB"),
             ("no images", {"images": []}, "images.env is not in the bucket"),
             ("one image missing", {"images": IMAGES[:-1]}, "bin/jmx-exporter.jar is not in the bucket"),
-            ("small quota", {"quota": 5.0}, "needs 68 vCPUs, and the account may use 5"),
-            ("an old run", {"others": [machine("c7g.xlarge")] * 48}, "use 192 of its 256"),
+            ("no archive for the bookies", {"images": [i for i in IMAGES if "bookie" not in i]}, "bookie.tar.gz is not in the bucket"),
+            ("small quota", {"quota": 5.0}, "needs 200 vCPUs, and the account may use 5"),
+            ("one vCPU too few", {"quota": 199.0}, "needs 200 vCPUs, and the account may use 199"),
+            ("an old run", {"others": [machine("c7g.xlarge")]}, "use 4 of its 200"),
             ("no such machines", {"types": ["m7g.xlarge"]}, "ap-south-1a has no c7g.xlarge"),
+            ("the zone lacks a type", {"types": ["c7g.xlarge", "m7g.xlarge", "r7g.xlarge"]}, "ap-south-1a has no m7g.2xlarge"),
             ("no such database", {"offers": 0}, "RDS does not offer PostgreSQL 18.7 on db.r7g.large"),
             ("fixed parameter", {"parameters": PARAMETERS[1:]}, "RDS does not let us set log_min_duration_statement"),
             ("bad plan", {"fails": ["stack plan "]}, ""),
+            ("the id is another zone here", {"zone_id": "aps1-az8"}, f"AWS does not say that ap-south-1a is {ZONE_ID}"),
+            # Nobody starts a fleet of this size without an answer to these.
+            ("AWS does not say what the id is", {"fails": ["describe-availability-zones"]}, "but: nothing"),
+            ("no right to see quotas", {"fails": ["service-quotas get-service-quota --service-code ec2"]}, "does not start without knowing it"),
+            ("no quota", {"quota": None}, "does not start without knowing it"),
+            ("no right to see machines", {"fails": ["CpuOptions"]}, "how many vCPUs other machines use now"),
+            ("an unclear answer about machines", {"others": {"Message": "?"}}, "how many vCPUs other machines use now"),
+            ("no zones", {"types": []}, "which machines ap-south-1a has"),
+            ("no right to see zones", {"fails": ["describe-instance-type-offerings"]}, "which machines ap-south-1a has"),
+            ("no versions", {"offers": ""}, "whether it has PostgreSQL 18.7"),
         ]:
             with self.subTest(name):
                 before = dict(self.world)
@@ -388,208 +483,202 @@ class Up(Scripts):
                 self.refuses(self.up(), why)
                 self.world = before
 
+    def test_refuses_settings(self):
+        for name, change, why in [
+            ("no zone", {"PLACEMENT_ZONE": None, "PLACEMENT_ZONE_ID": None}, "Nobody guesses them"),
+            ("no id", {"PLACEMENT_ZONE_ID": None}, "Nobody guesses them"),
+            ("a zone of another region", {"PLACEMENT_ZONE": "ap-southeast-2a"}, "Nobody guesses them"),
+            ("no caps", {f"QUALIFIED_{n}": None for n in ("SERVER_USERS", "WORKER_USERS", "WORKER_SENDS", "WORKER_CALLS")},
+             "QUALIFIED_SERVER_USERS QUALIFIED_WORKER_USERS QUALIFIED_WORKER_SENDS QUALIFIED_WORKER_CALLS"),
+            ("one cap is a word", {"QUALIFIED_SERVER_USERS": "many"}, "above 0: QUALIFIED_SERVER_USERS."),
+            ("one cap is 0", {"QUALIFIED_WORKER_CALLS": "0"}, "above 0: QUALIFIED_WORKER_CALLS."),
+            ("a wrong switch for the history", {"KEEP_HISTORY": "yes"}, "KEEP_HISTORY must be true or false"),
+            ("a wrong switch for the lanes", {"CHAT_LANES": "1"}, "CHAT_LANES must be true or false"),
+            ("too many threads", {"CHAT_THREADS": "5"}, "CHAT_THREADS must be 1 to 4"),
+            ("above the most it may cost", {"APPROVED_MAX_COST_USD": "81"}, "more than 80 USD"),
+            ("too little is approved", {"APPROVED_MAX_COST_USD": "20"}, "That is more than what is approved"),
+        ]:  # fmt: skip
+            with self.subTest(name):
+                before = self.read("settings.env")
+                self.settings(**change)
+                self.refuses(self.up(), why)
+                self.write("settings.env", before)
+        for profile in ("", "pilot", "bk400", "bk200 "):
+            with self.subTest(profile=profile):
+                self.refuses(self.up(profile=profile), "--profile must be bk300 or bk200")
+
+    def test_a_planned_machine_is_elsewhere_or_missing(self):
+        for planned, why in [
+            (lambda m: m[4].update(zone="ap-south-1b"), f"would not all be in {ZONE_ID}"),
+            (lambda m: m[4].update(zone_id="aps1-az8"), f"would not all be in {ZONE_ID}"),
+            (lambda m: m.pop(), "46 machines"),
+        ]:
+            with self.subTest(why):
+                self.fleet("bk200", planned=planned)
+                self.refuses(self.up(), why)
+
+    def test_needs_every_price(self):
+        traffic = json.loads(self.read("traffic.json"))
+        traffic["rates"]["interface-endpoint"]["usd"] = None
+        self.write("traffic.json", json.dumps(traffic))
+        self.refuses(self.up(), "no price for interface-endpoint")
+
     def test_goes_on_if_aws_does_not_answer(self):
         for name, change, why in [
-            ("no right to see quotas", {"fails": ["service-quotas"]}, "how many vCPUs the account may use"),
-            ("no quota", {"quota": None}, "how many vCPUs the account may use"),
-            ("no right to see machines", {"fails": ["CpuOptions"]}, "how many vCPUs other machines use now"),
-            ("an unclear answer about machines", {"others": {"Message": "?"}}, "how many vCPUs other machines use now"),
             ("no quota for disks", {"disks": "null"}, "how many TiB of gp3 disks"),
-            ("no zones", {"types": []}, "which machines ap-south-1a has"),
-            ("no right to see zones", {"fails": ["describe-instance-type-offerings"]}, "which machines ap-south-1a has"),
-            ("no versions", {"offers": ""}, "whether it has PostgreSQL 18.7"),
             ("no right to see versions", {"fails": ["describe-cache-engine-versions"]}, "whether it has Valkey 9.1"),
             ("no parameters", {"parameters": []}, "which settings of PostgreSQL"),
             ("no right to see parameters", {"fails": ["describe-engine-default-parameters"]}, "which settings of PostgreSQL"),
             ("another address", {"address": "198.51.100.9"}, "Your address is 198.51.100.9"),
-            ("too early", {"guard": {**self.world["guard"], "expires_at": utc(time.time() + 1.5 * 3600)}}, "too early for the whole plan"),
+            ("too early", {}, "too early for the whole plan"),
         ]:
             with self.subTest(name):
-                before = dict(self.world)
+                shutil.rmtree(self.path(".run"), ignore_errors=True)
+                before = json.loads(json.dumps(self.world))
                 self.world.update(change)
-                if "guard" in change:
-                    self.world["report"] = {**self.world["report"], "expires_at": change["guard"]["expires_at"]}
-                    self.world["after"]["stack apply"]["report"]["expires_at"] = change["guard"]["expires_at"]
+                if name == "too early":
+                    self.ends_in(4.5)
                 code, text, calls = self.up()
                 self.assertEqual(code, 0, text)
                 self.assertIn(why, text)
                 self.assertLess(text.index("LOOK AT THIS FIRST"), text.index("Type the name"))
                 self.assertIn("stack apply", calls)
                 self.world = before
-        self.assertNotIn("LOOK AT THIS FIRST", self.up()[1])
 
     def test_refuses_old_prices(self):
-        for days in (31, -2):
+        # The load tool refuses older ones than 14 days.
+        for days in (14, -2):
             with self.subTest(days=days):
                 self.price_date(time.time() - days * 86400)
-                self.refuses(self.up(), "not within the last 30 days")
+                self.refuses(self.up(), "not within the last 13 days")
+        self.price_date(time.time() - 12 * 86400)
+        code, text, _ = self.up()
+        self.assertEqual(code, 0, text)
 
     def test_refuses_without_the_name(self):
         for typed in ("", "yes\n", "\n"):
             with self.subTest(typed=typed):
                 self.refuses(self.up(typed=typed), "")
 
-    def test_counts_earlier_runs(self):
-        bill = self.world["plan"]["planned_values"]["outputs"]["bill"]["value"]
-        now = time.time()
-
-        def earlier(hours):
-            run = {"run_id": "r12250900", "profile": "climb", "expires_at": utc(now - 3600), "started": now - 3600 - hours * 3600, "ended": now - 3600, "bill": bill}
-            self.write(".run/runs/r12250900.json", json.dumps(run))
-
-        earlier(2)
-        self.assertEqual(self.up()[0], 0)
-        os.remove(self.path(f".run/runs/{RUN}.json"))
-        earlier(12)
-        self.refuses(self.up(), "90% of the budget or more")
-        code, text, _ = self.up(LOAD_TEST_BUDGET_USD="120")
-        self.assertEqual(code, 0, text)
-
-    def test_the_limit_is_45_and_not_a_cent_less(self):
-        # A stand-in for cost.sh, which gives these sums for the run before and this one.
-        self.write("cost.sh", '#!/bin/sh\ncase "$*" in *bill-of-run*) echo "$EARLIER" ;; *) echo "$NOW" ;; esac\n')
-        os.chmod(self.path("cost.sh"), 0o755)
-        self.write(".run/runs/r12250900.json", json.dumps({"profile": "pilot", "expires_at": utc(0), "started": 0, "bill": {}}))
-        for earlier, now, allowed in [
-            ("0", "44.99", True), ("0", "45.00", False), ("0", "45.01", False), ("32.27", "12.72", True),
-            ("32.28", "12.72", False), ("44.9", "0.1", False), ("22.5", "22.49", True), ("45", "0.5", False),
-        ]:  # fmt: skip
-            with self.subTest(earlier=earlier, now=now):
-                result = self.up(EARLIER=earlier, NOW=now)
-                if allowed:
-                    self.assertEqual(result[0], 0, result[1])
-                    os.remove(self.path(f".run/runs/{RUN}.json"))
-                else:
-                    self.refuses(result, "90% of the budget or more")
-
     def test_counts_half_an_hour_for_the_deletion(self):
-        code, text, _ = self.up()  # its end is in 2.5 hours
+        code, text, _ = self.up()  # its end is in 4.95 hours
         self.assertEqual(code, 0, text)
-        self.assertIn("pilot for 3 hours", text)
+        self.assertIn("bk200 for 5.45 hours", text)
 
     def test_counts_a_run_that_stopped_halfway(self):
-        self.world["fails"] = ["stack apply "]
+        run = {"run_id": "r12250900", "profile": "bk300", "expires_at": utc(time.time() - 3600), "started": time.time() - 5 * 3600, "bill": {}}
+        self.write(".run/runs/r12250900.json", json.dumps(run))  # nobody has noted its end
         code, text, _ = self.up()
-        self.assertNotEqual(code, 0)
-        self.assertIn("what is there costs money", text)
-        # Nobody has noted its end, and the switch is set for the next run.
-        self.world["fails"] = []
-        self.world["guard"]["run_id"] = self.world["report"]["run_id"] = "r12261900"
-        code, text, _ = self.up(typed="r12261900\n")
         self.assertEqual(code, 0, text)
-        full = subprocess.run([self.path("cost.sh"), "pilot", "--total"], capture_output=True, text=True, check=True).stdout.strip()
-        # It began some seconds later than its switch was set.
-        self.assertAlmostEqual(float(re.search(r"Earlier runs: ([\d.]+) USD", text)[1]), float(full), delta=0.03)
+        want = subprocess.run([self.path("cost.sh"), "bk300", "--hours", "4.5", "--bill", "/dev/stdin", "--total"], input="{}", capture_output=True, text=True, check=True).stdout
+        self.assertAlmostEqual(float(re.search(r"Earlier runs: ([\d.]+) USD, of them 0 with bk200", text)[1]), float(want), delta=0.03)
 
     def test_counts_a_run_from_its_first_call(self):
-        run = {"run_id": RUN, "profile": "pilot", "expires_at": self.world["guard"]["expires_at"], "started": time.time() - 3 * 3600, "bill": {}}
+        run = {"run_id": RUN, "profile": "bk200", "expires_at": self.world["guard"]["expires_at"], "started": time.time() - 3600, "bill": {}}
         self.write(f".run/runs/{RUN}.json", json.dumps(run))
         code, text, _ = self.up()
         self.assertEqual(code, 0, text)
-        self.assertIn("pilot for 6 hours", text)
+        self.assertIn("bk200 for 6.45 hours", text)
         self.assertAlmostEqual(json.loads(self.read(f".run/runs/{RUN}.json"))["started"], run["started"])
 
-    def test_break250_needs_a_new_budget(self):
-        for profile in ("break250", "break250x"):
-            args = ("--profile", profile, "--approve-spend")
-            for budget in ({}, {"LOAD_TEST_BUDGET_USD": "50"}):
-                with self.subTest(profile, budget=budget):
-                    self.refuses(self.script("up.sh", *args, typed=RUN + "\n", **budget), f"{profile} is not part of the budget")
-        code, text, _ = self.script("up.sh", *args, typed=RUN + "\n", LOAD_TEST_BUDGET_USD="100")
-        self.assertEqual(code, 0, text)
-
-    def axes(self, **env):
-        self.world["plan"]["planned_values"]["outputs"]["vcpus"]["value"] = 200
-        return self.script("up.sh", "--profile", "axes250", "--approve-spend", typed=RUN + "\n", **env)
-
-    def ends_in(self, hours):
-        at = utc(time.time() + hours * 3600)
-        self.world["guard"]["expires_at"] = self.world["report"]["expires_at"] = at
-        self.world["after"]["stack apply"]["report"]["expires_at"] = at
-
-    def test_nothing_starts_without_an_approval(self):
-        for change, why in APPROVALS:
-            for profile in ("axes250", "pilot") if change in ({"cost": ""}, {"runtime": ""}, {"reserve": ""}) else ("axes250",):
-                with self.subTest(change, profile=profile):
-                    self.approve(**change)
-                    self.refuses(self.script("up.sh", "--profile", profile, "--approve-spend", typed=RUN + "\n"), why)
-        self.approve(runtime="21599")
-        self.refuses(self.axes(), "APPROVED_MAX_RUNTIME_SECONDS is 21599, and this needs 21600")
-
-    def test_axes250_may_take_the_approved_time(self):
-        self.ends_in(7.9)
-        code, text, _ = self.axes()
-        self.assertEqual(code, 0, text)
-        self.assertIn("Approved: 150 USD, with 10 of them only for the cleanup, and 8 hours.", text)
-        given = json.loads(self.read("stack/run.auto.tfvars.json"))["approval"]
-        self.assertEqual(given, {
-            "soft_budget_usd": 100, "approved_max_cost_usd": 150, "nominal_runtime_seconds": 21600,
-            "approved_max_runtime_seconds": 28800, "guaranteed_cleanup_reserve_seconds": 3600, "cleanup_cost_reserve_usd": 10,
-        })  # fmt: skip
-        self.refuses(self.up(), "in more than 6 hours")  # the other profiles
-        self.ends_in(8.1)
-        self.refuses(self.axes(), "in more than 8 hours")
-
-    def test_axes250_needs_newer_prices(self):
-        self.price_date(time.time() - 15 * 86400)
-        self.refuses(self.axes(), "not within the last 13 days")
-        self.price_date(time.time() - 12 * 86400)
-        code, text, _ = self.axes()
-        self.assertEqual(code, 0, text)
-
-    def test_axes250_needs_all_200_vcpus(self):
-        self.world["quota"] = 199.0
-        self.refuses(self.axes(), "needs 200 vCPUs, and the account may use 199")
-        self.world["quota"] = 200.0
-        for others, used in [
-            ([machine("c7g.large", run="first", cores=2)], 2),  # first-machines.sh
-            ([machine("m5.large", run=None, cores=1)], 1),  # somebody else
-            ([machine("r7g.xlarge"), machine("c7g.xlarge")], 8),
-            ([], 0),
-            ([machine("c7g.xlarge", run=RUN)] * 48, 0),  # up.sh for the second time
-            ([machine("c7g.xlarge", spot="spot"), machine("g5g.xlarge")], 0),  # they have quotas of their own
-        ]:
-            with self.subTest(used=used, others=len(others)):
-                self.world["others"] = others
-                result = self.axes()
-                if used:
-                    self.refuses(result, f"use {used} of its 200")
-                else:
-                    self.assertEqual(result[0], 0, result[1])
-                    self.assertNotIn("other machines use now", result[1])
-
-    def test_axes250_says_when_it_began_and_what_was_spent(self):
+    def test_says_when_it_began_and_what_was_spent(self):
         # A stand-in for cost.sh: the sums of the runs before, and of this one.
         self.write("cost.sh", '#!/bin/sh\ncase "$*" in *bill-of-run*) echo 12.5 ;; *) echo "$NOW" ;; esac\n')
         os.chmod(self.path("cost.sh"), 0o755)
-        for name, profile in [("r12250900", "axes250"), ("r12250800", "pilot")]:
+        for name, profile in [("r12250900", "bk200"), ("r12250800", "bk300")]:
             self.write(f".run/runs/{name}.json", json.dumps({"profile": profile, "expires_at": utc(0), "started": 0, "bill": {}}))
-        self.refuses(self.axes(NOW="127.51"), "more than what is approved without the reserve for the cleanup")
-        code, text, _ = self.axes(NOW="127.50")
+        self.refuses(self.up(NOW="52.51"), "more than what is approved without the reserve for the cleanup")
+        code, text, _ = self.up(NOW="52.50")
         self.assertEqual(code, 0, text)
-        self.assertIn("Note: this is above the planned 100 USD. It ends nothing.", text)
+        self.assertIn("Note: this is above the planned 40 USD. It ends nothing.", text)
         given = json.loads(self.read("stack/run.auto.tfvars.json"))
         self.assertEqual(given["spent"], 12.5)
         began = json.loads(self.read(f".run/runs/{RUN}.json"))["started"]
         self.assertEqual(given["began"], utc(began))
         # The same command again, to go on: it began at the same time.
-        code, text, _ = self.axes(NOW="87.5")
+        code, text, _ = self.up(NOW="27.5")
         self.assertEqual(code, 0, text)
         self.assertNotIn("Note:", text)
         self.assertEqual(json.loads(self.read("stack/run.auto.tfvars.json")), given)
 
-    def test_warns_if_the_switch_misses_an_endpoint(self):
-        self.world["plan"]["planned_values"]["outputs"]["bill"]["value"]["repair/endpoint"] = 3
-        self.assertIn("DOES NOT SEE EVERYTHING", self.axes()[1])
-        self.world["after"]["stack apply"]["report"]["found"]["endpoints"] = ["a", "b", "c"]
-        code, text, _ = self.axes()
-        self.assertEqual(code, 0, text)
+    def test_nothing_starts_without_an_approval(self):
+        for change, why in APPROVALS:
+            with self.subTest(change):
+                self.approve(**change)
+                self.refuses(self.up(), why)
+        self.approve(runtime="17999")
+        self.refuses(self.up(), "APPROVED_MAX_RUNTIME_SECONDS is 17999, and this needs 18000")
 
-    def test_warns_if_the_switch_misses_a_machine(self):
-        self.world["after"]["stack apply"]["report"]["found"]["instances"].pop()
+    def test_may_take_the_approved_time(self):
+        self.ends_in(5.9)
         code, text, _ = self.up()
-        self.assertNotEqual(code, 0)
-        self.assertIn("DOES NOT SEE EVERYTHING", text)
+        self.assertEqual(code, 0, text)
+        self.assertIn("Approved: 70 USD, with 5 of them only for the cleanup, and 6 hours.", text)
+        given = json.loads(self.read("stack/run.auto.tfvars.json"))["approval"]
+        self.assertEqual(given, {
+            "soft_budget_usd": 40, "approved_max_cost_usd": 70, "nominal_runtime_seconds": 18000,
+            "approved_max_runtime_seconds": 21600, "guaranteed_cleanup_reserve_seconds": 3600, "cleanup_cost_reserve_usd": 5,
+        })  # fmt: skip
+        self.ends_in(6.1)
+        self.refuses(self.up(), "in more than 6 hours")
+
+    def test_only_some_machines_of_others_count(self):
+        for others, used in [
+            ([machine("c7g.large", run="first", cores=2)], 2),  # first-machines.sh
+            ([machine("m5.large", run=None, cores=1)], 1),  # somebody else
+            ([machine("r7g.xlarge"), machine("c7g.xlarge")], 8),
+            ([], 0),
+            ([machine("c7g.xlarge", run=RUN)] * 47, 0),  # up.sh for the second time
+            ([machine("c7g.xlarge", spot="spot"), machine("g5g.xlarge")], 0),  # they have quotas of their own
+        ]:
+            with self.subTest(used=used, others=len(others)):
+                self.world["others"] = others
+                result = self.up()
+                if used:
+                    self.refuses(result, f"use {used} of its 200")
+                else:
+                    self.assertEqual(result[0], 0, result[1])
+
+    def test_does_not_delete_a_run_that_was_there_before(self):
+        self.assertEqual(self.up()[0], 0)
+        self.world["fails"] = ["describe-subnets"]
+        code, text, calls = self.up()
+        self.assertNotEqual(code, 0, text)
+        self.assertIn("Nothing is deleted, because", text)
+        self.assertNotIn("stack destroy", calls)
+
+    def test_deletes_all_of_it_if_something_is_elsewhere(self):
+        for name, found, change, why in [
+            ("a machine in another zone", lambda m, s: m[3].update(Placement={"AvailabilityZone": "ap-south-1b"}), {}, "zone_id is 'ap-south-1b'"),
+            ("a bookie in another zone", lambda m, s: m[24].update(Placement={"AvailabilityZone": "ap-south-1b"}), {}, "bookie-1"),
+            ("a subnet in another zone", lambda m, s: s[1].update(AvailabilityZoneId="aps1-az8"), {}, "subnet_zone_id is 'aps1-az8'"),
+            ("a machine is missing", lambda m, s: m.pop(), {}, "46 machines"),
+            ("PostgreSQL is elsewhere", lambda m, s: None, {"zone": "ap-south-1b"}, "PostgreSQL is not alone in ap-south-1a"),
+            ("Valkey is elsewhere", lambda m, s: None, {"cache": "ap-south-1b"}, "Valkey is not one server in ap-south-1a"),
+            ("Terraform stopped halfway", lambda m, s: None, {"fails": ["apply"]}, "Not everything could be made"),
+            ("AWS does not answer", lambda m, s: None, {"fails": ["describe-subnets"]}, "does not show everything"),
+        ]:
+            with self.subTest(name):
+                shutil.rmtree(self.path(".run"), ignore_errors=True)  # each is the first call
+                before = json.loads(json.dumps(self.world))
+                self.fleet("bk200", found=found)
+                self.world.update(change)
+                code, text, calls = self.up()
+                self.assertNotEqual(code, 0, text)
+                self.assertIn(why, text)
+                self.assertIn("everything is deleted now", text)
+                self.assertGreater(calls.index("stack destroy"), calls.index("stack apply"))
+                self.assertNotIn("The machines need about", text)
+                self.world = before
+
+    def test_warns_if_the_switch_misses_something(self):
+        for kind in ("instances", "databases", "caches", "endpoints"):
+            with self.subTest(kind):
+                self.fleet("bk200")
+                self.world["after"]["stack apply"]["report"]["found"][kind].pop()
+                code, text, _ = self.up()
+                self.assertNotEqual(code, 0)
+                self.assertIn("DOES NOT SEE EVERYTHING", text)
 
 
 class Arm(Scripts):
@@ -616,7 +705,7 @@ class Arm(Scripts):
         code, text, _ = self.script("arm.sh", "--approved")
         self.assertEqual(code, 0, text)
         given = json.loads(self.read("guard/run.auto.tfvars.json"))
-        self.assertLess(abs(_seconds(given["expires_at"]) - time.time() - 8 * 3600), 60)
+        self.assertLess(abs(_seconds(given["expires_at"]) - time.time() - 6 * 3600), 60)
 
     def test_refuses_without_an_approval(self):
         for change, why in APPROVALS:
@@ -624,14 +713,14 @@ class Arm(Scripts):
                 with self.subTest(change, args=args):
                     self.approve(**change)
                     self.refuses(self.script("arm.sh", *args), why)
-        self.approve(runtime="21599")
-        self.refuses(self.script("arm.sh", "--approved"), "is 21599, and this needs 21600")
+        self.approve(runtime="17999")
+        self.refuses(self.script("arm.sh", "--approved"), "is 17999, and this needs 18000")
         self.approve(runtime="9000")
         self.assertEqual(self.script("arm.sh", "--hours", "2.5")[0], 0)
         self.refuses(self.script("arm.sh", "--hours", "2.51"), "is 9000, and this needs 9036")
         # It must hold whatever is in prices.json.
         prices = json.loads(self.read("prices.json"))
-        prices["axes250"]["approval"]["guaranteed_cleanup_reserve_seconds"] = 3599
+        prices["bk300"]["approval"]["guaranteed_cleanup_reserve_seconds"] = 3599
         self.write("prices.json", json.dumps(prices))
         self.refuses(self.script("arm.sh", "--approved"), "less than 3600")
 
@@ -660,7 +749,7 @@ class Limit(Scripts):
         for setting, want in [("", None), ("PERMISSIONS_BOUNDARY=\n", None), ("PERMISSIONS_BOUNDARY=some-limit\n", "some-limit")]:
             with self.subTest(setting):
                 self.write("settings.env", "\n".join(l for l in self.read("settings.env").splitlines() if "BOUNDARY" not in l) + "\n" + setting)
-                for script, stack in [(("arm.sh", "--hours", "2"), "guard"), (("up.sh", "--profile", "pilot", "--approve-spend"), "stack")]:
+                for script, stack in [(("arm.sh", "--hours", "2"), "guard"), (("up.sh", "--profile", "bk200", "--approve-spend"), "stack")]:
                     code, text, _ = self.script(*script, typed=RUN + "\n")
                     self.assertEqual(code, 0, text)
                     self.assertEqual(json.loads(self.read(f"{stack}/run.auto.tfvars.json"))["permissions_boundary"], want)
@@ -668,10 +757,10 @@ class Limit(Scripts):
 
 class Leftovers(Scripts):
     def test_names_what_is_free(self):
-        self.world["free"] = ["chat-load-test-cassandra", "chat-load-test-media", "chat-load-test-guard"]
+        self.world["free"] = ["chat-load-test-bookie", "chat-load-test-media", "chat-load-test-guard"]
         code, text, calls = self.script("leftovers.sh")
         self.assertEqual(code, 0, text)
-        for line in ("Role chat-load-test-cassandra (free)", "Login chat-load-test-media (free)", "The dead-man switch and its bucket"):
+        for line in ("Role chat-load-test-bookie (free)", "Login chat-load-test-media (free)", "The dead-man switch and its bucket"):
             self.assertIn(line, text)
         self.assertNotIn("Role chat-load-test-app", text)
         for everything in ("list-roles", "list-users", "get-resources"):
@@ -697,10 +786,7 @@ class FirstMachines(Scripts):
     def test_starts_one_of_each_type_and_deletes_them(self):
         code, text, calls = self.script("first-machines.sh", "--approve-spend")
         self.assertEqual(code, 0, text)
-        types = [
-            "c7g.2xlarge", "c7g.large", "c7g.xlarge", "c8g.2xlarge", "c8g.large", "c8g.xlarge",
-            "m7g.xlarge", "m8g.xlarge", "r7g.xlarge", "r8g.xlarge",
-        ]  # fmt: skip
+        types = ["c7g.xlarge", "m7g.2xlarge", "m7g.xlarge", "r7g.xlarge"]  # the two fleets have no others
         self.assertEqual(calls.count("run-instances"), len(types))
         self.assertIn("terminate-instances --instance-ids " + " ".join(f"i-{t}" for t in types), calls)
 
@@ -709,15 +795,15 @@ class FirstMachines(Scripts):
         code, text, calls = self.script("first-machines.sh", "--approve-spend")
         self.assertNotEqual(code, 0)
         self.assertIn("Not started, see above: r7g.xlarge", text)
-        self.assertIn("terminate-instances --instance-ids i-c7g.2xlarge", calls)
+        self.assertIn("terminate-instances --instance-ids i-c7g.xlarge i-m7g.2xlarge i-m7g.xlarge", calls)
 
     def test_deletes_them_if_it_is_stopped(self):
-        self.world["stops"] = "c7g.xlarge"  # the third one
-        self.world["left"] = {"describe-instances": "i-c7g.large\ti-c7g.xlarge"}
+        self.world["stops"] = "m7g.xlarge"  # the third one
+        self.world["left"] = {"describe-instances": "i-m7g.2xlarge\ti-m7g.xlarge"}
         code, text, calls = self.script("first-machines.sh", "--approve-spend")
         self.assertNotEqual(code, 0, text)
-        self.assertNotIn("m7g.xlarge", calls)
-        self.assertIn("terminate-instances --instance-ids i-c7g.2xlarge i-c7g.large i-c7g.xlarge\n", calls)
+        self.assertNotIn("r7g.xlarge", calls)
+        self.assertIn("terminate-instances --instance-ids i-c7g.xlarge i-m7g.2xlarge i-m7g.xlarge\n", calls)
 
     def test_needs_the_approval(self):
         code, text, calls = self.script("first-machines.sh")
@@ -775,7 +861,7 @@ class Down(Scripts):
 
     def test_deletes_with_the_switch_and_then_with_terraform(self):
         started = time.time() - 7200
-        run = {"run_id": RUN, "profile": "pilot", "expires_at": self.world["guard"]["expires_at"], "started": started, "bill": {"control/m7g.xlarge": 1}}
+        run = {"run_id": RUN, "profile": "bk200", "expires_at": self.world["guard"]["expires_at"], "started": started, "bill": {"control/m7g.xlarge": 1}}
         self.write(f".run/runs/{RUN}.json", json.dumps(run))
         self.world["saved"] = {f"runs/{RUN}/evidence/export.json": 31377}
         code, text, calls = self.script("down.sh")
@@ -788,7 +874,7 @@ class Down(Scripts):
         # The switch has deleted everything a day ago. Only Terraform's list is left.
         now = time.time()
         self.world["report"]["found"] = {kind: [] for kind in self.world["report"]["found"]}
-        run = {"run_id": RUN, "profile": "pilot", "expires_at": utc(now - 86400), "started": now - 86400 - 7200, "bill": {}}
+        run = {"run_id": RUN, "profile": "bk200", "expires_at": utc(now - 86400), "started": now - 86400 - 7200, "bill": {}}
         self.write(f".run/runs/{RUN}.json", json.dumps(run))
         code, text, _ = self.script("down.sh", "--force-lose-evidence")
         self.assertEqual(code, 0, text)
@@ -819,6 +905,90 @@ class Down(Scripts):
         code, text, _ = self.script("down.sh", "--force-lose-evidence")
         self.assertNotEqual(code, 0)
         self.assertIn("PostgreSQL\n  chat-load-test-1", text)
+
+
+class Start(Scripts):
+    """start.sh: the first look, and then the plan or the deletion."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.update(self.world["after"].pop("stack apply"))
+        run = {"run_id": RUN, "profile": "bk200", "expires_at": self.world["guard"]["expires_at"], "started": time.time() - 1800, "bill": {"control/m7g.xlarge": 1}}
+        self.write(f".run/runs/{RUN}.json", json.dumps(run))
+        self.write(".run/ssh_config", "")
+
+    def start(self, *args):
+        return self.script("start.sh", *args, PAUSE="0")
+
+    def deletes(self, why):
+        code, text, calls = self.start()
+        self.assertNotEqual(code, 0, text)
+        self.assertIn(why, text)
+        self.assertIn("Everything is deleted now", text)
+        self.assertIn("Nothing of the run", text)
+        self.assertIn('{"mode":"delete"}', calls)
+        self.assertIn("stack destroy", calls)
+        self.assertNotIn("control test.sh", calls)
+        return calls
+
+    def test_the_plan_starts_after_the_first_look(self):
+        code, text, calls = self.start()
+        self.assertEqual(code, 0, text)
+        self.assertLess(calls.index("get-schedule"), calls.index("control first-look.sh"))
+        self.assertLess(calls.index("control first-look.sh"), calls.index("control test.sh"))
+        self.assertNotIn("destroy", calls)
+        # The second call must not touch a plan that runs, whatever it finds.
+        self.world.update(ssh=1, schedule="DISABLED")
+        code, text, calls = self.start()
+        self.assertNotEqual(code, 0)
+        self.assertIn("was started already", text)
+        self.assertNotIn("destroy", calls)
+        self.assertNotIn("ssh ", calls)
+
+    def test_deletes_everything_if_the_look_fails(self):
+        self.world["ssh"] = {"control first-look.sh": 1}
+        calls = self.deletes("The first look has failed")
+        self.assertEqual(calls.count("control first-look.sh"), 1)
+        self.assertLess(calls.index("start load-upload"), calls.index('{"mode":"delete"}'))
+
+    def test_deletes_everything_without_the_switch(self):
+        for name, change in [("off", {"schedule": "DISABLED"}), ("another run", {"clock": "r01010000"}), ("no answer", {"invoke": {"FunctionError": "Unhandled"}})]:
+            with self.subTest(name):
+                world, run = json.loads(json.dumps(self.world)), self.read(f".run/runs/{RUN}.json")
+                self.world.update(change)
+                if name == "no answer":  # then only Terraform can delete
+                    code, text, calls = self.start()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("stack destroy", calls)
+                else:
+                    calls = self.deletes("THE DEAD-MAN SWITCH IS NOT SET FOR THIS RUN")
+                self.assertNotIn("control first-look.sh", calls)
+                self.world = world
+                self.write(f".run/runs/{RUN}.json", run)
+
+    def test_deletes_everything_if_the_switch_misses_a_machine(self):
+        self.world["report"]["found"]["instances"] = ["i-0"]
+        self.deletes("sees 1 machines")
+
+    def test_a_broken_connection_is_not_a_failure(self):
+        self.world["ssh"] = {"control first-look.sh": 255}
+        self.world["after"]["control first-look.sh"] = {"ssh": 0}
+        code, text, calls = self.start()
+        self.assertEqual(code, 0, text)
+        self.assertEqual(calls.count("control first-look.sh"), 2)
+        self.assertNotIn("destroy", calls)
+
+    def test_deletes_everything_if_the_connection_stays_away(self):
+        self.world["ssh"] = {"control first-look.sh": 255}
+        self.assertEqual(self.deletes("The first look has failed").count("control first-look.sh"), 10)
+
+    def test_says_so_if_it_cannot_delete(self):
+        self.world["ssh"] = {"control first-look.sh": 1}
+        self.world["left"] = {"describe-db-instances": "chat-load-test-1"}
+        self.world["after"]["stack destroy"].pop("left")
+        code, text, _ = self.start()
+        self.assertNotEqual(code, 0)
+        self.assertIn("NOT EVERYTHING IS DELETED", text)
 
 
 class Export(Scripts):
@@ -886,9 +1056,9 @@ class Cost(unittest.TestCase):
         with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
             text = f.read()
         row = re.search(r"^\| \*\*Hours for `arm\.sh`\*\* \|(.*)$", text, re.MULTILINE)[1]
-        self.assertEqual([float(n) for n in re.findall(r"[\d.]+", row)], [hours[p] for p in ("pilot", "core", "climb", "break250", "axes250")])
+        self.assertEqual([float(n) for n in re.findall(r"[\d.]+", row)], [hours[p] for p in ("bk300", "bk200")])
         day = re.search(r"\*\*The day itself\*\*.*?arm\.sh --hours ([\d.]+)", text)[1]
-        self.assertEqual(float(day), hours["break250"])
+        self.assertEqual(float(day), hours["bk300"])
 
     def cost(self, *args):
         done = subprocess.run([os.path.join(HERE, "cost.sh"), *args], capture_output=True, text=True, check=False)
@@ -918,12 +1088,12 @@ class Cost(unittest.TestCase):
                     bill.truncate()
                     json.dump({}, bill)
                     bill.flush()
-                    nothing = float(self.cost("pilot", "--hours", str(hours), "--bill", bill.name, "--total"))
+                    nothing = float(self.cost("bk200", "--hours", str(hours), "--bill", bill.name, "--total"))
                     bill.seek(0)
                     bill.truncate()
                     json.dump(ids, bill)
                     bill.flush()
-                    got = float(self.cost("pilot", "--hours", str(hours), "--bill", bill.name, "--total"))
+                    got = float(self.cost("bk200", "--hours", str(hours), "--bill", bill.name, "--total"))
                     self.assertAlmostEqual(got - nothing, want * 1.18, delta=0.011)
 
 

@@ -123,23 +123,24 @@ func (b *Batch) id(id string) (*chatv1.IdRow, error) {
 	if row := b.s.journal.due[id]; row != nil {
 		return row, nil
 	}
-	row, err := b.lookup(RowKey{KindID, id}, b.s.ids)
-	found, _ := row.(*chatv1.IdRow)
-	return found, err
-}
-
-func (b *Batch) last(key string) (*chatv1.LastRow, error) {
-	row, err := b.lookup(RowKey{KindLast, key}, b.s.lasts)
-	found, _ := row.(*chatv1.LastRow)
-	return found, err
-}
-
-func (b *Batch) lookup(key RowKey, cache *recent) (proto.Message, error) {
-	if row := b.put[key]; row != nil {
+	key := RowKey{KindID, id}
+	if row, ok := b.put[key].(*chatv1.IdRow); ok {
 		return row, nil
 	}
-	if row, known := cache.get(key.Sort); known {
+	if row, known := b.s.ids.get(id); known {
 		return row, nil
+	}
+	return nil, &NeedError{key}
+}
+
+func (b *Batch) last(chain string) (*chatv1.LastRow, error) {
+	key := RowKey{KindLast, chain}
+	if row, ok := b.put[key].(*chatv1.LastRow); ok {
+		return row, nil
+	}
+	if row, known := b.s.lasts.get(chain); known {
+		found, _ := row.(*chatv1.LastRow)
+		return found, nil
 	}
 	return nil, &NeedError{key}
 }

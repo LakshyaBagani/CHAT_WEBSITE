@@ -67,6 +67,9 @@ type Options struct {
 	// search for limits uses it.
 	Operator     repair.Operator
 	OperatorName string // for the report: ssm or command
+	// Breakable are the programs that the operator may start again on purpose, by
+	// their cluster. Only a plan with faults uses it.
+	Breakable map[string]repair.Target
 
 	timeline plan.Timeline // for tests
 	searcher Searcher      // the same
@@ -126,9 +129,10 @@ type Manifest struct {
 	Run         uint16        `json:"run"`
 	Profile     string        `json:"profile"`
 	Options     plan.Options  `json:"options"`
-	StorageMode string        `json:"storage_mode,omitempty"`
+	KeepHistory bool          `json:"keep_history,omitempty"`
 	Version     string        `json:"version"`
 	Go          string        `json:"go"`
+	Arch        string        `json:"arch"` // of the controller: another kind of processor makes another schedule
 	Start       time.Time     `json:"start"`
 	Shape       fleet.Shape   `json:"shape"`
 	Timeline    plan.Timeline `json:"timeline"`
@@ -155,6 +159,7 @@ type Result struct {
 	Signs   []Sign        `json:"signs,omitempty"` // what went wrong while the run went on, in order
 	Whole   []gate.Check  `json:"whole,omitempty"` // what no stage can show
 	Audit   *audit.Report `json:"audit,omitempty"`
+	Goal    *Goal         `json:"goal,omitempty"` // only of a plan for the goal
 	Seconds float64       `json:"seconds"`
 }
 
@@ -177,6 +182,7 @@ type run struct {
 	mu      sync.Mutex
 	placed  []step
 	windows []stats.Window // complete ones, from the first
+	closed  bool           // no more windows come
 	fault   string         // of the load tool: the run is not valid
 	urgent  string         // why the run must end now
 	undone  string         // what the plan has, but did not happen
@@ -233,12 +239,14 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		return nil, err
 	}
 	looking := looks(t)
-	if looking {
-		if o.GoOn {
-			return nil, errors.New("a plan with phases decides by itself when to go on, so it cannot go on after everything")
-		}
-		shape.Daily = true // people behave as on a real day
+	if looking && o.GoOn {
+		return nil, errors.New("a plan with phases decides by itself when to go on, so it cannot go on after everything")
+	}
+	if shape.Daily = t.Daily(); shape.Daily {
 		o.Limits.TwoTicks = cmp.Or(o.Limits.TwoTicks, gate.TwoTicks)
+	}
+	if err := errors.Join(breakable(t, o), able(t, o.Site, shape)); err != nil {
+		return nil, fmt.Errorf("control: %w", err)
 	}
 	if shape.Pairs+shape.Rooms > 0 && shape.Medias == 0 {
 		return nil, errors.New("the plan has calls, but there is no worker for media")
@@ -249,7 +257,7 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	}
 	r := newRun(o, t, out)
 	r.manifest = Manifest{
-		RunID: o.Site.RunID, Run: uint16(1 + rand.IntN(1<<12-1)), Profile: o.Site.Profile, Options: o.Site.Options, StorageMode: o.Site.StorageMode, Version: o.Version, Go: runtime.Version(),
+		RunID: o.Site.RunID, Run: uint16(1 + rand.IntN(1<<12-1)), Profile: o.Site.Profile, Options: o.Site.Options, KeepHistory: o.Site.KeepHistory, Version: o.Version, Go: runtime.Version(), Arch: runtime.GOARCH,
 		Shape: shape, Timeline: t, Limits: o.Limits, Calls: o.Site.Calls, FirstNumber: rand.IntN(phone.Numbers/1000) * 1000,
 		Workers: o.Site.Ordered(), Agents: o.Site.Agents,
 	}
@@ -309,12 +317,12 @@ func (r *run) do(ctx context.Context) (*Result, error) {
 		Run: r.manifest.Run, Shape: r.manifest.Shape, Gateways: r.Site.Gateways, Codes: r.Site.OTP,
 		FirstNumber: r.manifest.FirstNumber, PerSecond: r.Site.AccountsPerSecond, Calls: r.Site.Calls,
 	}
-	if r.quest != nil {
+	if r.manifest.Shape.Daily {
 		setup.Talk = talk.Daily(r.manifest.Shape.Seed)
 		r.out.whole(WorkloadFile, setup.Talk)
-		if r.Money != nil {
-			r.out.whole(PricesFile, r.Money)
-		}
+	}
+	if r.quest != nil && r.Money != nil {
+		r.out.whole(PricesFile, r.Money)
 	}
 	say := sometimes(10*time.Second, func(step string, done, of int, trouble string) {
 		r.Log.Info("preparing", "step", step, "done", done, "of", of, "trouble", trouble)
@@ -336,7 +344,7 @@ func (r *run) begin() {
 	r.manifest.Start = r.start
 	if r.quest != nil && r.quest.searcher == nil { // a later controller has one already
 		r.manifest.Extra = r.extra()
-		r.quest.searcher = search.New(r.timeline, r.manifest.Extra)
+		r.quest.searcher = search.For(r.timeline, r.manifest.Extra)
 	}
 	r.out.whole(ManifestFile, r.manifest)
 }
@@ -1004,6 +1012,13 @@ func (r *run) pause(ctx context.Context, end time.Time) {
 	}
 }
 
+// isClosed reports whether all windows have come that will ever come.
+func (r *run) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
 // between are the complete windows between two times since the start.
 func (r *run) between(from, to time.Duration) []stats.Window {
 	r.mu.Lock()
@@ -1092,13 +1107,17 @@ func (r *run) score(g []step) StageResult {
 	}
 	windows := r.between(from, end)
 	if len(windows) == 0 {
+		if _, each := EachOf(r.manifest.Profile, first.Stage); each && r.isClosed() {
+			s.Checks = gate.Judge(nil, gate.Want{}, r.Limits)
+			s.Verdict, s.Why = sumUp(s.Checks)
+		}
 		return s
 	}
 	want := gate.Want{
 		Level: s.Level, Messages: r.planned(time.Duration(windows[0].Index)*stats.Width, time.Duration(windows[len(windows)-1].Index+1)*stats.Width),
 		Cohorts: fleet.Cohorts(s.Level.PairCalls, s.Level.GroupRooms, r.Site.Calls.Relay != calls.NoRelay, r.Site.Calls.Video),
 	}
-	s.Checks = gate.Judge(windows, want, r.Limits)
+	s.Checks, s.Minutes = r.hold(first, windows, want)
 	s.Verdict, s.Why = sumUp(s.Checks)
 	return s
 }
@@ -1223,28 +1242,18 @@ func (r *run) backlog(ctx context.Context) {
 	}
 }
 
-// judge collects the evidence and says how the run went.
-func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result, error) {
-	if r.quest != nil {
-		r.tell() // with the last windows
-	}
-	r.mu.Lock()
-	fault, urgent, undone, dead, died := r.fault, r.urgent, r.undone, r.dead, r.died
-	r.mu.Unlock()
-	res := &Result{RunID: r.manifest.RunID, Verdict: audit.Pass, Stopped: stopped, Seconds: r.elapsed().Seconds()}
-	fail := func(why string) {
-		res.Why = append(res.Why, why)
-		if res.Verdict == audit.Pass {
-			res.Verdict = audit.Fail
-		}
-	}
+// sum judges all stages once more, now with all windows, and calls fail for each that
+// makes the run fail. fault is why nothing counts because the load tool did not do its
+// part, or "".
+func (r *run) sum(res *Result, fail func(why string)) (fault string) {
 	groups := r.groups()
 	for _, g := range groups {
 		res.Stages = append(res.Stages, r.score(g))
 	}
 	for i, g := range groups {
-		s, stage := res.Stages[i], g[len(g)-1].Stage
-		if sought(stage, s) || overcome(stage, s, res.Stages[i+1:]) || g[len(g)-1].held != "" && s.Verdict != Met {
+		s, last := res.Stages[i], g[len(g)-1]
+		stage := last.Stage
+		if !r.strict(last, s.Verdict) && (sought(stage, s) || overcome(stage, s, res.Stages[i+1:]) || last.held != "" && s.Verdict != Met) {
 			continue // it is an answer, or something was being repaired: no failure
 		}
 		switch s.Verdict {
@@ -1270,6 +1279,28 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 				res.Broke = &s
 			}
 		}
+	}
+	return fault
+}
+
+// judge collects the evidence and says how the run went.
+func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result, error) {
+	if r.quest != nil {
+		r.tell() // with the last windows
+	}
+	r.mu.Lock()
+	r.closed = true
+	fault, urgent, undone, dead, died := r.fault, r.urgent, r.undone, r.dead, r.died
+	r.mu.Unlock()
+	res := &Result{RunID: r.manifest.RunID, Verdict: audit.Pass, Stopped: stopped, Seconds: r.elapsed().Seconds()}
+	fail := func(why string) {
+		res.Why = append(res.Why, why)
+		if res.Verdict == audit.Pass {
+			res.Verdict = audit.Fail
+		}
+	}
+	if why := r.sum(res, fail); fault == "" {
+		fault = why
 	}
 	if r.quest != nil && (res.Best == nil || res.Best.Level.Users <= 2) {
 		fail("no load with more than the first two users was healthy")
@@ -1329,6 +1360,11 @@ func (r *run) judge(ctx context.Context, stopped string, caughtUp bool) (*Result
 	if fault != "" {
 		res.Verdict = audit.Invalid
 		res.Why = append([]string{fault}, res.Why...)
+	}
+	// A search takes a missed step as an answer. A plan for the goal has only one question,
+	// so a run that has not held the goal is no good run.
+	if res.Goal = GoalOf(r.manifest.Profile, res); res.Goal != nil && !res.Goal.Held {
+		fail("the goal was " + res.Goal.Verdict + ": " + res.Goal.Why)
 	}
 	r.decide("the run is "+string(res.Verdict), strings.Join(res.Why, "; "))
 	r.out.whole(ResultFile, res)

@@ -20,6 +20,8 @@ const (
 	// joinedPrefix and the id of a member make the field with the time in ms when
 	// he joined. Readers that do not know it skip fields that begin with "_".
 	joinedPrefix = "_j:"
+	// joinedVersionPrefix is the same for the version of the group.
+	joinedVersionPrefix = "_n:"
 )
 
 func aclKey(id group.ID) string { return "acl:group:" + id.String() }
@@ -50,7 +52,7 @@ return have and 0 or 1`)
 // before. After a failed try it is true as well: that try may have filled the
 // gap without an answer.
 func (s *Store) PutAcl(ctx context.Context, acl group.Acl) (filled bool, err error) {
-	args := make([]any, 0, 2+2*len(acl.Members)+2*len(acl.JoinedMs))
+	args := make([]any, 0, 2+2*len(acl.Members)+2*len(acl.JoinedMs)+2*len(acl.JoinedVersion))
 	args = append(args, acl.Version, string(acl.SendPolicy))
 	for u, role := range acl.Members {
 		letter := asMember
@@ -61,6 +63,9 @@ func (s *Store) PutAcl(ctx context.Context, acl group.Acl) (filled bool, err err
 	}
 	for u, ms := range acl.JoinedMs {
 		args = append(args, joinedPrefix+u.String(), ms)
+	}
+	for u, version := range acl.JoinedVersion {
+		args = append(args, joinedVersionPrefix+u.String(), version)
 	}
 	keys := []string{aclKey(acl.Group)}
 	tries := 0
@@ -137,6 +142,14 @@ func parseAcl(id group.ID, fields map[string]string) group.Acl {
 			}
 			u, _ := group.ParseID[group.UserID](user)
 			acl.JoinedMs[u], _ = strconv.ParseInt(letter, 10, 64)
+			continue
+		}
+		if user, ok := strings.CutPrefix(name, joinedVersionPrefix); ok {
+			if acl.JoinedVersion == nil {
+				acl.JoinedVersion = map[group.UserID]int64{}
+			}
+			u, _ := group.ParseID[group.UserID](user)
+			acl.JoinedVersion[u], _ = strconv.ParseInt(letter, 10, 64)
 			continue
 		}
 		u, _ := group.ParseID[group.UserID](name)

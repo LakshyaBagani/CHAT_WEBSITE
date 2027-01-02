@@ -54,9 +54,9 @@ account=$(aws sts get-caller-identity --query Account --output text) || die "$id
 # sense for a run that takes so long. test/load/budget checks the same.
 read_approval() {
   local wrong
-  approval=$(jq --arg cost "${APPROVED_MAX_COST_USD:-}" --arg runtime "${APPROVED_MAX_RUNTIME_SECONDS:-}" --arg reserve "${CLEANUP_COST_RESERVE_USD:-}" '
+  approval=$(jq --arg cost "${APPROVED_MAX_COST_USD:-}" --arg runtime "${APPROVED_MAX_RUNTIME_SECONDS:-}" --arg reserve "${CLEANUP_COST_RESERVE_USD:-}" --arg profile "${profile:-bk300}" '
     def number($form): if test($form) then tonumber else null end;
-    .axes250.approval + {
+    .[$profile].approval + {
       approved_max_cost_usd: ($cost | number("^[0-9]{1,6}([.][0-9]+)?$")),
       approved_max_runtime_seconds: ($runtime | number("^[0-9]{1,6}$")),
       cleanup_cost_reserve_usd: ($reserve | number("^[0-9]{1,6}([.][0-9]+)?$"))
@@ -73,8 +73,32 @@ read_approval() {
   [ -z "$wrong" ] || die "The approval of the owner is not complete, see settings.example.env:
 $wrong"
 }
-# What the plan of axes250 needs, from arm.sh until everything is deleted.
-planned_seconds() { jq '.axes250.approval | .nominal_runtime_seconds - 3600 + .guaranteed_cleanup_reserve_seconds' "$here/prices.json"; }
+# read_caps sets caps: what one server and one worker take, as somebody has measured
+# it. There is no default, because a guess would end the run or make it worthless.
+# stack/fleet.tf says how much is needed.
+# shellcheck disable=SC2034 # up.sh uses them
+read_caps() {
+  local name wrong=''
+  for name in QUALIFIED_SERVER_USERS QUALIFIED_WORKER_USERS QUALIFIED_WORKER_SENDS QUALIFIED_WORKER_CALLS; do
+    [[ ${!name:-} =~ ^[1-9][0-9]{0,6}$ ]] || wrong="$wrong $name"
+  done
+  [ -z "$wrong" ] || die "These are missing in settings.env, or are not whole numbers above 0:$wrong. They come from a measurement, and nobody guesses them."
+  caps=$(jq -n --argjson users "$QUALIFIED_SERVER_USERS" --argjson phones "$QUALIFIED_WORKER_USERS" \
+    --argjson sends "$QUALIFIED_WORKER_SENDS" --argjson calls "$QUALIFIED_WORKER_CALLS" \
+    '{ server_users: $users, worker_users: $phones, worker_sends: $sends, worker_calls: $calls }')
+}
+# read_placement sets zone, zone_id and standby, in quotes for jq: the only zone in which
+# something may run. There is no default and no second one. Of the standby zone only an
+# empty subnet is needed, because RDS asks for two.
+# shellcheck disable=SC2034 # up.sh uses them
+read_placement() {
+  [[ ${PLACEMENT_ZONE:-} =~ ^${region}[a-z]$ ]] && [[ ${PLACEMENT_ZONE_ID:-} =~ ^[a-z]{3,4}[0-9]-az[0-9]$ ]] ||
+    die "PLACEMENT_ZONE and PLACEMENT_ZONE_ID in settings.env must name one zone of $region, like ${region}a and the id that AWS gives it. Nobody guesses them."
+  zone=\"$PLACEMENT_ZONE\" zone_id=\"$PLACEMENT_ZONE_ID\" standby=\"${region}b\"
+  [ "$zone" != "$standby" ] || standby=\"${region}a\"
+}
+# What the plan needs, from arm.sh until everything is deleted.
+planned_seconds() { jq --arg profile "${profile:-bk300}" '.[$profile].approval | .nominal_runtime_seconds - 3600 + .guaranteed_cleanup_reserve_seconds' "$here/prices.json"; }
 
 guard() { terraform -chdir="$here/guard" "$@"; }
 stack() { terraform -chdir="$here/stack" "$@"; }

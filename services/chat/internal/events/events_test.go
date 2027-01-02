@@ -47,6 +47,7 @@ type logs struct {
 	calls int
 	most  int                           // items in one call
 	got   map[string][]*chatv1.LogEntry // by user, each entry id once
+	items []*chatv1.AppendItem          // all that came
 }
 
 func newLogs(down ...string) *logs {
@@ -63,6 +64,7 @@ func (l *logs) Append(_ context.Context, items []*chatv1.AppendItem) []chatv1.Ap
 	l.calls++
 	l.most = max(l.most, len(items))
 	results := make([]chatv1.AppendResult, len(items))
+	l.items = append(l.items, items...)
 	for i, item := range items {
 		if l.down[item.UserId] {
 			results[i] = chatv1.AppendResult_APPEND_RESULT_RETRY

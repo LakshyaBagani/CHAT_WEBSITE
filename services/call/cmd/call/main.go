@@ -59,7 +59,7 @@ func main() {
 func run(ctx context.Context, s settings, times stopTimes) error {
 	options := logging.Options{Service: s.Service, Instance: s.Instance, Level: s.LogLevel}
 	tel, err := telemetry.New(ctx, telemetry.Options{
-		Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint,
+		Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint, Profiles: s.Profiles,
 	}, logging.New(os.Stdout, options))
 	if err != nil {
 		return err

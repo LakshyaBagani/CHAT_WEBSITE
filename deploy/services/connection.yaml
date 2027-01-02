@@ -16,6 +16,10 @@ services:
       JWKS_URL: http://user:8080/.well-known/jwks.json
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
       CONN_MAX: "2000" # what fits into the memory limit
+      CONN_LANES: "true"
+      # Fewer wake-ups and less cleaning for each message.
+      GOGC: "200"
+      GOMAXPROCS: "2"
       GOMEMLIMIT: 110MiB
     ports: [127.0.0.1:19104:9100]
     networks: { default: { aliases: [connection] } }

@@ -475,7 +475,7 @@ func testJoinTimes(t *testing.T, e *env) {
 	want := func(id string, joined map[string]int64) {
 		t.Helper()
 		have := e.raw.HGetAll(t.Context(), "acl:group:"+id).Val()
-		same(t, "fields in Redis", len(have), 2+2*len(joined))
+		same(t, "fields in Redis", len(have), 2+3*len(joined)) // role, time and version
 		for u, ms := range joined {
 			same(t, "join time in Redis", have["_j:"+u], fmt.Sprint(ms))
 		}
@@ -486,6 +486,9 @@ func testJoinTimes(t *testing.T, e *env) {
 		same(t, "members of LoadGroupAcl", len(acl.Members), len(joined))
 		for _, m := range acl.Members {
 			same(t, "joined_at_ms", m.JoinedAtMs, joined[m.UserId])
+			if v := have["_n:"+m.UserId]; v != fmt.Sprint(m.JoinedVersion) || m.JoinedVersion < 1 {
+				t.Errorf("joined with version %d, in Redis %q", m.JoinedVersion, v)
+			}
 		}
 	}
 	e.clock.Advance(time.Hour)

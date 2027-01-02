@@ -279,6 +279,8 @@ type StageResult struct {
 	Why     string       `json:"why,omitempty"`
 	Checks  []gate.Check `json:"checks,omitempty"`
 	Burst   *gate.Burst  `json:"burst,omitempty"` // only for a burst of a run that looks for limits
+	// Minutes are the full ones of a hold with a steady load. Each of them must be good.
+	Minutes []gate.Minute `json:"minutes,omitempty"`
 }
 
 // Verdicts for stages besides those of gate.Verdict for waves.

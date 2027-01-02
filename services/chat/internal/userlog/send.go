@@ -218,6 +218,20 @@ func (s *State) addMediaLink(b *Batch, m *chatv1.Message, trace map[string]strin
 // addPush adds the notification for the owner's phone, if this kind of message
 // has one.
 func (s *State) addPush(b *Batch, m *chatv1.Message, seq int64, trace map[string]string) {
+	if target := m.Content.GetDelete().GetTargetId(); target != "" {
+		b.tasks(func(key string, t *chatv1.TaskRow) {
+			if t.GetPush().GetCommand().GetMessage().GetMessageId() == target {
+				b.dropTask(key)
+			}
+		})
+	}
+	if command := s.pushFor(m); command != nil {
+		b.addPushTask(seq, trace, command)
+	}
+}
+
+// pushFor makes the notification for a message, or nil if its kind has none.
+func (s *State) pushFor(m *chatv1.Message) *notificationv1.PushCommand {
 	preview := ""
 	switch kind := m.Content.GetKind().(type) {
 	case *chatv1.Content_Text:
@@ -227,21 +241,15 @@ func (s *State) addPush(b *Batch, m *chatv1.Message, seq int64, trace map[string
 	case *chatv1.Content_Media:
 		preview = mediaWord(kind.Media.Kind)
 	case *chatv1.Content_Delete:
-		b.tasks(func(key string, t *chatv1.TaskRow) {
-			if t.GetPush().GetCommand().GetMessage().GetMessageId() == kind.Delete.TargetId {
-				b.dropTask(key)
-			}
-		})
-		b.addPushTask(seq, trace, &notificationv1.PushCommand{Command: &notificationv1.PushCommand_Retract{
+		return &notificationv1.PushCommand{Command: &notificationv1.PushCommand_Retract{
 			Retract: &notificationv1.RetractPush{Chat: m.Chat, MessageId: kind.Delete.TargetId},
-		}})
-		return
+		}}
 	default:
-		return
+		return nil
 	}
-	b.addPushTask(seq, trace, &notificationv1.PushCommand{Command: &notificationv1.PushCommand_Message{
+	return &notificationv1.PushCommand{Command: &notificationv1.PushCommand_Message{
 		Message: &notificationv1.MessagePush{Chat: m.Chat, MessageId: m.MessageId, SenderId: m.SenderId, Preview: preview},
-	}})
+	}}
 }
 
 // addPushTask adds a push that is not needed once the phone has confirmed seq.

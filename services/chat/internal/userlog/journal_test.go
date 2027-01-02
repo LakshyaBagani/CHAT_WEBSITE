@@ -172,8 +172,8 @@ func (u *user) taskKeys(kinds ...Work) (keys []string) {
 
 func TestJournalFinishedTasksWithHoles(t *testing.T) {
 	u := newJournalUser(t)
-	u.save(nil, u.copyOf(newID()), u.copyOf(newID()), u.copyOf(newID())) // pushes 1, 2, 3 in plain_tasks
-	u.sendNew(alice, "")                                                 // copy and push 4 in user_log
+	u.save(nil, u.copyOf(newID()), u.copyOf(newID()), u.copyOf(newID())) // pushes 1, 2, 3 are plain tasks
+	u.sendNew(alice, "")                                                 // copy and push 4 are tasks of a batch
 	pushes := u.taskKeys(WorkPush)
 	if len(pushes) != 4 {
 		t.Fatalf("%v", pushes)
@@ -314,7 +314,7 @@ func TestJournalUnknownIDs(t *testing.T) {
 		t.Fatalf("since went back to %v", got)
 	}
 	if row, _ := u.s.id(first.EntryId); row == nil {
-		t.Fatal("its row in entry_ids is not saved yet, so it must stay in memory")
+		t.Fatal("its id row is not saved yet, so it must stay in memory")
 	}
 }
 
@@ -329,7 +329,7 @@ func TestJournalForgetsNoIDSilently(t *testing.T) {
 		u.now = start.Add(time.Hour)
 		m := u.copyOf(newID())
 		u.save(nil, m)
-		u.save(nil) // its row in entry_ids
+		u.save(nil) // its id row
 		for range maxIDs {
 			remember(u.s, newID())
 		}
@@ -559,7 +559,7 @@ func TestJournalSend(t *testing.T) {
 	}
 }
 
-// reload is a new master that finds rows, and messages of user_log.
+// reload is a new master that finds rows, and messages.
 func reload(t *testing.T, rows PlainRows, lastSeq int64, messagesFrom int64, messages ...*chatv1.LogEntry) *user {
 	u := newJournalUser(t)
 	l := Loaded{Devices: u.s.devices, MessagesFrom: messagesFrom}
@@ -729,5 +729,37 @@ func TestJournalSlaveBecomesMaster(t *testing.T) {
 	}
 	if w := u.s.JournalWrite(nil, nil); w.DeleteLogTasksTo == "" {
 		t.Fatal("the row of the finished task stays for ever")
+	}
+}
+
+// With KeepHistory nothing is deleted that all devices have, but memory lets it go. A new
+// phone gets it, also what its owner wrote himself.
+func TestJournalKeepsHistory(t *testing.T) {
+	u := newJournalUser(t)
+	u.s.limits.KeepHistory = true
+	u.save(nil, u.copyOf(newID()), u.message(newID(), bob, ""))
+	for _, key := range slices.Clone(u.s.taskKeys) {
+		u.s.Finish(key)
+	}
+	ack := acked(bobPhone, 2)
+	u.save(ack)
+	_, upTo, _ := u.s.TicksDue()
+	u.s.MakeTicks(upTo, 0, nil, u.now)
+	for _, task := range u.s.Tasks() {
+		u.s.Finish(task.Key)
+	}
+	for range 3 {
+		if w := u.save(ack); w.DeleteEntriesTo+w.DeleteMessagesTo != 0 {
+			t.Fatalf("%+v", w)
+		}
+	}
+	if !u.s.AtRest(ack) || len(u.s.tail) != 0 || u.s.TailFrom() != 2 {
+		t.Errorf("at rest %t, %d entries in memory, from %d", u.s.AtRest(ack), len(u.s.tail), u.s.TailFrom())
+	}
+	for _, inherit := range []string{"", bobPhone} {
+		b, id := u.s.NewBatch(u.now), newID()
+		if err := u.s.PlanRegister(b, id, phone, inherit); err != nil || b.device(id).AckedSeq != 0 {
+			t.Errorf("a new phone starts at %d, %v", b.device(id).AckedSeq, err)
+		}
 	}
 }

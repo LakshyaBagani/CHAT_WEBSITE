@@ -37,7 +37,7 @@ const (
 // above says whether a load is higher in what a phase makes bigger.
 func above(phase plan.Phase, a, b plan.Level) bool {
 	switch phase {
-	case plan.Throughput:
+	case plan.Throughput, plan.Confirmed, plan.Bursts, plan.Faults:
 		return a.Sends > b.Sends
 	case plan.Connections:
 		return a.Users > b.Users
@@ -95,7 +95,7 @@ func (r *Report) steps(phase plan.Phase) map[int]step {
 			what, failed = firstFailure, true
 		case r.ramp(s) && s.Verdict == control.Missed && !isFailed(a, s) && r.heldAfter(s, mine[i+1:]):
 			what = wayUp
-		case plan.Named(s.Name, "_confirm"):
+		case plan.Named(s.Name, "_confirm"), phase == plan.Confirmed && !r.ramp(s):
 			what = longHold
 		case failed && s.Verdict == control.Missed && higher:
 			what = nextFailure
@@ -182,6 +182,8 @@ func (r *Report) confirmation(a *search.Axis) string {
 	switch {
 	case a.Phase == plan.Rising:
 		return "the waves only look for it, and the reference holds it for longer"
+	case a.Phase == plan.Throughput && r.fixedCrowd():
+		return "only a short look: the row for the long hold says what is confirmed"
 	case missing != "":
 		return "**confirmation incomplete**: " + missing
 	case a.Incomplete != "": // the search itself was not sure
@@ -199,10 +201,14 @@ func (r *Report) ways(line func(string, ...any)) {
 		return
 	}
 	line("\n### The way to each limit\n")
-	line("After the first load that failed, the run goes back to the last healthy one, holds it once more, and grows again in small steps until it fails a second time or would reach the load that has failed already. Then the best one is held for longer. Loads are planned; times and p99 are measured.")
-	for _, p := range parts {
+	if r.fixedCrowd() {
+		line("All users stay online. After the first rate that failed, the run goes down until the backend is well, holds the last healthy rate once more, and grows again in small steps. Then the highest healthy rate is held for longer; if it fails there, a lower one is tried. Loads are planned; times and p99 are measured.")
+	} else {
+		line("After the first load that failed, the run goes back to the last healthy one, holds it once more, and grows again in small steps until it fails a second time or would reach the load that has failed already. Then the best one is held for longer. Loads are planned; times and p99 are measured.")
+	}
+	for _, p := range r.parts() {
 		a := r.axis(p.phase)
-		if !ran(a) || p.phase == plan.Reference {
+		if !ran(a) || p.phase == plan.Reference || p.phase == plan.Bursts || p.phase == plan.Faults {
 			continue
 		}
 		line("\n**%s.** %s\n", p.name, r.story(a))
@@ -268,7 +274,7 @@ func btoi(b bool) int {
 
 func stepOf(a *search.Axis) string {
 	switch a.Phase {
-	case plan.Throughput:
+	case plan.Throughput, plan.Confirmed, plan.Bursts, plan.Faults:
 		return some(a.Step.Sends) + " messages/s"
 	case plan.Connections:
 		return whole(float64(a.Step.Users)) + " users"
@@ -293,4 +299,19 @@ func (r *Report) tick99(row int) string {
 		return "–"
 	}
 	return millis(r.Rows[row].Tick99)
+}
+
+// faults tells what was broken on purpose, and how the backend took it.
+func (r *Report) faults(line func(string, ...any)) {
+	if !slices.ContainsFunc(r.Result.Stages, func(s control.StageResult) bool { return s.Phase == plan.Faults }) {
+		return
+	}
+	line("\n### What was broken on purpose\n")
+	line("The first two minutes after a fault are not judged; then all goals must be met again. *%s* means that nobody knows whether the fault was there, so it shows nothing.\n", control.Useless)
+	line("| After | Stage | Load (planned) | Result | Single tick p99 (measured) | Why |\n|---:|---|---|---|---:|---|")
+	for i, s := range r.Result.Stages {
+		if s.Phase == plan.Faults && !r.ramp(s) {
+			line("| %s | %s | %s | %s | %s | %s |", clock(s.From), cell(s.Name), load(s.Phase, s.Level), s.Verdict, r.tick99(i), cell(s.Why))
+		}
+	}
 }

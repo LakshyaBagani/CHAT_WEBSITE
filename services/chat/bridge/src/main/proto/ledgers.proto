@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package bkexp.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/bkstore/bkpb";
+option java_multiple_files = true;
+option java_package = "bkexp.v1";
+
+// Ledgers is what the Chat service needs of BookKeeper, and of the ZooKeeper
+// that keeps its manifests. The bridge has no rules of its own: it calls the
+// official Java client. Errors are gRPC codes: FAILED_PRECONDITION means that
+// another owner has fenced the ledger or changed the node, NOT_FOUND that there
+// is no such ledger or node.
+service Ledgers {
+  // Create makes a ledger that this bridge can append to.
+  rpc Create(CreateRequest) returns (CreateReply);
+  // Append adds entries in order. The first request names the ledger. An answer
+  // means: every entry up to last_entry is on the disks of a quorum of bookies.
+  // The stream ends with an error after the first entry that failed. Then
+  // nothing is known about the later ones, and the ledger takes no more.
+  rpc Append(stream AppendRequest) returns (stream AppendReply);
+  // Close seals a ledger of this bridge.
+  rpc Close(LedgerRequest) returns (LedgerState);
+  // Recover fences a ledger, so that its writer cannot add anything any more,
+  // finds its last entry and seals it.
+  rpc Recover(LedgerRequest) returns (LedgerState);
+  // Read streams a range of entries of a sealed ledger.
+  rpc Read(ReadRequest) returns (stream ReadReply);
+  // Fetch reads single entries that are known to be saved.
+  rpc Fetch(FetchRequest) returns (ReadReply);
+  // Delete removes a ledger. It is no error if it is gone already.
+  rpc Delete(LedgerRequest) returns (DeleteReply);
+  // List names the ledgers with all of these labels.
+  rpc List(ListRequest) returns (ListReply);
+
+  // GetNode reads a node of ZooKeeper, after a sync with the leader.
+  rpc GetNode(NodeRequest) returns (Node);
+  // PutNode changes a node if it still has this version; -1: if there is none.
+  rpc PutNode(PutNodeRequest) returns (Node);
+
+  rpc Check(CheckRequest) returns (CheckReply);
+}
+
+message CreateRequest { map<string, string> labels = 1; }
+message CreateReply { int64 ledger = 1; }
+
+message AppendRequest {
+  int64 ledger = 1; // only in the first one
+  repeated bytes entries = 2;
+}
+message AppendReply { int64 last_entry = 1; }
+
+message LedgerRequest { int64 ledger = 1; }
+message LedgerState {
+  int64 last_entry = 1; // -1: none
+  int64 length = 2;
+}
+
+message ReadRequest {
+  int64 ledger = 1;
+  int64 from = 2;
+  int64 to = 3;
+}
+message Entry {
+  int64 id = 1;
+  bytes data = 2;
+}
+message ReadReply { repeated Entry entries = 1; }
+message FetchRequest {
+  int64 ledger = 1;
+  repeated int64 entries = 2;
+}
+message DeleteReply {}
+
+message ListRequest { map<string, string> labels = 1; }
+message ListReply {
+  message Ledger {
+    int64 id = 1;
+    map<string, string> labels = 2;
+    bool sealed = 3;
+    int64 last_entry = 4;
+    int64 length = 5;
+    int32 write_quorum = 6;
+    int32 ack_quorum = 7;
+    repeated string bookies = 8; // of the last ensemble
+    int32 ensembles = 9;         // how many there were: more than 1 after a bookie was replaced
+  }
+  repeated Ledger ledgers = 1;
+}
+
+message NodeRequest { string path = 1; }
+message PutNodeRequest {
+  string path = 1;
+  bytes data = 2;
+  int32 version = 3;
+}
+message Node {
+  bytes data = 1;
+  int32 version = 2;
+}
+
+message CheckRequest {}
+message CheckReply {
+  repeated string writable = 1;
+  repeated string read_only = 2;
+}

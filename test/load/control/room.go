@@ -170,13 +170,13 @@ func caps(s *site.Site, shape fleet.Shape, spread float64) search.Room {
 	var room search.Room
 	for _, users := range []float64{
 		use(float64(s.Caps.ServerUsers), len(s.Admin.Connection)) / max(spread, 1),
-		use(float64(s.Caps.WorkerUsers), s.Count(site.Chat)),
+		use(float64(s.Caps.WorkerUsers), writers(s)),
 	} {
 		if n := int(users); n > 0 && (room.Users == 0 || n < room.Users) {
 			room.Users = n
 		}
 	}
-	room.Sends = use(s.Caps.WorkerSends, s.Count(site.Chat))
+	room.Sends = use(s.Caps.WorkerSends, writers(s))
 	if people := int(use(float64(s.Caps.WorkerCalls), s.Count(site.Media))); people > 0 {
 		room.Calls = max((people-plan.GroupCallPeople*shape.Rooms)/2, 1) // 0 would be no limit
 	}
@@ -202,12 +202,12 @@ func stale(age time.Duration) string {
 	return fmt.Sprintf("the numbers of the monitor are %.0f s old", age.Seconds())
 }
 
-// fills says that a disk of Cassandra will be too full before the end.
+// fills says that a disk with messages, of BookKeeper, will be too full before the end.
 func fills(full, left time.Duration) string {
 	if full > left {
 		return ""
 	}
-	return fmt.Sprintf("a disk of Cassandra will be 80%% full in %.0f minutes, and the load ends in %.0f", max(full, 0).Minutes(), left.Minutes())
+	return fmt.Sprintf("a disk with messages will be 80%% full in %.0f minutes, and the load ends in %.0f", max(full, 0).Minutes(), left.Minutes())
 }
 
 // piles says that the oldest waiting work gets older, or at least not younger.

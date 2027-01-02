@@ -27,7 +27,7 @@ func mustRing(t *testing.T, shards ...ShardID) *Ring {
 	return r
 }
 
-// These values must never change: Cassandra holds slot numbers, and servers of
+// These values must never change: the store holds slot numbers, and servers of
 // different versions must agree on the owner.
 func TestSlotsAndOwnersAreFixed(t *testing.T) {
 	ring := mustRing(t, "s0", "s1", "s2")
@@ -105,6 +105,23 @@ func TestNewRingRefuses(t *testing.T) {
 				t.Error("no error")
 			}
 		})
+	}
+}
+
+// Chat saves this text and refuses a ring with another one. So it can never change.
+func TestStringOfARing(t *testing.T) {
+	ring := mustRing(t, "s1", "s0")
+	if got, want := ring.String(), `["s0" "s1"] with 128 places each`; got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
+	for _, names := range [][]ShardID{{"s0"}, {"s0", "s1", "s2"}, {`s0" "s1`}, {"s0 s1"}} {
+		if other := mustRing(t, names...); other.String() == ring.String() {
+			t.Errorf("%q has the same text", names)
+		}
+	}
+	other, err := NewRing(0, DefaultVNodes+1, ring.Shards())
+	if err != nil || other.String() == ring.String() {
+		t.Errorf("other places have the same text: %v", err)
 	}
 }
 

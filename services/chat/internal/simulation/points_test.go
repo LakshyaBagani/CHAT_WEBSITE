@@ -30,6 +30,12 @@ const (
 	pointCopy     = "copy"             // the copy of a message gets into a log, with the journal
 	pointReport   = "report"           // a worker says who has a copy or a tick, with the journal
 	pointDirect   = "direct try"       // a master gives them itself, with the journal
+
+	// Only with the relay, or with a store that proves who the master is.
+	pointRelayCopy = "relay copy"     // the relay gives a copy to the logs
+	pointRelayTick = "relay tick"     // the relay gives the ticks of a moment to the logs
+	pointGathered  = "gathered ticks" // ticks from several servers get into a log as one entry
+	pointProof     = "proof write"    // an empty write that only shows who the master is
 )
 
 // pointsOf returns the names of a batch.

@@ -157,6 +157,9 @@ type signer struct {
 
 func localSigner(t *testing.T) signer {
 	t.Helper()
+	if !stack.Local() {
+		t.Skip("needs the key that signs the tokens")
+	}
 	files, err := filepath.Glob("../../deploy/keys/*.pem")
 	check(t, err)
 	files = slices.DeleteFunc(files, func(f string) bool { return strings.HasSuffix(f, ".pub.pem") })

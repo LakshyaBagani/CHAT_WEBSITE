@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"time"
 
@@ -42,6 +43,9 @@ func Resume(ctx context.Context, o Options) (*Result, error) {
 	if o.Site.RunID != m.RunID || !slices.Equal(o.Site.Ordered(), m.Workers) {
 		return nil, fmt.Errorf("control: the run in %s belongs to other machines", o.Dir)
 	}
+	if m.Arch != runtime.GOARCH {
+		return nil, fmt.Errorf("control: the plan of the run in %s was made on %q, and this is %s: another kind of processor rounds differently and makes another schedule", o.Dir, m.Arch, runtime.GOARCH)
+	}
 	j, entries, gap, err := openJournal(o.Dir)
 	if err != nil {
 		return nil, err
@@ -55,7 +59,7 @@ func Resume(ctx context.Context, o Options) (*Result, error) {
 	r.manifest, r.start = m, m.Start
 	s := o.searcher
 	if s == nil {
-		s = search.New(m.Timeline, m.Extra)
+		s = search.For(m.Timeline, m.Extra)
 	}
 	r.quest = newQuest(s, r.menderFor(), m.Shape, m.Timeline.Peak())
 	j.watch = o.watched
@@ -160,6 +164,8 @@ func (r *run) replay(entries []entry) (odd string) {
 			q.look(*e.Looked)
 		case e.Repair != nil:
 			why = r.mendAgain(*e.Repair)
+		case e.Struck != nil:
+			q.hit(*e.Struck)
 		case e.Halted != nil:
 			at.halted, at.playing = e.Halted.Why, false
 		case e.Loaded != nil:

@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package lane.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/proto/lane/v1;lanev1";
+
+// LaneService carries many small calls of other services between two servers in
+// few network messages. See shared/lane.
+service LaneService {
+  // Carry runs for as long as both servers do. When it ends, nobody knows
+  // whether the calls without an answer were made.
+  rpc Carry(stream Calls) returns (stream Answers);
+}
+
+message Calls {
+  repeated Call calls = 1;
+}
+
+message Call {
+  // Unique in the stream. 0: no answer is wanted.
+  uint64 id = 1;
+  // Like /chat.v1.ChatService/AckLog.
+  string method = 2;
+  bytes request = 3;
+  // How long the caller still waits. 0: no limit.
+  int64 limit_us = 4;
+  // How long the answer may wait for others to go with it.
+  int64 answer_wait_us = 5;
+  repeated Header headers = 6;
+}
+
+message Header {
+  string key = 1;
+  bytes value = 2; // any bytes, as in gRPC
+}
+
+message Answers {
+  repeated Answer answers = 1;
+}
+
+message Answer {
+  uint64 id = 1;
+  // Only when code is 0.
+  bytes response = 2;
+  // A gRPC status code.
+  uint32 code = 3;
+  string message = 4;
+}

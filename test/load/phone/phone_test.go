@@ -2,12 +2,14 @@ package phone
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -286,6 +288,67 @@ func TestALateHelloIsNoProblem(t *testing.T) {
 	}
 }
 
+// The sender must see the second tick for what somebody got right before leaving. A phone
+// that loses the network says nothing, so there is no tick until it comes again.
+func TestWhoLeavesAcknowledgesFirst(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		end  func(p *Phone)
+		tick bool
+	}{
+		"closes the app":    {(*Phone).Close, true},
+		"loses the network": {(*Phone).Cut, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
+			s.open(s.phones...)
+			from, to := s.phones[0], s.phones[1]
+			from.Write(fleet.Message{From: 0, To: 1, Group: -1}, app.Say("Hello"), time.Now())
+			s.until("the message is there", func() bool { return s.count(Copies) == 1 })
+			c.end(to)
+			if !c.tick {
+				time.Sleep(ackAfter + 100*time.Millisecond) // the next visit is later than that
+				if n := s.count(Receipts); n != 0 {
+					t.Errorf("%d ticks of a phone without a network", n)
+				}
+			}
+			s.until("the sender sees the second tick", func() bool { return s.count(Receipts) == 1 })
+		})
+	}
+}
+
+// The server cannot read an acknowledgement of nothing, and its answer would spoil the run.
+func TestWhoHasSavedNothingAcknowledgesNothing(t *testing.T) {
+	s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
+	var acks atomic.Int64
+	s.backend.OnFrame = func(f fake.Frame) {
+		if f.Type == "log.ack" {
+			acks.Add(1)
+		}
+	}
+	s.open(s.phones...)
+	s.phones[0].Close() // it waits until the server has read everything
+	if n := acks.Load(); n != 0 {
+		t.Errorf("%d acknowledgements of a phone that has no message", n)
+	}
+}
+
+// What a phone has not saved any more it must not acknowledge, or a lost copy would look
+// like one that has arrived.
+func TestAClosingPhoneSavesNothing(t *testing.T) {
+	s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
+	p := s.phones[1]
+	l := &link{ready: true, left: true}
+	p.mu.Lock()
+	p.batch(l, json.RawMessage(`{"entries":[{"seq":7}]}`), time.Now())
+	saved, due := p.savedSeq, p.ackDue
+	p.mu.Unlock()
+	if saved != 0 || due {
+		t.Errorf("saved up to %d, and an acknowledgement is due: %v", saved, due)
+	}
+}
+
 func TestCopiesThatAreNotPushedAreNoticed(t *testing.T) {
 	t.Parallel()
 	s := newStreet(t, fleet.Shape{Users: 2, Chats: 1})
@@ -485,6 +548,60 @@ func TestWhoWasCutOffRests(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := s.world.Resting(); n != 0 {
 		t.Errorf("%d phones rest, and the backend has ended the connections", n)
+	}
+}
+
+// What is written while the tool keeps a phone off the network comes late, and that says
+// nothing about the backend. It is counted apart. What is late for another reason is not.
+func TestWhatWaitsForACutOffPhoneIsCountedApart(t *testing.T) {
+	const phones = 12 // three of four rest for more than the two seconds
+	s := newStreet(t, fleet.Shape{Users: phones, Chats: 1})
+	s.open(s.phones...)
+	say := func(from int) {
+		s.phones[from].Write(fleet.Message{From: fleet.User(from), To: fleet.User((from + 1) % phones), Group: -1}, app.Say("Hello"), time.Now())
+	}
+	for _, p := range s.phones {
+		p.Cut()
+	}
+	s.until("all phones rest", func() bool { return s.world.Resting() == phones })
+	for i := range s.phones {
+		say(i)
+	}
+	s.until("all messages are saved", func() bool { return s.count(Confirmed) == phones })
+	late, apart, inTime := s.count(TooLate), s.count(CutOff), s.times(SincePlan).N()
+	if late == 0 || apart != late || inTime+late != phones {
+		t.Errorf("%d were in time, %d late, and %d of them for the rest", inTime, late, apart)
+	}
+
+	// Now it is the backend that answers late.
+	s.backend.Break(fake.Faults{Slow: FirstTryLimit + 500*time.Millisecond})
+	say(0)
+	s.until("the slow one is saved", func() bool { return s.count(Confirmed) == phones+1 })
+	if n, m := s.count(TooLate), s.count(CutOff); n != late+1 || m != apart {
+		t.Errorf("%d are late, and %d of them for the rest", n, m)
+	}
+}
+
+func TestARestExcusesOnlyWhatWaitedForIt(t *testing.T) {
+	at := func(s float64) time.Time { return time.Unix(1000, 0).Add(time.Duration(s * float64(time.Second))) }
+	r := rest{from: at(10), to: at(14)}
+	for name, c := range map[string]struct {
+		due, first time.Time
+		held       bool
+	}{
+		"written in the rest":           {at(11), at(14.1), true},
+		"at its beginning":              {at(10), at(14), true},
+		"before it":                     {at(9.9), at(14.1), false},
+		"after it":                      {at(14), at(14.1), false},
+		"sent before the end":           {at(11), at(13), false},
+		"nobody knows when it was sent": {at(11), time.Time{}, false},
+	} {
+		if got := r.held(&written{due: c.due, first: c.first}); got != c.held {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	if (rest{}).held(&written{due: at(1), first: at(5)}) {
+		t.Error("a phone that was never cut off has an excuse")
 	}
 }
 

@@ -9,23 +9,35 @@ services:
       SERVICE_NAME: chat
       INSTANCE_ID: chat-1
       ADVERTISE_ADDR: chat-1:9090
-      CASSANDRA_HOSTS: cassandra:9042
-      CASSANDRA_KEYSPACE: chat
+      BK_BRIDGE: bridge-1:9500
+      BK_NAMESPACE: chat # the messages are in its ledgers; another one means other data
+      BK_INDEX_DIR: /index # a copy of the rows, which each start builds again
+      # The values of deploy/aws: checkpoints leave the disk time for messages.
+      BK_COPY_RATE: "4000000"
+      BK_COPY_FOLLOW: "1.25"
+      BK_CHECK_RATE: "16000000"
+      BK_INDEX_TABLE_BYTES: "8388608" # up to 4 of them must fit into the memory limit
+      BK_CHECKPOINT_RATIO: "1"
+      BK_IN_FLIGHT: "1"
       ZOOKEEPER_SERVERS: zookeeper:2181
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       USER_ADDR: dns:///user:9090
       GROUP_ADDR: dns:///group:9090
       CHAT_SHARDS: s0,s1
-      CHAT_JOURNAL: ${CHAT_JOURNAL:-false} # set it before the first message, and do not change it
-      CHAT_ACK_BATCH: ${CHAT_ACK_BATCH:-false} # only with the journal
+      CHAT_KEEP_HISTORY: ${CHAT_KEEP_HISTORY:-false}
+      CHAT_ACK_BATCH: ${CHAT_ACK_BATCH:-false}
       CHAT_CACHE_BYTES: "67108864" # what fits into the memory limit
+      CHAT_LANES: "true"
+      # Fewer wake-ups and less cleaning for each message.
+      GOGC: "200"
+      GOMAXPROCS: "4" # garbage collection takes up to 3.8 processors for half a second
       GOMEMLIMIT: 220MiB
     ports: [127.0.0.1:19101:9100]
     networks: { default: { aliases: [chat] } }
+    volumes: [chat-1-index:/index]
     mem_limit: 256m
     depends_on:
-      chat-migrate: { condition: service_completed_successfully }
       chat-ring-init: { condition: service_completed_successfully }
       kafka-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -36,7 +48,9 @@ services:
       <<: *env
       INSTANCE_ID: chat-2
       ADVERTISE_ADDR: chat-2:9090
+      BK_BRIDGE: bridge-2:9500
     ports: [127.0.0.1:19102:9100]
+    volumes: [chat-2-index:/index]
 
   chat-3:
     <<: *server
@@ -44,22 +58,26 @@ services:
       <<: *env
       INSTANCE_ID: chat-3
       ADVERTISE_ADDR: chat-3:9090
+      BK_BRIDGE: bridge-3:9500
     ports: [127.0.0.1:19103:9100]
+    volumes: [chat-3-index:/index]
 
-  chat-migrate: &once
+  # The list of shards can never be changed: nothing moves the users of a shard.
+  chat-ring-init:
     extends: { file: service-base.yaml, service: base }
     image: chatapp/chat
     build: { args: { SERVICE: chat } }
-    command: [migrate]
+    command: [ring, init, s0, s1]
     environment: *env
     restart: "no"
     healthcheck: { disable: true }
     mem_limit: 64m
     depends_on:
-      cassandra-init: { condition: service_completed_successfully }
+      bridge-1: { condition: service_healthy }
+      bridge-2: { condition: service_healthy }
+      bridge-3: { condition: service_healthy }
 
-  chat-ring-init:
-    <<: *once
-    command: [ring, init, s0, s1]
-    depends_on:
-      zookeeper: { condition: service_healthy }
+volumes:
+  chat-1-index:
+  chat-2-index:
+  chat-3-index:

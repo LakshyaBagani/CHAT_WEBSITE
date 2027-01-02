@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	GroupService_LoadGroupAcl_FullMethodName  = "/group.v1.GroupService/LoadGroupAcl"
 	GroupService_GetGroupNames_FullMethodName = "/group.v1.GroupService/GetGroupNames"
+	GroupService_GetStays_FullMethodName      = "/group.v1.GroupService/GetStays"
 )
 
 // GroupServiceClient is the client API for GroupService service.
@@ -35,6 +36,10 @@ type GroupServiceClient interface {
 	LoadGroupAcl(ctx context.Context, in *LoadGroupAclRequest, opts ...grpc.CallOption) (*LoadGroupAclResponse, error)
 	// GetGroupNames is used by Notification for push titles.
 	GetGroupNames(ctx context.Context, in *GetGroupNamesRequest, opts ...grpc.CallOption) (*GetGroupNamesResponse, error)
+	// GetStays says when somebody was a member, also of a group that was deleted.
+	// Caller: Chat, for messages that waited. Stays that ended more than 30 days ago can
+	// be missing. NOT_FOUND if there never was such a group.
+	GetStays(ctx context.Context, in *GetStaysRequest, opts ...grpc.CallOption) (*GetStaysResponse, error)
 }
 
 type groupServiceClient struct {
@@ -65,6 +70,16 @@ func (c *groupServiceClient) GetGroupNames(ctx context.Context, in *GetGroupName
 	return out, nil
 }
 
+func (c *groupServiceClient) GetStays(ctx context.Context, in *GetStaysRequest, opts ...grpc.CallOption) (*GetStaysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetStaysResponse)
+	err := c.cc.Invoke(ctx, GroupService_GetStays_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GroupServiceServer is the server API for GroupService service.
 // All implementations must embed UnimplementedGroupServiceServer
 // for forward compatibility.
@@ -77,6 +92,10 @@ type GroupServiceServer interface {
 	LoadGroupAcl(context.Context, *LoadGroupAclRequest) (*LoadGroupAclResponse, error)
 	// GetGroupNames is used by Notification for push titles.
 	GetGroupNames(context.Context, *GetGroupNamesRequest) (*GetGroupNamesResponse, error)
+	// GetStays says when somebody was a member, also of a group that was deleted.
+	// Caller: Chat, for messages that waited. Stays that ended more than 30 days ago can
+	// be missing. NOT_FOUND if there never was such a group.
+	GetStays(context.Context, *GetStaysRequest) (*GetStaysResponse, error)
 	mustEmbedUnimplementedGroupServiceServer()
 }
 
@@ -92,6 +111,9 @@ func (UnimplementedGroupServiceServer) LoadGroupAcl(context.Context, *LoadGroupA
 }
 func (UnimplementedGroupServiceServer) GetGroupNames(context.Context, *GetGroupNamesRequest) (*GetGroupNamesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetGroupNames not implemented")
+}
+func (UnimplementedGroupServiceServer) GetStays(context.Context, *GetStaysRequest) (*GetStaysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetStays not implemented")
 }
 func (UnimplementedGroupServiceServer) mustEmbedUnimplementedGroupServiceServer() {}
 func (UnimplementedGroupServiceServer) testEmbeddedByValue()                      {}
@@ -150,6 +172,24 @@ func _GroupService_GetGroupNames_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _GroupService_GetStays_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStaysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GroupServiceServer).GetStays(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GroupService_GetStays_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GroupServiceServer).GetStays(ctx, req.(*GetStaysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // GroupService_ServiceDesc is the grpc.ServiceDesc for GroupService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -164,6 +204,10 @@ var GroupService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetGroupNames",
 			Handler:    _GroupService_GetGroupNames_Handler,
+		},
+		{
+			MethodName: "GetStays",
+			Handler:    _GroupService_GetStays_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -105,24 +105,14 @@ func (w *Worker) newPlay(start time.Time) (*play, error) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	p.stop = stop
-	if s.Talk == nil {
-		p.work.Go(func() {
-			p.track.events(ctx, func(n uint64, due time.Time, at *part) { p.event(ctx, n, p.message(n, due, at), due, at) })
-		})
-	} else {
+	if s.Talk != nil {
 		p.people = newPeople(p)
 		p.world.Daily, p.world.OnMessage = true, p.people.arrived
-		p.work.Go(func() {
-			p.moments(ctx, func(n uint64, due time.Time, at *part, pair int64) {
-				m := probe(max(pair, 0))
-				if pair < 0 {
-					m = p.planned(n, due, at)
-				}
-				p.event(ctx, n, m, due, at)
-			})
-		})
 		p.work.Go(func() { p.people.run(ctx) })
 	}
+	p.work.Go(func() {
+		p.walk(ctx, func(n uint64, m fleet.Message, due time.Time, at *part) { p.event(ctx, n, m, due, at) })
+	})
 	p.work.Go(func() {
 		defer close(p.settled)
 		p.populate(ctx)

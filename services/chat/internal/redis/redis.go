@@ -28,7 +28,10 @@ const (
 	poolSize   = 64
 
 	breakAfter = 5
-	breakFor   = 5 * time.Second
+	// Every message needs an answer from here, and there is no other Redis to ask. When this
+	// server itself stands still for a moment, all its calls fail at once, and a longer stop
+	// would add to it.
+	breakFor = 500 * time.Millisecond
 )
 
 // Dependency measures one call; see telemetry.Telemetry.
@@ -160,8 +163,13 @@ func (s *Store) AllMembers(ctx context.Context, group string) (g access.GroupAcl
 	return g, err
 }
 
+// Member implements access.Copies.
+func (s *Store) Member(ctx context.Context, group, user string) (access.GroupAcl, error) {
+	return s.Members(ctx, group, []string{user, "_j:" + user, "_n:" + user})
+}
+
 func groupAcl(fields map[string]string) access.GroupAcl {
-	g := access.GroupAcl{Roles: map[string]access.Role{}, JoinedMs: map[string]int64{}}
+	g := access.GroupAcl{Roles: map[string]access.Role{}, JoinedMs: map[string]int64{}, JoinedVersion: map[string]int64{}}
 	version, exists := fields["_v"]
 	if !exists {
 		return g
@@ -175,6 +183,12 @@ func groupAcl(fields map[string]string) access.GroupAcl {
 		if joined, ok := strings.CutPrefix(user, "_j:"); ok {
 			if ms, err := strconv.ParseInt(role, 10, 64); err == nil {
 				g.JoinedMs[joined] = ms
+			}
+			continue
+		}
+		if joined, ok := strings.CutPrefix(user, "_n:"); ok {
+			if n, err := strconv.ParseInt(role, 10, 64); err == nil {
+				g.JoinedVersion[joined] = n
 			}
 			continue
 		}

@@ -31,7 +31,7 @@ func (w *world) confirmSoon(d *device) {
 			return // the app was closed in between
 		}
 		d.acking = false
-		seq, heard := d.saved, d.conn != "" && d.deaf != d.conn
+		seq, conn, heard := d.saved, d.conn, d.conn != "" && d.deaf != d.conn
 		w.n["ack"]++
 		if heard {
 			w.says(d, seq)
@@ -42,7 +42,7 @@ func (w *world) confirmSoon(d *device) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := w.api.AckLog(ctx, &chatv1.AckLogRequest{UserId: d.user, DeviceId: d.id, Seq: seq}); err == nil {
+		if _, err := w.api.AckLog(ctx, &chatv1.AckLogRequest{UserId: d.user, DeviceId: d.id, Seq: seq, ConnId: conn}); err == nil {
 			w.set(func() { d.answered = max(d.answered, seq) })
 		}
 	})

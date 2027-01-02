@@ -207,7 +207,10 @@ type LogEntry struct {
 	// before this one, 0 if there is none. Rows in between are left over from
 	// writes that failed. A row of before the journal has no prev_seq. Devices
 	// never get it.
-	PrevSeq       *int64 `protobuf:"varint,12,opt,name=prev_seq,json=prevSeq,proto3,oneof" json:"prev_seq,omitempty"`
+	PrevSeq *int64 `protobuf:"varint,12,opt,name=prev_seq,json=prevSeq,proto3,oneof" json:"prev_seq,omitempty"`
+	// Only in the log of a group: the member list that allowed the message. It says for
+	// which members it is. Devices never get it.
+	GroupVersion  int64 `protobuf:"varint,13,opt,name=group_version,json=groupVersion,proto3" json:"group_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -345,6 +348,13 @@ func (x *LogEntry) GetChatSettings() *ChatSettings {
 func (x *LogEntry) GetPrevSeq() int64 {
 	if x != nil && x.PrevSeq != nil {
 		return *x.PrevSeq
+	}
+	return 0
+}
+
+func (x *LogEntry) GetGroupVersion() int64 {
+	if x != nil {
+		return x.GroupVersion
 	}
 	return 0
 }
@@ -1674,7 +1684,7 @@ var File_chat_v1_log_proto protoreflect.FileDescriptor
 
 const file_chat_v1_log_proto_rawDesc = "" +
 	"\n" +
-	"\x11chat/v1/log.proto\x12\achat.v1\x1a\x16common/v1/common.proto\x1a\x15group/v1/events.proto\"\xbd\x04\n" +
+	"\x11chat/v1/log.proto\x12\achat.v1\x1a\x16common/v1/common.proto\x1a\x15group/v1/events.proto\"\xe2\x04\n" +
 	"\bLogEntry\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x19\n" +
 	"\bentry_id\x18\x02 \x01(\tR\aentryId\x12\x10\n" +
@@ -1690,7 +1700,8 @@ const file_chat_v1_log_proto_rawDesc = "" +
 	" \x01(\v2\x13.chat.v1.MissedCallH\x00R\n" +
 	"missedCall\x12<\n" +
 	"\rchat_settings\x18\v \x01(\v2\x15.chat.v1.ChatSettingsH\x00R\fchatSettings\x12\x1e\n" +
-	"\bprev_seq\x18\f \x01(\x03H\x01R\aprevSeq\x88\x01\x01B\x06\n" +
+	"\bprev_seq\x18\f \x01(\x03H\x01R\aprevSeq\x88\x01\x01\x12#\n" +
+	"\rgroup_version\x18\r \x01(\x03R\fgroupVersionB\x06\n" +
 	"\x04bodyB\v\n" +
 	"\t_prev_seq\"\xfc\x01\n" +
 	"\aMessage\x12\x1d\n" +

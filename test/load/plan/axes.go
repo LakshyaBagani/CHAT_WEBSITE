@@ -150,28 +150,38 @@ func axes(size func(row) row) Timeline {
 
 func asAgreed(r row) row { return r }
 
-// forLaptop is a thousandth of the load in a tenth of the time. The checks need
-// some time in each stage, and a burst is not checked.
-func forLaptop(r row) row {
-	const load, faster, shortestRamp, shortestHold, shortestBurst = 1000, 10, 10, 40, 20
-	shortest := shortestHold
+// scale makes a plan smaller: a part of the people and of the messages, in a part of
+// the time. The checks need some time in each stage, and a burst is not checked.
+type scale struct {
+	people, faster                            int // divisors
+	sends                                     float64
+	shortestRamp, shortestHold, shortestBurst int // seconds
+}
+
+func (z scale) of(r row) row {
+	shortest := z.shortestHold
 	switch r.how {
 	case ramp, valley, back:
-		shortest = shortestRamp
+		shortest = z.shortestRamp
 	case burst:
-		shortest = shortestBurst
+		shortest = z.shortestBurst
 	}
 	some := func(n, least int) int {
 		if n == 0 {
 			return 0
 		}
-		return max(n/load, least)
+		return max(n/z.people, least)
 	}
-	r.seconds = max(r.seconds/faster, shortest)
+	r.seconds = max(r.seconds/z.faster, shortest)
 	r.users, r.calls, r.rooms = some(r.users, 2), some(r.calls, 1), some(r.rooms, 1)
-	r.sends = max(r.sends/load, Probe)
+	r.sends = max(r.sends/z.sends, Probe)
 	return r
 }
+
+// laptop is a thousandth of the load in a tenth of the time.
+var laptop = scale{people: 1000, sends: 1000, faster: 10, shortestRamp: 10, shortestHold: 40, shortestBurst: 20}
+
+func forLaptop(r row) row { return laptop.of(r) }
 
 // stage makes the stage. anchor is the crowd that goes on writing while others
 // only connect.
@@ -221,8 +231,11 @@ func (r row) name(phase Phase, n int) string {
 // StageName says what grows in a phase, and how far. what is empty or begins
 // with an underscore.
 func StageName(phase Phase, l Level, what string) string {
-	if phase == Throughput {
+	if phase == Throughput || phase == Confirmed || phase == Bursts || phase == Faults {
 		return fmt.Sprintf("%s_%s%s", phase, strconv.FormatFloat(math.Round(l.Sends*1000)/1000, 'f', -1, 64), what)
 	}
 	return fmt.Sprintf("%s_%d%s", phase, l.Users, what)
 }
+
+// numbered is the name of the n-th stage that would have the same one.
+func numbered(name string, n int) string { return fmt.Sprintf("%s_%d", name, n) }

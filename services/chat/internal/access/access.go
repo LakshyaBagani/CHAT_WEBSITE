@@ -45,24 +45,40 @@ type GroupAcl struct {
 	Roles      map[string]Role
 	// JoinedMs is when members joined. Those whose time is not known are not in it.
 	JoinedMs map[string]int64
+	// JoinedVersion is the first version of the group with a member. Not known for
+	// those who joined before the Group service noted it.
+	JoinedVersion map[string]int64
 }
 
-// clockSlack is how much the clocks of the Group and the Chat servers can differ.
-// Without it, the first message of a new group could be for nobody.
+// clockSlack is only for members whose JoinedVersion is not known. It is how much the
+// clocks of the Group and the Chat servers can differ. Without it, the first message of
+// a new group could be for nobody.
 const clockSlack = 10_000 // ms
 
-// Receivers are the members who get a message that sender sent to the group at a
-// time, in order: those who had joined before and are still there. One whose time
-// is not known counts too.
-func (g GroupAcl) Receivers(sender string, sentAtMs int64) []string {
+// Receivers are the members who get a message that sender sent to the group, in
+// order: those who had joined before and are still there. version is that of the
+// member list that allowed the message, and sentAtMs is when it was saved.
+//
+// The version needs no clock. But between the look at the list and the save somebody
+// can join. By the clock he was there first, so the app of the sender waits for his
+// tick, and he must get the message. One of whom nothing is known counts too.
+func (g GroupAcl) Receivers(sender string, version, sentAtMs int64) []string {
 	users := make([]string, 0, len(g.Roles))
 	for u := range g.Roles {
-		if u != sender && g.JoinedMs[u] <= sentAtMs+clockSlack {
+		if u != sender && g.wasThere(u, version, sentAtMs) {
 			users = append(users, u)
 		}
 	}
 	slices.Sort(users)
 	return users
+}
+
+func (g GroupAcl) wasThere(user string, version, sentAtMs int64) bool {
+	joined := g.JoinedVersion[user]
+	if joined == 0 || version == 0 {
+		return g.JoinedMs[user] <= sentAtMs+clockSlack
+	}
+	return joined <= version || g.JoinedMs[user] <= sentAtMs
 }
 
 // Copies are the lists in Redis.
@@ -72,6 +88,8 @@ type Copies interface {
 	// Members returns the roles of some users.
 	Members(ctx context.Context, group string, users []string) (GroupAcl, error)
 	AllMembers(ctx context.Context, group string) (GroupAcl, error)
+	// Member is Members for one user, and also says when he joined.
+	Member(ctx context.Context, group, user string) (GroupAcl, error)
 }
 
 // Checker answers who may do what.
@@ -161,10 +179,13 @@ func (c *Checker) loadGroup(ctx context.Context, group string) (GroupAcl, error)
 		return GroupAcl{}, fmt.Errorf("load members: %w", notFound(err))
 	}
 	g := GroupAcl{Known: true, Version: resp.Version, AdminsOnly: resp.SendPolicy == groupv1.Policy_POLICY_ADMINS,
-		Roles: map[string]Role{}, JoinedMs: map[string]int64{}}
+		Roles: map[string]Role{}, JoinedMs: map[string]int64{}, JoinedVersion: map[string]int64{}}
 	for _, m := range resp.Members {
 		if m.JoinedAtMs > 0 {
 			g.JoinedMs[m.UserId] = m.JoinedAtMs
+		}
+		if m.JoinedVersion > 0 {
+			g.JoinedVersion[m.UserId] = m.JoinedVersion
 		}
 		g.Roles[m.UserId] = Member
 		if m.Role == groupv1.Role_ROLE_ADMIN {

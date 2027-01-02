@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/storetest"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
+
+const standsStill = "stands still for a minute and is replaced"
 
 // ways are what can happen to a server in the middle of a call. land is what the
 // call does in the store. Each one returns when the server can go on.
@@ -63,7 +66,7 @@ var ways = map[string]func(w *world, s *server, before bool, land func() error) 
 		}
 		return err
 	},
-	"stands still for a minute and is replaced": func(w *world, s *server, before bool, land func() error) (err error) {
+	standsStill: func(w *world, s *server, before bool, land func() error) (err error) {
 		if !before {
 			err = land()
 		}
@@ -181,9 +184,9 @@ func TestEveryCrashPoint(t *testing.T) {
 }
 
 func crash(t *testing.T, what, call, way string, nth int, before, offline, idle bool) (reached bool) {
-	w := newWorld(t, uint64(nth), journal)
+	w := newWorld(t, *firstSeed-1+uint64(nth), journal)
 	defer w.end()
-	r := rand.New(rand.NewPCG(1, 100))
+	r := rand.New(rand.NewPCG(*firstSeed, 100))
 	w.serve(false)
 	w.register(r, false)
 	w.connect(w.phone)
@@ -231,6 +234,13 @@ func crash(t *testing.T, what, call, way string, nth int, before, offline, idle 
 	w.set(func() { acked = w.acked })
 	if acked == nil {
 		acked = w.cursors()
+		if way == standsStill {
+			w.db(time.Now(), func(*storetest.Memory) {
+				for device, seq := range w.unheard { // the last check wants their ticks too
+					acked[device] = min(acked[device], seq)
+				}
+			})
+		}
 	}
 	w.checkUntouched(acked)
 	w.finish(r)

@@ -97,7 +97,9 @@ type Axis struct {
 	// Incomplete says why the best load was not held for long enough to count as
 	// confirmed, or "".
 	Incomplete string `json:"incomplete,omitempty"`
-	Skipped    []Skip `json:"skipped,omitempty"`
+	// Class is only known in the search with a fixed crowd.
+	Class   Class  `json:"class,omitempty"`
+	Skipped []Skip `json:"skipped,omitempty"`
 }
 
 // Point is a load and how it went.

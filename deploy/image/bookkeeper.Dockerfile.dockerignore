@@ -1,0 +1,5 @@
+*
+!services/chat/bridge/target/lib
+!services/chat/bridge/target/bridge-1.jar
+!services/chat/bridge/log4j2.xml
+!deploy/bookkeeper

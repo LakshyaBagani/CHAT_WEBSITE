@@ -63,7 +63,7 @@ func newWorld(t *testing.T) *world {
 		for _, s := range []string{"chat", "user", "gateway"} {
 			w.programs[Target{fmt.Sprintf("app-%d", i+1), s}] = &program{}
 		}
-		w.programs[Target{fmt.Sprintf("cassandra-%d", i+1), "cassandra"}] = &program{}
+		w.programs[Target{fmt.Sprintf("bookie-%d", i+1), "bookie"}] = &program{}
 		w.programs[Target{fmt.Sprintf("kafka-%d", i+1), "kafka"}] = &program{}
 		w.programs[Target{fmt.Sprintf("kafka-%d", i+1), "zookeeper"}] = &program{}
 	}
@@ -89,7 +89,7 @@ func (w *world) incidents() []monitor.Incident {
 		labels := prom.Labels{"host": t.Host, "cluster": strings.TrimRight(t.Host, "-0123456789")}
 		rule := "silent"
 		switch t.Service {
-		case "kafka", "cassandra", "gateway":
+		case "kafka", "bookie", "gateway":
 		case "zookeeper":
 			rule, labels["service"] = "silent_other", t.Service
 		default:

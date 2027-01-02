@@ -29,7 +29,7 @@ const (
 	maxHops    = 2
 
 	forwardFor = 3 * time.Second
-	answerFor  = 250 * time.Millisecond // the way back of an answer
+	answerFor  = 250 * time.Millisecond // the way back of an answer, at most; see AppendFor
 )
 
 var (
@@ -61,6 +61,7 @@ type Router struct {
 	trace  func(context.Context) map[string]string
 
 	reports *reports
+	gather  *gatherer // nil: each Append saves its own ticks
 	// Metrics counts the reports about tasks. nil: they are not counted.
 	Metrics *metrics.Metrics
 }
@@ -129,7 +130,8 @@ func (r *Router) forward(ctx context.Context, m shardroute.Master, call func(con
 }
 
 // Append adds entries to the logs of any users. The entries of one user keep
-// their order. A result other than DONE means that the item must be repeated.
+// their order, but ticks that are gathered can come after later ones. A result other
+// than DONE means that the item must be repeated.
 func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv1.AppendResult {
 	results := make([]chatv1.AppendResult, len(items))
 	for i := range results {
@@ -146,6 +148,12 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 			continue
 		}
 		if actors, ok := r.local(u); ok {
+			if r.gather != nil && item.Entry.GetReceipts() != nil && item.AfterMessageId == "" {
+				if wait, ok := r.gather.add(ctx, u, item.Entry); ok {
+					waits[i] = wait
+					continue
+				}
+			}
 			wait, err := actors.Start(ctx, u, actor.Append{Entry: item.Entry, After: item.AfterMessageId, Trace: trace})
 			if err != nil {
 				refused[item.UserId] = true
@@ -196,11 +204,17 @@ func (r *Router) Append(ctx context.Context, items []*chatv1.AppendItem) []chatv
 // AppendFor is Append for another server. It answers a moment before that one stops
 // waiting: one log that takes long must not hide that the others are done, or all of
 // them would be asked again. If none is done, it fails, for the breaker over there.
+//
+// The moment is at most a quarter of the time left: some callers give a try only 500 ms,
+// and the entries can go through two servers, which both keep some time back.
 func (r *Router) AppendFor(ctx context.Context, items []*chatv1.AppendItem) ([]chatv1.AppendResult, error) {
 	if end, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, end.Add(-answerFor))
+		ctx, cancel = context.WithDeadline(ctx, end.Add(-min(answerFor, time.Until(end)/4)))
 		defer cancel()
+	}
+	if r.Metrics != nil {
+		defer r.taken(items)()
 	}
 	results := r.Append(ctx, items)
 	none := !slices.ContainsFunc(results, func(r chatv1.AppendResult) bool { return r != chatv1.AppendResult_APPEND_RESULT_RETRY })
@@ -208,6 +222,23 @@ func (r *Router) AppendFor(ctx context.Context, items []*chatv1.AppendItem) ([]c
 		return nil, statusOf(ctx.Err())
 	}
 	return results, nil
+}
+
+// taken counts entries of another server until done is called.
+func (r *Router) taken(items []*chatv1.AppendItem) (done func()) {
+	ticks := 0
+	for _, item := range items {
+		if item.Entry.GetReceipts() != nil {
+			ticks++
+		}
+	}
+	gauge := r.Metrics.EntriesTaken
+	gauge.WithLabelValues(metrics.EntryTicks).Add(float64(ticks))
+	gauge.WithLabelValues(metrics.EntryOther).Add(float64(len(items) - ticks))
+	return func() {
+		gauge.WithLabelValues(metrics.EntryTicks).Sub(float64(ticks))
+		gauge.WithLabelValues(metrics.EntryOther).Sub(float64(len(items) - ticks))
+	}
 }
 
 // ShardOf returns the shard of a user; false while the ring is not known.

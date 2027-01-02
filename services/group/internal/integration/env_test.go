@@ -213,7 +213,7 @@ func (s *servers) newEnv(t *testing.T) *env {
 	m := metrics.New(noRegistry{})
 	e.acl = group.NewAclSync(e.db, e.redis, m, e.log)
 	e.groups = group.NewService(group.Deps{Store: e.db, Acl: e.acl, Users: e.users, MaxMembers: group.MaxMembers, Metrics: m, Now: e.clock.Now})
-	e.rpc = grpcapi.NewServer(e.acl, e.db, e.log)
+	e.rpc = grpcapi.NewServer(e.acl, e.db, e.db, e.log)
 	e.http = s.telemetry.WrapHTTP(httpapi.New(e.groups, httpapi.Options{JoinTimes: true}, e.log))
 	return e
 }

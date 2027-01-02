@@ -1,23 +1,21 @@
 # How the control host looks at a program that has stopped, and starts it again.
 # It has two orders and no other: each is a document of Systems Manager that calls
-# hosts/repair.sh with the name of a program and a token. Only axes250 has this.
+# hosts/repair.sh with the name of a program and a token.
 
 locals {
-  repairs = var.profile == "axes250"
-
   # What may be started again, by the role of the machine. The databases that AWS
   # runs, the workers and the control host are not in it, and their machines
   # cannot even be asked. boot.sh gives each machine its own part of the list.
   repairable = {
-    app       = ["gateway", "connection", "chat", "user", "group", "presence", "media", "notification", "call"]
-    cassandra = ["cassandra"]
-    kafka     = ["kafka", "zookeeper"]
-    media     = ["livekit", "coturn"]
+    app    = ["gateway", "connection", "chat", "user", "group", "presence", "media", "notification", "call", "bridge"]
+    bookie = ["bookie"]
+    kafka  = ["kafka", "zookeeper"]
+    media  = ["livekit", "coturn"]
   }
-  answering = local.repairs ? toset(keys(local.repairable)) : toset([])
+  answering = toset(keys(local.repairable))
 
   # The longest that an order may take, in seconds: see hosts/repair.sh.
-  orders = local.repairs ? { diagnose = 90, restart = 300 } : {}
+  orders = { diagnose = 90, restart = 300 }
 }
 
 resource "aws_ssm_document" "repair" {
@@ -81,9 +79,8 @@ resource "aws_iam_role_policy" "answer" {
 # while they have the tags. Both statements are needed: one for the order, one for
 # the machine.
 resource "aws_iam_role_policy" "order" {
-  count = local.repairs ? 1 : 0
-  name  = "give-orders"
-  role  = aws_iam_role.machine["control"].id
+  name = "give-orders"
+  role = aws_iam_role.machine["control"].id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -116,7 +113,6 @@ resource "aws_iam_role_policy" "order" {
 # ---- The way to Systems Manager, because nothing leaves this network ----
 
 resource "aws_security_group" "orders" {
-  count       = local.repairs ? 1 : 0
   name        = "${local.project}-orders"
   description = "Load test: the way to Systems Manager"
   vpc_id      = aws_vpc.main.id
@@ -124,8 +120,8 @@ resource "aws_security_group" "orders" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "orders" {
-  for_each                     = local.repairs ? setunion(local.answering, ["control"]) : toset([])
-  security_group_id            = aws_security_group.orders[0].id
+  for_each                     = setunion(local.answering, ["control"])
+  security_group_id            = aws_security_group.orders.id
   referenced_security_group_id = aws_security_group.all[each.key].id
   ip_protocol                  = "tcp"
   from_port                    = 443
@@ -135,12 +131,12 @@ resource "aws_vpc_security_group_ingress_rule" "orders" {
 
 # Each is billed by the hour, so the dead-man switch deletes them too.
 resource "aws_vpc_endpoint" "orders" {
-  for_each            = local.repairs ? toset(["ssm", "ssmmessages", "ec2messages"]) : toset([])
+  for_each            = toset(["ssm", "ssmmessages", "ec2messages"])
   vpc_id              = aws_vpc.main.id
   service_name        = "com.amazonaws.${var.region}.${each.key}"
   vpc_endpoint_type   = "Interface"
   private_dns_enabled = true
   subnet_ids          = [aws_subnet.all["servers"].id]
-  security_group_ids  = [aws_security_group.orders[0].id]
+  security_group_ids  = [aws_security_group.orders.id]
   tags                = { Name = "${local.project}-${each.key}" }
 }

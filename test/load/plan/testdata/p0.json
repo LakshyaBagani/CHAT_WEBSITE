@@ -1,0 +1,10 @@
+[
+  {"name": "pair", "users": 2, "senders": 2, "sends": 0.2, "calls": 0, "ramp": 0, "hold": 40},
+  {"name": "connected", "users": 5000, "senders": 2, "sends": 0.2, "calls": 0, "ramp": 60, "hold": 60},
+  {"name": "background", "users": 5000, "senders": 2, "sends": 0.2, "calls": 25, "ramp": 20, "hold": 120},
+  {"name": "rate_240", "users": 5000, "senders": 1000, "sends": 240, "calls": 25, "ramp": 20, "hold": 180},
+  {"name": "rate_280", "users": 5000, "senders": 1120, "sends": 280, "calls": 25, "ramp": 20, "hold": 180},
+  {"name": "rate_320", "users": 5000, "senders": 1280, "sends": 320, "calls": 25, "ramp": 20, "hold": 780},
+  {"name": "after", "users": 5000, "senders": 2, "sends": 0.2, "calls": 25, "ramp": 10, "hold": 60, "end": true},
+  {"name": "pair_again", "users": 2, "senders": 2, "sends": 0.2, "calls": 0, "ramp": 30, "hold": 40, "end": true}
+]

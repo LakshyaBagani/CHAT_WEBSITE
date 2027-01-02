@@ -1,4 +1,5 @@
-# PostgreSQL and Redis from AWS, each with a second copy in the other zone. No
+# PostgreSQL and Redis from AWS: each is one server, in the zone of the machines. They are
+# not in the vCPUs of the fleet, which counts only our machines: README, "Sizes". No
 # backups and no final snapshot: nothing here is worth keeping, and a snapshot
 # would cost money after the test.
 
@@ -34,14 +35,23 @@ resource "aws_db_parameter_group" "postgres" {
     name  = "log_error_verbosity"
     value = "terse"
   }
+  # 4 services on each app server, each with up to 20 connections, and some for the control
+  # host. They open only as many as they need, but the default of a db.r7g.large, about
+  # 1,700, is fewer than they may open. It counts from the first start on.
+  parameter {
+    name         = "max_connections"
+    value        = tostring(4 * 20 * local.size.app + 160)
+    apply_method = "pending-reboot"
+  }
 }
 
 resource "aws_db_instance" "postgres" {
-  identifier     = "${local.project}-${var.run_id}"
-  engine         = "postgres"
-  engine_version = var.postgres_version
-  instance_class = "db.r7g.large"
-  multi_az       = true
+  identifier        = "${local.project}-${var.run_id}"
+  engine            = "postgres"
+  engine_version    = var.postgres_version
+  instance_class    = "db.r7g.large"
+  multi_az          = false
+  availability_zone = var.zone
 
   storage_type      = "gp3" # 3000 IOPS and 125 MB/s are included
   allocated_storage = local.postgres_gb
@@ -65,7 +75,7 @@ resource "aws_db_instance" "postgres" {
 
 resource "aws_elasticache_subnet_group" "redis" {
   name       = "${local.project}-${var.run_id}"
-  subnet_ids = [aws_subnet.all["servers"].id, aws_subnet.all["standby"].id]
+  subnet_ids = [aws_subnet.all["servers"].id]
 }
 
 # Valkey and not Redis OSS: Presence needs HPEXPIRE, which ElastiCache has only
@@ -79,10 +89,10 @@ resource "aws_elasticache_replication_group" "redis" {
   node_type            = local.redis_type
   port                 = 6379
 
-  num_cache_clusters          = 2
-  automatic_failover_enabled  = true
-  multi_az_enabled            = true
-  preferred_cache_cluster_azs = [var.zone, var.standby_zone] # the first is the primary
+  num_cache_clusters          = 1
+  automatic_failover_enabled  = false
+  multi_az_enabled            = false
+  preferred_cache_cluster_azs = [var.zone]
 
   transit_encryption_enabled = true
   auth_token                 = random_password.all["redis"].result

@@ -36,6 +36,10 @@ type Options struct {
 	// http://otel-collector:4317. Empty turns the export off; trace ids still
 	// exist, so logs can be connected.
 	Endpoint string
+	// Profiles opens Go's profiles at /debug/pprof/ on the admin port. They show
+	// where the processor time goes and name functions, and a dump of all
+	// goroutines can take long. So this is only for tests.
+	Profiles bool
 }
 
 // Telemetry holds the tracer and the metrics of one server.
@@ -44,6 +48,7 @@ type Telemetry struct {
 	Registry *prometheus.Registry
 
 	service    string
+	profiles   bool
 	traces     *sdktrace.TracerProvider
 	logs       *sdklog.LoggerProvider // nil when the export is off
 	tracer     trace.Tracer
@@ -62,6 +67,7 @@ func New(ctx context.Context, o Options, log *slog.Logger) (*Telemetry, error) {
 	t := &Telemetry{
 		Registry:   prometheus.NewRegistry(),
 		service:    o.Service,
+		profiles:   o.Profiles,
 		propagator: propagation.TraceContext{},
 		problems:   newProblems(slog.New(slog.DiscardHandler), 0),
 	}

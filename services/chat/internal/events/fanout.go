@@ -74,12 +74,12 @@ func newFanout(d FanoutDeps, topic string) *fanout {
 func (f *fanout) give(ctx context.Context, entry *chatv1.LogEntry, limit time.Duration,
 	targets func(context.Context) ([]string, error),
 ) (left []string, err error) {
-	return f.giveInOrder(ctx, entry, "", limit, targets, nil)
+	return f.giveInOrder(ctx, &chatv1.AppendItem{Entry: entry}, limit, targets, nil)
 }
 
 // giveInOrder is give for an entry that a log takes only after another one. It
-// passes the users who do not have that one to putOff, once.
-func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after string, limit time.Duration,
+// passes the users who do not have that one to putOff, once. item has no user.
+func (f *fanout) giveInOrder(ctx context.Context, item *chatv1.AppendItem, limit time.Duration,
 	targets func(context.Context) ([]string, error), putOff func([]string) error,
 ) (left []string, err error) {
 	start := time.Now()
@@ -91,7 +91,7 @@ func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after 
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return has[u] })
 		var early []string
-		left, early = f.once(ctx, entry, after, users, has, 0)
+		left, early = f.once(ctx, item, users, has, 0)
 		if len(early) > 0 {
 			if err := putOff(early); err != nil {
 				return nil, err
@@ -117,11 +117,11 @@ func (f *fanout) giveInOrder(ctx context.Context, entry *chatv1.LogEntry, after 
 	}
 }
 
-// once tries each user one time. It notes in has who has the entry, and returns
+// once tries each user one time with an item like this one. It notes in has who has the entry, and returns
 // the others. For those in early it comes before the one that they need first.
 // When half of the users have answered, the others have only so long as patience,
 // if it is not 0.
-func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, has map[string]bool, patience time.Duration) (left, early []string) {
+func (f *fanout) once(ctx context.Context, item *chatv1.AppendItem, users []string, has map[string]bool, patience time.Duration) (left, early []string) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	byShard := map[shardroute.ShardID][]string{}
@@ -133,7 +133,7 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string,
 		}
 		byShard[shard] = append(byShard[shard], u)
 	}
-	perCall := max(1, min(callItems, callBytes/(proto.Size(entry)+64)))
+	perCall := max(1, min(callItems, callBytes/(proto.Size(item)+64)))
 	var wg sync.WaitGroup
 	var mu sync.Mutex // guards has, left, early, answered and hurry
 	var answered int
@@ -143,7 +143,7 @@ func (f *fanout) once(ctx context.Context, entry *chatv1.LogEntry, after string,
 			wg.Go(func() {
 				items := make([]*chatv1.AppendItem, len(part))
 				for i, u := range part {
-					items[i] = &chatv1.AppendItem{UserId: u, Entry: entry, AfterMessageId: after}
+					items[i] = &chatv1.AppendItem{UserId: u, Entry: item.Entry, AfterMessageId: item.AfterMessageId}
 				}
 				results := f.call(ctx, items)
 				mu.Lock()

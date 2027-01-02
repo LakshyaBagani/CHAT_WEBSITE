@@ -1,0 +1,2239 @@
+{
+ "run_id": "p0",
+ "verdict": "FAIL",
+ "why": [
+  "audit: 5 chats have no tick for messages that arrived"
+ ],
+ "best": {
+  "name": "rate_240",
+  "index": 4,
+  "level": {
+   "users": 5000,
+   "senders": 1000,
+   "sends_per_s": 240,
+   "pair_calls": 25,
+   "group_rooms": 0
+  },
+  "from_s": 460,
+  "to_s": 680,
+  "verdict": "met",
+  "checks": [
+   {
+    "name": "messages written by the plan",
+    "value": 100,
+    "limit": 99.9,
+    "unit": "%",
+    "most": false,
+    "ok": true,
+    "tool": true
+   },
+   {
+    "name": "messages left out by the tool",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true,
+    "tool": true
+   },
+   {
+    "name": "delay of the tool itself p99",
+    "value": 1.631,
+    "limit": 200,
+    "unit": " ms",
+    "most": true,
+    "ok": true,
+    "tool": true
+   },
+   {
+    "name": "wait before sending p99",
+    "value": 1.695,
+    "limit": 200,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "users online",
+    "value": 100,
+    "limit": 99,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "messages sent",
+    "value": 100,
+    "limit": 99,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "confirmed on the first try",
+    "value": 99.996,
+    "limit": 99.9,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "single tick p99",
+    "value": 28.671,
+    "limit": 250,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct message p99",
+    "value": 34.815,
+    "limit": 500,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "group message p99",
+    "value": 75.775,
+    "limit": 1000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "double tick p99",
+    "value": 671.743,
+    "limit": 2000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "gaps",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "unknown",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "problems",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "refused",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "logged_out",
+    "value": 0,
+    "limit": 0,
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_audio calls active",
+    "value": 99.991,
+    "limit": 99,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_audio calls set up",
+    "value": 100,
+    "limit": 99.5,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_audio calls dropped",
+    "value": 0,
+    "limit": 0.5,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_audio setup p90",
+    "value": 144.051,
+    "limit": 2000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_audio media that arrives",
+    "value": 99.915,
+    "limit": 90,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_audio lost packets p95",
+    "value": 0,
+    "limit": 1,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_audio jitter p95",
+    "value": 0.639,
+    "limit": 30,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_video calls active",
+    "value": 100,
+    "limit": 99,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_video calls set up",
+    "value": 100,
+    "limit": 99.5,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_video calls dropped",
+    "value": 0,
+    "limit": 0.5,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_video setup p90",
+    "value": 162.422,
+    "limit": 2000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_video media that arrives",
+    "value": 100,
+    "limit": 90,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "direct_video lost packets p95",
+    "value": 0,
+    "limit": 1,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "direct_video jitter p95",
+    "value": 2.815,
+    "limit": 30,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_audio calls active",
+    "value": 100,
+    "limit": 99,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_audio calls set up",
+    "value": 100,
+    "limit": 99.5,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_audio calls dropped",
+    "value": 0,
+    "limit": 0.5,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_audio setup p90",
+    "value": 143.207,
+    "limit": 2000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_audio media that arrives",
+    "value": 100,
+    "limit": 90,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_audio lost packets p95",
+    "value": 0,
+    "limit": 1,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_audio jitter p95",
+    "value": 0.735,
+    "limit": 30,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_video calls active",
+    "value": 100,
+    "limit": 98.684,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_video calls set up",
+    "value": 100,
+    "limit": 99.5,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_video calls dropped",
+    "value": 0,
+    "limit": 0.5,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_video setup p90",
+    "value": 162.236,
+    "limit": 2000,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_video media that arrives",
+    "value": 100,
+    "limit": 90,
+    "unit": "%",
+    "most": false,
+    "ok": true
+   },
+   {
+    "name": "turn_video lost packets p95",
+    "value": 0,
+    "limit": 1,
+    "unit": "%",
+    "most": true,
+    "ok": true
+   },
+   {
+    "name": "turn_video jitter p95",
+    "value": 0.719,
+    "limit": 30,
+    "unit": " ms",
+    "most": true,
+    "ok": true
+   }
+  ]
+ },
+ "stages": [
+  {
+   "name": "pair",
+   "index": 0,
+   "level": {
+    "users": 2,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "from_s": 0,
+   "to_s": 40,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p90",
+     "value": 1.042,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p90",
+     "value": 1.042,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p90",
+     "value": 12.306,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p90",
+     "value": 18.136,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p90",
+     "value": 620.67,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "connected",
+   "index": 1,
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "from_s": 40,
+   "to_s": 160,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p90",
+     "value": 1.007,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p90",
+     "value": 1.007,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p90",
+     "value": 9.215,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p90",
+     "value": 15.615,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p90",
+     "value": 620.266,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "background",
+   "index": 2,
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "from_s": 160,
+   "to_s": 240,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p90",
+     "value": 1.087,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p90",
+     "value": 1.087,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p90",
+     "value": 11.007,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p90",
+     "value": 17.407,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p90",
+     "value": 621.247,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio jitter p95",
+     "value": 0.487,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls active",
+     "value": 100,
+     "limit": 98.75,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video jitter p95",
+     "value": 0.543,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls active",
+     "value": 100,
+     "limit": 98.75,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio media that arrives",
+     "value": 99.9,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio jitter p95",
+     "value": 0.487,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls active",
+     "value": 100,
+     "limit": 95,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video jitter p95",
+     "value": 0.511,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "rate_120",
+   "index": 3,
+   "level": {
+    "users": 5000,
+    "senders": 1000,
+    "sends_per_s": 120,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "from_s": 240,
+   "to_s": 460,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p99",
+     "value": 1.343,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p99",
+     "value": 1.535,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p99",
+     "value": 23.039,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p99",
+     "value": 28.159,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "group message p99",
+     "value": 64.511,
+     "limit": 1000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p99",
+     "value": 655.359,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio setup p90",
+     "value": 143.359,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio media that arrives",
+     "value": 99.912,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio jitter p95",
+     "value": 1.471,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls active",
+     "value": 99.99,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video setup p90",
+     "value": 161.721,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video jitter p95",
+     "value": 0.703,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio setup p90",
+     "value": 142.143,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio media that arrives",
+     "value": 99.976,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio jitter p95",
+     "value": 2.367,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls active",
+     "value": 100,
+     "limit": 98.684,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video setup p90",
+     "value": 161.497,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video jitter p95",
+     "value": 0.591,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "rate_240",
+   "index": 4,
+   "level": {
+    "users": 5000,
+    "senders": 1000,
+    "sends_per_s": 240,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "from_s": 460,
+   "to_s": 680,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p99",
+     "value": 1.631,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p99",
+     "value": 1.695,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 99.996,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p99",
+     "value": 28.671,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p99",
+     "value": 34.815,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "group message p99",
+     "value": 75.775,
+     "limit": 1000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p99",
+     "value": 671.743,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls active",
+     "value": 99.991,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio setup p90",
+     "value": 144.051,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio media that arrives",
+     "value": 99.915,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio jitter p95",
+     "value": 0.639,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video setup p90",
+     "value": 162.422,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video jitter p95",
+     "value": 2.815,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio setup p90",
+     "value": 143.207,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio jitter p95",
+     "value": 0.735,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls active",
+     "value": 100,
+     "limit": 98.684,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video setup p90",
+     "value": 162.236,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video jitter p95",
+     "value": 0.719,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "after",
+   "index": 5,
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "from_s": 680,
+   "to_s": 750,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p90",
+     "value": 1.088,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p90",
+     "value": 1.088,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p90",
+     "value": 8.063,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p90",
+     "value": 14.079,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p90",
+     "value": 622.591,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls active",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls set up",
+     "value": 100,
+     "limit": 99.5,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio setup p90",
+     "value": 141.77,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio media that arrives",
+     "value": 99.896,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_audio jitter p95",
+     "value": 0.895,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls active",
+     "value": 100,
+     "limit": 98.75,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "direct_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct_video jitter p95",
+     "value": 1.279,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls active",
+     "value": 100,
+     "limit": 98.75,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_audio lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_audio jitter p95",
+     "value": 2.687,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls active",
+     "value": 100,
+     "limit": 95,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video calls dropped",
+     "value": 0,
+     "limit": 0.5,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video media that arrives",
+     "value": 100,
+     "limit": 90,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "turn_video lost packets p95",
+     "value": 0,
+     "limit": 1,
+     "unit": "%",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "turn_video jitter p95",
+     "value": 0.439,
+     "limit": 30,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "name": "pair_again",
+   "index": 6,
+   "level": {
+    "users": 2,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "from_s": 750,
+   "to_s": 820,
+   "verdict": "met",
+   "checks": [
+    {
+     "name": "messages written by the plan",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "messages left out by the tool",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "delay of the tool itself p90",
+     "value": 0.957,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true,
+     "tool": true
+    },
+    {
+     "name": "wait before sending p90",
+     "value": 0.957,
+     "limit": 200,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "users online",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "messages sent",
+     "value": 100,
+     "limit": 99,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "confirmed on the first try",
+     "value": 100,
+     "limit": 99.9,
+     "unit": "%",
+     "most": false,
+     "ok": true
+    },
+    {
+     "name": "single tick p90",
+     "value": 11.001,
+     "limit": 250,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "direct message p90",
+     "value": 16.772,
+     "limit": 500,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "double tick p90",
+     "value": 619.932,
+     "limit": 2000,
+     "unit": " ms",
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "gaps",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "unknown",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "problems",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "refused",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    },
+    {
+     "name": "logged_out",
+     "value": 0,
+     "limit": 0,
+     "most": true,
+     "ok": true
+    }
+   ]
+  }
+ ],
+ "whole": [
+  {
+   "name": "messages refused",
+   "value": 0,
+   "limit": 0,
+   "most": true,
+   "ok": true
+  },
+  {
+   "name": "messages without an answer until the end",
+   "value": 0,
+   "limit": 0,
+   "most": true,
+   "ok": true
+  },
+  {
+   "name": "pair_audio calls that were good",
+   "value": 2,
+   "limit": 1,
+   "most": false,
+   "ok": true
+  },
+  {
+   "name": "pair_audio calls that went wrong",
+   "value": 0,
+   "limit": 0,
+   "most": true,
+   "ok": true
+  },
+  {
+   "name": "pair_video calls that were good",
+   "value": 2,
+   "limit": 1,
+   "most": false,
+   "ok": true
+  },
+  {
+   "name": "pair_video calls that went wrong",
+   "value": 0,
+   "limit": 0,
+   "most": true,
+   "ok": true
+  },
+  {
+   "name": "copies that a connected phone got only at its next connection",
+   "value": 0,
+   "limit": 0.1,
+   "unit": "%",
+   "most": true,
+   "ok": true
+  }
+ ],
+ "audit": {
+  "verdict": "FAIL",
+  "why": [
+   "5 chats have no tick for messages that arrived"
+  ],
+  "files": 9,
+  "records": 631707,
+  "planned": 78077,
+  "confirmed": 78077,
+  "refused": 0,
+  "unsent": 0,
+  "saved_silently": 0,
+  "expected_copies": 355619,
+  "arrived_copies": 355619,
+  "arrived_after_being_away": 35496,
+  "arrived_only_after_reconnect": 0,
+  "missing_copies": 0,
+  "unfetched_copies": 0,
+  "visible_duplicates": 0,
+  "resent_entries": 0,
+  "wrong_recipients": 0,
+  "unknown_messages": 0,
+  "order_violations": 0,
+  "arrived_out_of_order": 0,
+  "unconfirmed_partly_arrived": 0,
+  "chats_with_ticks": 92090,
+  "false_ticks": 0,
+  "missing_ticks": 5,
+  "examples": null,
+  "stages": {
+   "0": {
+    "planned": 8,
+    "confirmed": 8,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "1": {
+    "planned": 24,
+    "confirmed": 24,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "2": {
+    "planned": 16,
+    "confirmed": 16,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "3": {
+    "planned": 25202,
+    "confirmed": 25202,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "4": {
+    "planned": 51600,
+    "confirmed": 51600,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "5": {
+    "planned": 1213,
+    "confirmed": 1213,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   },
+   "6": {
+    "planned": 14,
+    "confirmed": 14,
+    "missing_copies": 0,
+    "visible_duplicates": 0,
+    "order_violations": 0
+   }
+  }
+ },
+ "seconds": 999.368642586
+}

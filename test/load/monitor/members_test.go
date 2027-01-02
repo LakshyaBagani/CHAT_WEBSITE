@@ -27,16 +27,16 @@ func TestMembers(t *testing.T) {
 				point(1, "job", "services", "service", "chat", "host", "app-1", "cluster", "app"),
 				point(0, "job", "services", "service", "chat", "host", "app-2", "cluster", "app"),
 				point(1, "job", "services", "service", "chat", "host", "app-3", "cluster", "app"), // but its container is ill
-				point(1, "job", "cassandra", "service", "cassandra", "host", "c-1", "cluster", "cassandra"),
 				point(1, "job", "zookeeper", "service", "zookeeper", "host", "k-1", "cluster", "kafka"),
+				point(1, "job", "bookie", "host", "b-1", "cluster", "bookie"), point(0, "job", "bookie", "service", "bookie", "host", "b-2", "cluster", "bookie"),
 				point(0, "job", "kafka", "service", "kafka", "host", "k-1", "cluster", "kafka"),
 				point(1, "job", "monitor", "service", "redis", "server", "r:6379", "instance", "127.0.0.1:7072"),
 			},
 			[]prom.Series{
 				point(1, "service", "chat", "host", "app-1", "cluster", "app", "role", "app"), point(0, "service", "chat", "host", "app-3", "cluster", "app", "role", "app"),
-				point(1, "service", "cassandra", "host", "c-1", "cluster", "cassandra", "role", "cassandra"),
+				point(1, "service", "bookie", "host", "c-1", "cluster", "bookie", "role", "bookie"),
 			},
-			map[string]Members{"chat": {1, 3}, "cassandra": {1, 1}, "zookeeper": {1, 1}, "kafka": {0, 1}, "redis": {1, 1}},
+			map[string]Members{"chat": {1, 3}, "bookie": {1, 2}, "zookeeper": {1, 1}, "kafka": {0, 1}, "redis": {1, 1}},
 		},
 		"on a laptop": {
 			[]prom.Series{
@@ -45,10 +45,11 @@ func TestMembers(t *testing.T) {
 			},
 			[]prom.Series{
 				point(1, "service", "chat-1", "host", "docker", "cluster", "local"), point(-1, "service", "chat-2", "host", "docker", "cluster", "local"),
-				point(1, "service", "cassandra", "host", "docker", "cluster", "local"), point(0, "service", "kafka", "host", "docker", "cluster", "local"),
+				point(0, "service", "kafka", "host", "docker", "cluster", "local"),
+				point(1, "service", "bookie-1", "host", "docker", "cluster", "local"), point(0, "service", "bookie-2", "host", "docker", "cluster", "local"), point(1, "service", "bridge-1", "host", "docker", "cluster", "local"),
 				point(0, "service", "kafka-init", "host", "docker", "cluster", "local"), point(1, "service", "grafana", "host", "docker", "cluster", "local"),
 			},
-			map[string]Members{"chat": {1, 2}, "gateway": {1, 1}, "cassandra": {1, 1}, "kafka": {0, 1}},
+			map[string]Members{"chat": {1, 2}, "gateway": {1, 1}, "kafka": {0, 1}, "bookie": {1, 2}},
 		},
 	} {
 		if got := members(x.servers, x.containers); !maps.Equal(got, x.want) {

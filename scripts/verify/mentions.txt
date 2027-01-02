@@ -1,0 +1,9 @@
+# Files that may still name Cassandra, and why. scripts/verify-bkonly.sh fails for any other.
+docs/HLD.md	The high-level design. Only its owner changes it
+CASSANDRA_WRITE_OPTIMIZATION_REPORT.md	History: how the earlier version was measured
+README.md	One sentence that leads to this history
+docs/lld/journal.md	Says why there are two kinds of changes, and leads to this history
+test/load/site/site_test.go	A test: the load tool refuses the address of a store that it does not know
+scripts/verify-bkonly.sh	This check
+scripts/verify/mentions.txt	This list
+Makefile	The line that starts this check

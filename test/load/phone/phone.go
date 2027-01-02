@@ -27,6 +27,7 @@ const (
 	writeWait   = 5 * time.Second
 	silence     = 45 * time.Second // the server pings every 25 seconds
 	ackAfter    = 150 * time.Millisecond
+	leaveWait   = time.Second            // for the last acknowledgement
 	lookAgain   = 500 * time.Millisecond // at messages without an answer
 	queueSize   = 64
 	maxFrame    = 512<<10 + 1
@@ -77,12 +78,22 @@ type Phone struct {
 	stop     context.CancelCauseFunc // nil while the app is closed
 	done     chan struct{}
 	lostAt   time.Time
+	rest     rest
+}
+
+// rest is the last time in which the phone had no network because the tool wanted it.
+type rest struct{ from, to time.Time }
+
+// held reports whether a message could not be sent in time because its phone had to rest.
+func (r rest) held(m *written) bool {
+	return !m.due.Before(r.from) && m.due.Before(r.to) && !m.first.Before(r.to)
 }
 
 type written struct {
 	*app.Outgoing
 	seq    uint32
 	due    time.Time
+	stage  uint32    // in which it was written
 	first  time.Time // sent for the first time
 	family talk.Family
 	then   func(id string, seq uint32, at time.Time) // at the single tick, or nil
@@ -123,6 +134,7 @@ type link struct {
 	send     chan []byte
 	ready    bool                      // after "welcome"; guarded by Phone.mu
 	cut      bool                      // by the tool; guarded by Phone.mu
+	left     bool                      // the app is closing and saves nothing more; guarded by Phone.mu
 	since    time.Time                 // dialled, and then welcomed
 	news     time.Time                 // the last entry of the log
 	fetched  time.Time                 // the last copy that has waited, or "welcome"
@@ -295,6 +307,9 @@ func (p *Phone) live(ctx context.Context) {
 		cut := errors.Is(err, errCut)
 		if cut {
 			p.w.resting.Add(1)
+			p.mu.Lock()
+			p.rest = rest{from: now, to: now.Add(wait)}
+			p.mu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
@@ -392,6 +407,7 @@ func (p *Phone) connectOnce(ctx context.Context) (welcomed bool, err error) {
 	g.Go(func() { // ends the reader, which waits for the socket only
 		<-linkCtx.Done()
 		if errors.Is(context.Cause(ctx), errClosed) {
+			p.leave(l)
 			_ = socket.Close(websocket.StatusNormalClosure, "")
 		}
 		_ = socket.CloseNow()
@@ -424,6 +440,23 @@ func (p *Phone) connectOnce(ctx context.Context) (welcomed bool, err error) {
 	return l.ready, err
 }
 
+// leave acknowledges what the app has saved, before it closes. What it has saved shortly
+// before is not acknowledged yet, and then the audit would want a second tick that no server
+// can give. An app without a network says nothing: then the tick must come at the next visit.
+func (p *Phone) leave(l *link) {
+	p.mu.Lock()
+	l.left = true
+	something := l.ready && p.savedSeq > 0
+	body, err := json.Marshal(map[string]any{"type": "log.ack", "data": map[string]any{"seq": p.savedSeq}})
+	p.mu.Unlock()
+	if !something || err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), leaveWait)
+	defer cancel()
+	_ = l.socket.Write(ctx, websocket.MessageText, body) // without a network it comes at the next visit
+}
+
 // sockets has no time limit for a request, because a WebSocket is one.
 var sockets = &http.Client{Transport: &http.Transport{
 	DialContext:     (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 60 * time.Second}).DialContext,
@@ -451,7 +484,9 @@ func (p *Phone) write(ctx context.Context, l *link) {
 		case <-ctx.Done():
 			return
 		case body := <-l.send:
-			ctx, cancel := context.WithTimeout(ctx, writeWait)
+			// A frame that has begun is finished: if ctx ended it, the socket would be closed
+			// and leave could say nothing.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeWait)
 			err := l.socket.Write(ctx, websocket.MessageText, body)
 			cancel()
 			if err != nil {

@@ -69,10 +69,19 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	try("one topic falls behind, one is late but catches up", array{
 		in(`kafka_consumer_oldest_seconds{topic="chat.copies",instance="a"}`, "0+2x40"), in(`kafka_consumer_oldest_seconds{topic="chat.receipts",instance="a"}`, "400-10x40"),
 	}, "rule_kafka_backlog", is("rule_kafka_backlog", `{topic="chat.copies"}`, 60))
-	try("a disk of Cassandra", array{
-		in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/data"}`, "81x40"), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/data"}`, "100x40"),
+	try("a disk of a bookie", array{
+		in(`host_disk_used_bytes{cluster="bookie",host="c-1",path="/data"}`, "81x40"), in(`host_disk_size_bytes{cluster="bookie",host="c-1",path="/data"}`, "100x40"),
 		in(`host_disk_used_bytes{cluster="app",host="app-1",path="/"}`, "81x40"), in(`host_disk_size_bytes{cluster="app",host="app-1",path="/"}`, "100x40"),
-	}, "rule_cassandra_disk", is("rule_cassandra_disk", `{cluster="cassandra",host="c-1",path="/data"}`, 0.81))
+	}, "rule_bookkeeper_disk", is("rule_bookkeeper_disk", `{cluster="bookie",host="c-1",path="/data"}`, 0.81))
+	try("disks of BookKeeper", array{
+		in(`host_disk_used_bytes{cluster="bookie",host="b-1",path="/ledgers"}`, "81x40"), in(`host_disk_size_bytes{cluster="bookie",host="b-1",path="/ledgers"}`, "100x40"),
+		in(`host_disk_used_bytes{cluster="bookie",host="b-2",path="/ledgers"}`, "79x40"), in(`host_disk_size_bytes{cluster="bookie",host="b-2",path="/ledgers"}`, "100x40"),
+		in(`host_disk_used_bytes{cluster="app",host="app-1",path="/var/lib/chat-index"}`, "85x40"), in(`host_disk_size_bytes{cluster="app",host="app-1",path="/var/lib/chat-index"}`, "100x40"),
+		in(`host_disk_used_bytes{cluster="app",host="app-1",path="/"}`, "85x40"), in(`host_disk_size_bytes{cluster="app",host="app-1",path="/"}`, "100x40"),
+	}, "rule_bookkeeper_disk", is("rule_bookkeeper_disk", `{cluster="bookie",host="b-1",path="/ledgers"}`, 0.81),
+		is("rule_bookkeeper_disk", `{cluster="app",host="app-1",path="/var/lib/chat-index"}`, 0.85))
+	try("a bookie that is gone", array{in(`up{job="bookie",cluster="bookie",host="b-1"}`, "1x25 0x20")},
+		"rule_silent", is("rule_silent", `{job="bookie",cluster="bookie",host="b-1"}`, 0))
 	try("a program that has started again", array{
 		in(`container_start_time_seconds{host="app-1",service="chat"}`, "100x25 500x20"), in(`container_start_time_seconds{host="app-1",service="user"}`, "100x40"),
 	}, "rule_restart", is("rule_restart", `{host="app-1",service="chat"}`, 1))
@@ -87,8 +96,8 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	try("Redis is gone", array{in(`redis_up{server="r"}`, "1x25 0x20"), in(`postgres_up{server="p"}`, "1x40")},
 		"rule_silent_database", is("rule_silent_database", `{server="r",service="redis"}`, 0))
 	try("who answers", array{
-		in(`up{job="services",service="chat",host="app-1"}`, "1x40"), in(`up{job="cassandra",host="c-1"}`, "0x40"), in(`up{job="agents",host="c-1"}`, "1x40"), in(`postgres_up{server="p"}`, "1x40"),
-	}, "servers", is("servers", `{job="services",service="chat",host="app-1"}`, 1), is("servers", `{job="cassandra",service="cassandra",host="c-1"}`, 0), is("servers", `{service="postgres",server="p"}`, 1))
+		in(`up{job="services",service="chat",host="app-1"}`, "1x40"), in(`up{job="bookie",host="c-1"}`, "0x40"), in(`up{job="agents",host="c-1"}`, "1x40"), in(`postgres_up{server="p"}`, "1x40"),
+	}, "servers", is("servers", `{job="services",service="chat",host="app-1"}`, 1), is("servers", `{job="bookie",service="bookie",host="c-1"}`, 0), is("servers", `{service="postgres",server="p"}`, 1))
 	box := func(service, runs, ill, starts string) array {
 		labels := `{host="app-1",service="` + service + `"}`
 		return array{in("container_running"+labels, runs), in("container_unhealthy"+labels, ill), in("container_starting"+labels, starts)}
@@ -118,17 +127,28 @@ func TestExpressionsInPrometheus(t *testing.T) {
 	try("too few connections to say that", array{
 		in(`conn_open{instance="a",kind="app"}`, "15x40"), in(`conn_open{instance="b",kind="app"}`, "5x40"),
 	}, "spread")
-	try("a disk of Cassandra that fills, and one that does not", array{
-		in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/data"}`, "0+10x40"), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/data"}`, "1000x40"),
-		in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/log"}`, "700x40"), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/log"}`, "1000x40"),
+	try("a disk of a bookie that fills, and one that does not", array{
+		in(`host_disk_used_bytes{cluster="bookie",host="c-1",path="/data"}`, "0+10x40"), in(`host_disk_size_bytes{cluster="bookie",host="c-1",path="/data"}`, "1000x40"),
+		in(`host_disk_used_bytes{cluster="bookie",host="c-1",path="/log"}`, "700x40"), in(`host_disk_size_bytes{cluster="bookie",host="c-1",path="/log"}`, "1000x40"),
 	}, "disk_left", is("disk_left", `{}`, 500))
 	logs := func(used string) array {
 		return array{
-			in(`host_disk_used_bytes{cluster="cassandra",host="c-1",path="/var/lib/cassandra-commitlog"}`, used), in(`host_disk_size_bytes{cluster="cassandra",host="c-1",path="/var/lib/cassandra-commitlog"}`, "1000x40"),
+			in(`host_disk_used_bytes{cluster="bookie",host="c-1",path="/journal"}`, used), in(`host_disk_size_bytes{cluster="bookie",host="c-1",path="/journal"}`, "1000x40"),
 		}
 	}
 	try("a commit log that fills its quarter", logs("0+10x40"), "disk_left")
 	try("a commit log that grows far beyond it", logs("200+10x40"), "disk_left", is("disk_left", `{}`, 300))
+
+	fills := func(cluster, path, used string) array {
+		labels := `{cluster="` + cluster + `",host="h-1",path="` + path + `"}`
+		return array{in("host_disk_used_bytes"+labels, used), in("host_disk_size_bytes"+labels, "1000x40")}
+	}
+	try("a bookie that fills", fills("bookie", "/ledgers", "0+10x40"), "disk_left", is("disk_left", `{}`, 500))
+	try("the index of Chat that fills", fills("app", "/var/lib/chat-index", "0+10x40"), "disk_left", is("disk_left", `{}`, 500))
+	try("the system disk of a bookie that fills", fills("bookie", "/", "0+10x40"), "disk_left", is("disk_left", `{}`, 500))
+	try("the system disk of an app server is not this rule's", fills("app", "/", "0+10x40"), "disk_left")
+	try("the journal of a bookie that begins", fills("bookie", "/journal", "0+10x40"), "disk_left")
+	try("the journal of a bookie that does not stop", fills("bookie", "/journal", "200+10x40"), "disk_left", is("disk_left", `{}`, 300))
 
 	dir := t.TempDir()
 	write := func(name string, v any) { // JSON is YAML too

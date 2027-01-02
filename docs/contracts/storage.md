@@ -1,210 +1,106 @@
 # Storage contract
 
-Cassandra holds chat data and belongs to Chat only. PostgreSQL holds one database per service: `user_db`, `group_db`, `media_db`, `notification_db`. No service reads another's tables. Presence, Call and Connection keep their data in Redis only, see [redis.md](redis.md).
+Apache BookKeeper holds chat data and belongs to Chat only. PostgreSQL holds one database per service: `user_db`, `group_db`, `media_db`, `notification_db`. No service reads another's data. Presence, Call and Connection keep their data in Redis only, see [redis.md](redis.md).
 
-Migrations are numbered SQL files in `services/<name>/migrations`, run before the new code starts.
+PostgreSQL migrations are numbered SQL files in `services/<name>/migrations`, run before the new code starts. Chat has no migrations.
 
 ---
 
-## 1. Cassandra: keyspace `chat`
+## 1. BookKeeper: the logs of Chat
 
-Replication: `NetworkTopologyStrategy`, 3 copies in production, 1 locally. Writes and reads use `LOCAL_QUORUM`; the Paxos phase uses `LOCAL_SERIAL`.
+BookKeeper is a store of **ledgers**: files that are only added to, each on several servers (**bookies**). Chat reaches it through the **bridge**, a small Java program with the official client ([source](../../services/chat/bridge)). The bridge has no rules of its own. Everything below is in the Go package `services/chat/internal/bkstore`.
 
-**`commitlog_sync: batch` on every node.** The default, `periodic`, confirms a write up to 10 seconds before it is on the disk. If the nodes that have it crash together, a message with a single tick is lost, and its `seq` is given out again. With `batch`, a node confirms after the disk has the write; writes that wait together share one flush.
+Each shard has one **range**: a row of ledgers, and a node in ZooKeeper that names them, the **manifest**. All users of the shard are in the range of the shard.
 
-### 1.1 `user_log`
+### 1.1 When something is saved
 
-Everything Chat knows about one user is one partition, so every change is one atomic, conditional batch.
+Each entry goes to 3 of the bookies and is confirmed when 2 of them have it **on the disk** (`journalSyncData=true`, the default; [bookie.conf](../../deploy/bookkeeper/bookie.conf) must not turn it off). Production needs at least 4 bookies: with one away, new ledgers still find 3.
 
-```sql
-CREATE TABLE chat.user_log (
-  user_id          uuid,
-  kind             text,      -- 'dev' | 'hid' | 'id' | 'last' | 'msg' | 'task'
-  sort_key         text,
-  owner_epoch      bigint  static,  -- number of the master that owns this user
-  rev              bigint  static,  -- grows by 1 with every batch
-  log_seq          bigint  static,  -- last seq given out; with CHAT_SPLIT_RECEIPTS or CHAT_JOURNAL up to 1,000 higher, see 1.3 and 1.4
-  last_saved_at_ms bigint  static,  -- last save time given out in this partition
-  delivered_seq    bigint  static,  -- highest seq confirmed by any device
-  deleted          boolean static,  -- account deleted: refuse and discard
-  devices_checked_at_ms bigint static,
-  body             blob,            -- protobuf, see chat/v1/storage.proto
-  PRIMARY KEY ((user_id), kind, sort_key)
-) WITH CLUSTERING ORDER BY (kind ASC, sort_key ASC)
-  AND compaction = {'class': 'LeveledCompactionStrategy'};
-```
+Chat changes its memory, and answers, only after this confirmation. So "sent" means: on the disks of 2 bookies.
 
-| kind | sort_key | body | TTL |
+### 1.2 Changes
+
+A ledger holds **records** ([records.proto](../../services/chat/internal/bkstore/bkpb/records.proto)). A record has changes of one or more users, in order, with numbers without a gap. It is applied completely or not at all. Changes that wait together share a record. Whoever applies all records in order gets the same state.
+
+| Change | What it does |
+|---|---|
+| `claim` | the master of this epoch takes the user, and can set the next 1,000 `seq` aside |
+| `write` | a conditional batch: checked against the state in memory before it is written |
+| `plain` | copies, acks, ticks, ids and finished tasks; they need no condition |
+| `hint`, `unhint` | this user has open work; it is done |
+| `drop` | the account is gone: everything that plain changes have saved goes |
+
+The texts are in the record only once (`contents`), and rows name them by a hash of message id and data.
+
+### 1.3 The state of a user
+
+| Kind | Key | Body ([storage.proto](../../proto/chat/v1/storage.proto)) | Stays |
 |---|---|---|---|
-| `msg` | seq, 16 hex digits | `LogEntry` | 30 days |
-| `id` | message id or entry id | `IdRow` | 60 days |
-| `last` | `<d or g>:<chat id>:<device id>` | `LastRow` | none |
-| `task` | `<seq, 16 hex digits>:<n, 2 digits>` | `TaskRow`, with the trace headers of its request | none |
-| `dev` | device id | `DeviceRow`; `complete_until_ms` only with `CHAT_FIX_EXPIRED_TICKS` | none; 60 days once REMOVED |
-| `hid` | the sender, or `*` for all | `HiddenRow`; only with `CHAT_FIX_BLOCKED_TICKS` or `CHAT_FIX_EXPIRED_TICKS` | none |
+| `msg` | `seq`, 16 hex digits | `LogEntry`: what he sent and other batches | until all devices have it, at most 30 days |
+| `entry` | `seq`, 16 hex digits | `LogEntry`: copies, ticks, "read on another device", group changes, missed calls | the same |
+| `id`, `plain_id` | message id or entry id | `IdRow`: stops duplicates | 60 days |
+| `last` | `<d or g>:<chat id>:<device id>` | `LastRow`: the last id of a device in a chat, for the order | always |
+| `task`, `plain_task` | `<seq, 16 hex digits>:<n, 2 digits>` | `TaskRow`: work that is not finished, with the trace headers of its request | until it is done |
+| `dev` | device id | `DeviceRow` | always; 60 days once it is removed |
+| `hid` | the sender, or `*` for all | `HiddenRow`: messages that no device ever got, so that no tick covers them (`except` in the [WebSocket contract](websocket.md#4-the-log)) | always |
 
-`<d or g>:<chat id>`: `d` and the other person's user id, or `g` and the group id, from the view of the log's owner.
+And these numbers, which only grow: `owner_epoch`, `rev`, `log_seq` (the last one that is set aside), `last_saved_at_ms`, `delivered_seq`, `deleted`, `devices_checked_at_ms`; for each device what it has confirmed; and for each kind of work up to where it is finished:
 
-**`hid` rows** say which messages no device ever got, so that a tick does not cover them: `except` in the [WebSocket contract](websocket.md#4-the-log). Both settings are off by default. Before one is turned on, Connection needs a version that knows the field, and then every Chat server one that knows the row: an older slave refuses it. The apps can follow later; until then they show what they show today. The settings can be turned off again at any time. The rows then stay, also when the account is deleted, and nothing reads them.
+| Work | Number |
+|---|---|
+| `copy`, `receipts`, `media_link`, `push` | all tasks of this kind up to this `seq` are finished |
+| `delivered` | the senders of all entries up to here have their double ticks. These ticks are never saved as tasks: after a crash they are made again from the entries above this number |
+| `ids` | all entries up to here have their `plain_id`, and nothing of a failed write is left |
+| `real` | the highest entry that counted when the write began |
+| `complete` | a time in ms: everything that came into the log until then was confirmed by some device, or is in the row `*` of `HiddenRow`. It may be too low, never too high |
 
-**Every write is one batch of this form.** There are no other writes to this table, except the deletes of 1.4.
+A message goes 30 days after it was accepted, even if its row was written again later. An expired `id` counts as not there.
 
-```sql
-BEGIN BATCH
-  UPDATE chat.user_log SET rev = :rev+1, log_seq = :seq, last_saved_at_ms = :t, delivered_seq = :d
-    WHERE user_id = :u IF owner_epoch = :epoch AND rev = :rev;
-  INSERT INTO chat.user_log (user_id, kind, sort_key, body)      -- new ids only
-    VALUES (:u, 'id', :message_id, :id_row) IF NOT EXISTS USING TTL 5184000;
-  INSERT INTO chat.user_log (...) VALUES (:u, 'msg', ...) USING TTL 2592000;
-  INSERT INTO chat.user_log (...) VALUES (:u, 'last', ...);
-  INSERT INTO chat.user_log (...) VALUES (:u, 'task', ...);
-  DELETE FROM chat.user_log WHERE user_id = :u AND kind = 'msg' AND sort_key <= :min_acked;
-  DELETE FROM chat.user_log WHERE user_id = :u AND kind = 'task' AND sort_key = :done;
-APPLY BATCH;
-```
+### 1.4 One writer
+
+| Against | What stops it |
+|---|---|
+| Two masters | The epoch from ZooKeeper (`/chat/epoch`). A call with an older one than the range has seen is refused |
+| An old master that wakes up | Who opens a range **fences** its last ledger: BookKeeper then refuses every later entry of the old writer, also one that is on its way. Then it changes the manifest, only if nobody else has |
+| A master that comes back | Its server can still have the state from its last time, and nobody has told it that there was another one: BookKeeper tells only a writer. So a call names the epoch, and for a higher one the server looks at the manifest first. The same generation: nobody else was there, and it goes on. Another one: it reads everything again. No answer: an error |
+| An answer that never came | The writer stops, and the range is opened again. The next reader finds the last entry with a quorum: then it counts for everybody, or for nobody. The message id decides if it comes again |
+| A batch that was made from old facts | `write` is refused if epoch or `rev` are not what the state has |
+
+### 1.5 Checkpoints and deletes
+
+A **checkpoint** is a ledger with the whole state at one change, and a last entry with the totals. The manifest names it only after it was closed and the last entry is saved. A new master reads the checkpoint and then the ledgers after it. This may take minutes: it ends, and begins again, only after a minute without a new entry. Every 10 seconds the log of the server has a line, `bookkeeper: a range is being opened`, with what was read, what was found and the speed.
+
+A server that has lost a shard drops its state about 10 seconds later, when it looks at the manifest. Until then it can still answer reads from it.
+
+- A ledger ends after 256 MB or 1 hour. A checkpoint is made after 256 MB or 6 hours.
+- On AWS the next checkpoint is made when the log is as long as the last one (`BK_CHECKPOINT_RATIO` 1), and it is written 1.25 times as fast as the log grows (`BK_COPY_FOLLOW`), at most at 4 MB a second. So it is ready after about 80% of that time, and the disks have an even load instead of bursts when several shards write one together. The price: a new master reads a longer log.
+- Before the manifest names a checkpoint, it is read again and compared, at 16 MB a second (`BK_CHECK_RATE`), so that the disk keeps time for messages. A new master reads at full speed.
+- A ledger is deleted only if the manifest does not need it any more: its changes are in the checkpoint, and no row needs a text from it. A ledger of which less than a quarter is needed is emptied first: the next checkpoint takes its texts along.
+- The manifest first says that a ledger is doomed, and then it is deleted. After a crash between the two, the next master deletes it.
+- A delivered message leaves the state at once, but its bytes stay on the disks until its ledger goes.
+
+### 1.6 The index
+
+With `BK_INDEX_DIR` the rows are on the local disk of the Chat server and not in its memory. This index is a copy. It is made again from the ledgers at each start, and nothing depends on it after a crash. A range that was made with the index can be opened only with it, and the other way round.
+
+### 1.7 Names in ZooKeeper
+
+| Path | |
+|---|---|
+| `/chat/...` | ring, candidates, masters and epochs of Chat, see [LLD section 3](../LLD.md) |
+| `/<BK_NAMESPACE>/shard-list` | the list of shards that the data was made with |
+| `/<BK_NAMESPACE>/ranges/<shard>` | the manifest of a range |
+| `/ledgers/...`, `/bookkeeper` | of BookKeeper itself |
+
+Each ledger has the labels `namespace`, `range`, `generation` (how often the range was opened) and `use` (`log` or `checkpoint`).
+
+**The list of shards cannot change.** A user belongs to a shard by the hash of his id, and his log is only in the ledgers of this shard. With another list, people would get an empty log on another shard. So `chat ring init` and each server refuse a list that is not the one of the data.
 
 Rules:
 
-- Use `INSERT` for rows, never `UPDATE`. A row made by `UPDATE` with a TTL behaves differently when its columns expire.
-- Static columns are always written without a TTL, so the epoch and counters survive when every row has expired.
-- An expired `id` row counts as "not exists".
-- Never set `USING TIMESTAMP`: conditional batches do not allow it, and Paxos already gives later writes later timestamps.
-- Never mix in an unconditional write to this table: its timestamp would come from another clock. Plain writes have tables of their own (1.3). Only `CHAT_JOURNAL` deletes old rows without a condition (1.4).
-- The driver must not retry or speculatively repeat these batches. Chat handles unknown results itself ([LLD section 4.5](../LLD.md#45-unknown-results)).
-
-**Claim**, before the first write of a master to a user:
-
-```sql
-SELECT owner_epoch, rev, ... FROM chat.user_log WHERE user_id = :u LIMIT 1;  -- at LOCAL_SERIAL
-UPDATE chat.user_log SET owner_epoch = :mine, rev = :r
-  WHERE user_id = :u IF owner_epoch = :seen AND rev = :seen_rev;
-```
-
-For a new user `:seen` and `:seen_rev` are null and `:r` is 0; otherwise `:r` stays `:seen_rev`.
-
-With `CHAT_JOURNAL` the claim raises `log_seq` in the same step, so that plain writes have numbers:
-
-```sql
-UPDATE chat.user_log SET owner_epoch = :mine, rev = :r, log_seq = :seen_seq + 1000
-  WHERE user_id = :u IF owner_epoch = :seen AND rev = :seen_rev AND log_seq = :seen_seq;   -- null before the first one
-```
-
-Only if this very statement says that it was applied are these 1,000 numbers new. Such a claim does not change `rev`, so with `CHAT_JOURNAL` each batch has the condition `log_seq = :known` too: a batch from before the claim that comes late would take a number that another entry has.
-
-Checked on Cassandra 5.0.9: the claim from null, a save, several new ids in one batch, a refused duplicate, a refused write with an old `rev`, a refused write with an old epoch, a range delete inside a conditional batch, static columns after all rows are gone, and reuse of an expired id.
-
-### 1.2 `task_hints`
-
-Finds users that may have unfinished tasks after a crash, without scanning every partition.
-
-```sql
-CREATE TABLE chat.task_hints (
-  slot    int,       -- 0..4095, see LLD section 3
-  user_id uuid,
-  epoch   bigint,    -- master that wrote the hint
-  PRIMARY KEY ((slot), user_id, epoch)
-);
-```
-
-Plain writes at `LOCAL_QUORUM`. A hint is written **before** the batch that adds the first task. A master deletes hints only with its own epoch or lower. A hint without tasks is harmless.
-
-### 1.3 `user_entries`, `entry_ids`, `plain_tasks`, `finished_tasks`, `receipt_progress`
-
-A conditional batch costs four round trips between the replicas, a plain write one. These tables take what is safe without a condition. They are used only with the settings `CHAT_SPLIT_*` and `CHAT_JOURNAL`, which are off by default. This section is about `CHAT_SPLIT_*`; 1.4 says what `CHAT_JOURNAL` adds, and [journal.md](../lld/journal.md) why.
-
-```sql
-CREATE TABLE chat.user_entries (      -- entries of the log that need no condition: ticks; 1.4: all but what a user sends
-  user_id uuid, seq bigint, body blob,       -- LogEntry
-  PRIMARY KEY ((user_id), seq));
-CREATE TABLE chat.entry_ids (         -- only 1.4: where the entry with an id is
-  user_id uuid, entry_id text, body blob,    -- IdRow
-  PRIMARY KEY ((user_id), entry_id));
-CREATE TABLE chat.plain_tasks (       -- only 1.4: tasks that a plain write has made
-  user_id uuid, task_key text, body blob,    -- TaskRow; keys as in user_log
-  PRIMARY KEY ((user_id), task_key));
-CREATE TABLE chat.finished_tasks (    -- all tasks of this kind up to this seq are finished
-  user_id uuid, work text, up_to bigint,     -- 'copy' | 'receipts' | 'media_link' | 'push'; more in 1.4
-  PRIMARY KEY ((user_id), work));
-CREATE TABLE chat.receipt_progress (  -- the device has everything up to this seq
-  user_id uuid, device_id text, up_to bigint,
-  PRIMARY KEY ((user_id), device_id));
-```
-
-| Table | Timestamp of a write | TTL | Rows of a user |
-|---|---|---|---|
-| `user_entries` | the clock; a delete: the clock and 1 day | 30 days; a message that comes late: what is left of 30 days since it was sent | one for each entry that a device has not confirmed; deleted by range |
-| `entry_ids` | the clock | 60 days | one for each entry in `user_entries` except ticks and "read on another device" |
-| `plain_tasks` | the clock; a delete: the clock and 1 day | none | unfinished tasks; deleted by range |
-| `finished_tasks` | the `up_to` | none | at most 7 |
-| `receipt_progress` | the `up_to` | 60 days, longer than the ticks | one for each device |
-
-All writes for a user at one moment go into one `UNLOGGED` batch. The tables have the same partition key, so for Cassandra this is one write, and its limit for the size of a batch (50 KB) does not count. `LOCAL_QUORUM`. After an error it can be repeated: the timestamps stay the same.
-
-```sql
-BEGIN UNLOGGED BATCH
-  INSERT INTO chat.user_entries (user_id, seq, body) VALUES (:u, :seq, :b) USING TTL 2592000 AND TIMESTAMP :now;
-  INSERT INTO chat.finished_tasks (user_id, work, up_to) VALUES (:u, :work, :n) USING TIMESTAMP :n;
-  INSERT INTO chat.receipt_progress (user_id, device_id, up_to) VALUES (:u, :d, :n) USING TTL 5184000 AND TIMESTAMP :n;
-  DELETE FROM chat.user_entries USING TIMESTAMP :now_and_1_day WHERE user_id = :u AND seq <= :n;
-APPLY BATCH;
-```
-
-Rules:
-
-- **The database does not refuse an old master here.** So only facts that stay true go in: a tick never changes, and the other numbers only grow. The timestamp of such a number is the number itself, so the highest one stays, in whatever order the writes arrive. A delete is dated 1 day ahead, so it also covers what an old master writes later; no `seq` is used twice.
-- **Numbers for ticks.** Each conditional batch keeps `log_seq` 500 to 1,000 ahead. A plain tick takes one of these numbers. A new master starts above `log_seq`, so it never gives out a number twice.
-- **After ticks are saved, and before the caller gets its answer, the master asks ZooKeeper whether it still is the master.** The question begins after the write was confirmed. It is a transaction that checks the version of `/chat/epoch`. A new master first takes a number there, then claims the user, then reads. So if nobody had taken one for this shard, the next master finds the ticks. If somebody had, or if ZooKeeper does not answer, the caller gets an error, this master reads the log again, and Kafka's consumer gives the ticks to whoever is the master then. A device can get such ticks twice, with one `entry_id`. All ticks that wait on a server share one question, for all its shards, with a pause of 5 ms between two.
-- **These tables are read after the claim**, at the same time as `user_log`. A server that was a slave reads them too: its copy of the log does not have what plain writes have saved.
-- **A master does not claim a user of another shard.** After a change of the ring, actors of users that have moved still run for a moment, and their shard has a new number already. ZooKeeper would confirm that number, although the other shard's master has read the log. Such an actor stops instead. This rule holds with `CHAT_SPLIT_RECEIPTS` or `CHAT_FIX_CONFIRM_SKIPS`.
-- **Plain writes run beside conditional batches, one at a time for each user.** Until a tick has its result, no device gets anything with its number or a higher one: an ack would confirm the tick, too. A conditional batch that is saved meanwhile takes the ticks along with new numbers. Then they exist twice with one `entry_id`, and the app skips the second one. After a conditional batch with an unknown result, the log is read again only when the plain write has its result.
-- **A task counts as finished only if all earlier ones of its kind are.** The number would name them too. The rows go away with the user's next conditional batch. They have the text of messages, so if there is none within 5 minutes, or if the actor stops because it is idle, they get a batch of their own. When the server stops, the next master does it. The user's hint stays until then.
-- **After a conditional batch whose result is not known, the next batch is written even if it is empty.** It keeps the unknown one out, or collides with it. Without plain writes the batch that deletes finished tasks did this by the way.
-- Never write or delete here with a normal timestamp: it can hide what the service writes afterwards. Only the deletion of an account hides everything, on purpose.
-
-**Set the switches before the first message and do not change them.** They are the same on every Chat server. A server that does not read these tables misses the ticks that wait there and sends finished tasks again. The service does not check this.
-
-### 1.4 What `CHAT_JOURNAL` adds
-
-Only what a user sends, changes of his devices, profile and blocks, and deleted chats and accounts are conditional batches then. Copies, acks, reads and ticks are plain writes. All of 1.3 stays true.
-
-| Table | With `CHAT_JOURNAL` |
-|---|---|
-| `user_entries` | also copies, own messages for the other devices, "read on another device", group changes, missed calls, muted chats. A message older than 30 days is refused: it is not saved |
-| `entry_ids` | one row for each of them except ticks and "read on another device". It is written later than the entry, when it is certain that the entry counts. So whoever finds an id here knows that the entry is real |
-| `plain_tasks` | notifications of copies and missed calls, and ticks for read messages |
-| `finished_tasks` | three more kinds of `work`, see below |
-
-| `work` | `up_to` |
-|---|---|
-| `delivered` | seq: the senders of all entries up to here have their double ticks. These ticks are never saved as tasks: after a crash they are made again from the entries above this number |
-| `ids` | seq: all entries up to here have their row in `entry_ids`, and nothing of a failed write is left. Both were saved by earlier writes, never by the one that says so: that one can be on a single replica |
-| `real` | seq: the highest entry that counted when the write began |
-
-**Which rows count.** A write that seemed to fail can still have left rows, or leave them later. Nobody was told about them, and their content comes again with other numbers. So each entry names the real one before it (`LogEntry.prev_seq`, also in `user_log`). A row between the two does not count. Only a load decides this, and only from the top down: a page from the middle does not show it. A load therefore reads all rows above `ids`, however many there are, in one query, because a write without an answer can be on one replica only and another query could miss a part of it. It reads `finished_tasks` before `user_entries`: an old master can raise `ids` and delete such rows in one write, meanwhile.
-
-**Who deletes what.** Only the master of the user, always by range, dated 1 day ahead:
-
-| Rows | When |
-|---|---|
-| `user_entries` and `msg` in `user_log` | up to a number that all devices have, whose double ticks are told, and up to which all ids are saved and nothing of a failed write is left, once all this was saved and after that ZooKeeper has said that this server still is the master, or a conditional batch was saved |
-| numbers that a failed write has used, in `user_entries` | once a real entry above them is saved |
-| `plain_tasks` and `task` in `user_log` | up to the last finished task before the first unfinished one |
-| all five tables | when the account is deleted, before the batch that empties `user_log` |
-
-The deletes in `user_log` are the only writes there without a condition. They cannot hide anything new, whatever the clocks say: they cover only `msg` and `task` rows with old numbers, and no number is used twice. `id`, `dev`, `last` and `hid` rows and the static columns are never touched like this.
-
-```sql
-DELETE FROM chat.user_log USING TIMESTAMP :now_and_1_day WHERE user_id = :u AND kind = 'msg' AND sort_key <= :seq;
-```
-
-Rules:
-
-- **Never write or delete a row by hand**, in none of these tables. A normal timestamp loses against the deletes or hides what comes later, and a missing row can make a wrong one count.
-- A plain write has at most 100 entries or 256 KB, a conditional batch at most 512 KB.
-- A query looks for at most 100 ids.
-- **Every node needs a `nodetool repair` at least once in 10 days** (`gc_grace_seconds`). Otherwise a node that has missed a delete can bring the rows back.
-
-Checked on one node of Cassandra 5.0.9: a plain write of 400 KB over all tables; a conditional batch of 500 KB with 100 messages; plain deletes between conditional batches, with `IF NOT EXISTS` afterwards; and that 10,000 deletes of a user leave one marker: his load takes a few ms longer until the memtable is flushed.
+- **Never delete a ledger or a node by hand**, and never format the bookies of a cluster that has data.
+- **The data in ZooKeeper and in BookKeeper belong together.** Without ZooKeeper the ledgers are still on the disks, but nobody knows which ones belong to a range.
+- Another `BK_NAMESPACE` means other data, which is empty at first.
 
 ---
 
@@ -344,9 +240,22 @@ CREATE TABLE members (
   user_id   uuid NOT NULL,
   role      text NOT NULL CHECK (role IN ('member','admin')),
   joined_at timestamptz NOT NULL,
+  joined_version bigint NOT NULL DEFAULT 0,   -- the version of the group with which he joined; 0: not known
   PRIMARY KEY (group_id, user_id)
 );
 CREATE INDEX members_by_user ON members (user_id, group_id);   -- "my groups", account deletion
+
+-- Who was a member, from when to when. Chat asks (GetStays) which waiting messages are
+-- still for a member who left. Needed as long as messages live, 30 days.
+CREATE TABLE former_members (
+  group_id       uuid NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id        uuid NOT NULL,
+  joined_version bigint NOT NULL,             -- 0: not known
+  joined_at      timestamptz NOT NULL,
+  left_version   bigint NOT NULL,             -- the first version without him
+  left_at        timestamptz NOT NULL,
+  PRIMARY KEY (group_id, user_id, left_version)
+);
 ```
 
 Every change locks the `groups` row (`SELECT ... FOR UPDATE`), changes members, `member_count` and `version`, and writes the outbox row in one transaction.

@@ -6,22 +6,17 @@ import (
 	"context"
 	"math/rand/v2"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	gocql "github.com/apache/cassandra-gocql-driver/v2"
-	"google.golang.org/protobuf/proto"
-
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
-
-// These parts of testChat run only with the journal.
 
 // markRead says that this device has shown a message and all before it.
 func (d *device) markRead(m *chatv1.Message) error {
@@ -121,40 +116,6 @@ func (c *cluster) total(name, label string) (sum float64) {
 	return sum
 }
 
-// conditionalWrites is how many Cassandra has done: batches and claims, also those
-// that it refused, and those of servers that are gone.
-func (c *cluster) conditionalWrites(t *testing.T) (n float64) {
-	t.Helper()
-	nodes := []string{c.cassandraAddr}
-	if len(c.cassandra) > 0 {
-		nodes = nil
-		for _, node := range c.cassandra {
-			nodes = append(nodes, node.Addr)
-		}
-	}
-	for _, addr := range nodes {
-		for _, b := range beans(t, addr, "org.apache.cassandra.metrics:type=ClientRequest,scope=CASWrite,name=Latency") {
-			n += b.Count
-		}
-	}
-	return n
-}
-
-// testConditionalWrites counts them while everybody writes, reads and confirms.
-func testConditionalWrites(t *testing.T, c *cluster) {
-	l := startLoad(t, c, 24, 4)
-	time.Sleep(5 * time.Second) // new users and devices need some of their own
-	messages, heavy, plain := l.sends.Load(), c.conditionalWrites(t), c.total("chat_plain_write_total", "")
-	time.Sleep(20 * time.Second)
-	n := float64(l.sends.Load() - messages)
-	heavy, plain = c.conditionalWrites(t)-heavy, c.total("chat_plain_write_total", "")-plain
-	t.Logf("%.0f messages: %.3f conditional writes and %.2f plain ones for each", n, heavy/n, plain/n)
-	if n < 100 || heavy > 1.05*n || heavy < n/2 {
-		t.Errorf("%.0f conditional writes for %.0f messages", heavy, n)
-	}
-	l.finish(t)
-}
-
 // sentToGroups returns what everybody has sent to the groups and has an answer for.
 func (l *load) sentToGroups() map[*device]map[string][]string {
 	all := map[*device]map[string][]string{}
@@ -178,9 +139,8 @@ func (l *load) sentToGroups() map[*device]map[string][]string {
 func testMinuteWithoutKafka(t *testing.T, c *cluster) {
 	l := startTraffic(t, c, 12, 4, 1)
 	time.Sleep(2 * time.Second)
-	brokers := strings.Split(c.brokers, ",")
-	for _, addr := range brokers {
-		container(t, "pause", addr)
+	for _, broker := range c.kafkas {
+		container(t, "pause", broker)
 	}
 	start, direct := time.Now(), c.total("chat_direct_tasks_total", "")
 	time.Sleep(20 * time.Second)
@@ -208,15 +168,16 @@ func testMinuteWithoutKafka(t *testing.T, c *cluster) {
 		t.Errorf("without Kafka, %d members do not have a message of the first 20 s", late)
 	}
 	time.Sleep(time.Until(start.Add(time.Minute)))
-	for _, addr := range brokers {
-		container(t, "unpause", addr)
+	for _, broker := range c.kafkas {
+		container(t, "unpause", broker)
 	}
 	l.finish(t)
 }
 
-// testZooKeeperAway stops ZooKeeper for 15 s. Until a server notices it, single
-// ticks go on and copies wait. Then it stops all work, because it cannot know
-// whether there is another master.
+// testZooKeeperAway stops ZooKeeper for 15 s. Until a server notices it, single ticks go
+// on. Copies wait, unless a write in BookKeeper shows who the master is: then they go on
+// too. Then the server stops all work, because it cannot know whether there is another
+// master.
 func testZooKeeperAway(t *testing.T, c *cluster) {
 	l := startTraffic(t, c, 12, 4, 2)
 	alice, bob := c.user(t), c.user(t)
@@ -224,7 +185,9 @@ func testZooKeeperAway(t *testing.T, c *cluster) {
 	first := alice.mustSend(chat, text())
 	eventually(t, "the first message", func() bool { return has(bob, first) })
 	time.Sleep(2 * time.Second)
-	container(t, "pause", c.zooKeeper)
+	master, _ := c.masterOf(bob.user)
+	writes := c.metric(master, "chat_plain_write_total", `result="saved"`)
+	container(t, "pause", c.bookKeeper.ZooKeeper)
 	start := time.Now()
 	id := alice.mustSend(chat, text())
 	took := time.Since(start)
@@ -232,22 +195,181 @@ func testZooKeeperAway(t *testing.T, c *cluster) {
 	before := l.sends.Load()
 	time.Sleep(time.Until(start.Add(15 * time.Second)))
 	stopped, early := l.sends.Load()-before, has(bob, id)
-	container(t, "unpause", c.zooKeeper)
+	container(t, "unpause", c.bookKeeper.ZooKeeper)
 	t.Logf("the single tick of a group message needed %v; %d messages were confirmed from second 5 to 15", took.Round(time.Millisecond), stopped)
 	if took > 3*time.Second {
 		t.Error("the single tick waited for ZooKeeper")
 	}
-	if early {
+	if early && !c.on("CHAT_PLAIN_PROVES") {
 		t.Error("a copy arrived that ZooKeeper had not confirmed")
+	}
+	if early && c.metric(master, "chat_plain_write_total", `result="saved"`) <= writes {
+		t.Error("a copy arrived, but its server had saved nothing")
 	}
 	if stopped > 0 {
 		t.Errorf("%d messages were confirmed by servers without ZooKeeper", stopped)
 	}
 	testkit.Eventually(t, 40*time.Second, "the copy after new masters are there", func() bool { return has(bob, id) })
 	l.finish(t)
+	// What came early stays where it was, and the next one comes after it.
+	next := alice.mustSend(chat, text())
+	eventually(t, "the next message", func() bool { return has(bob, next) })
+	if got, want := bob.messagesFrom(alice, chat.Id), []string{first, id, next}; !slices.Equal(got, want) {
+		t.Errorf("the messages %v, want %v", got, want)
+	}
 	if err := bob.healthy(); err != nil {
 		t.Error(err)
 	}
+}
+
+// testNoCopyWithoutWrite takes the bridge away from the server that gets a copy. This
+// server has the copy in its memory then, but not in the log, so nobody may see it. It
+// does not matter whether ZooKeeper is there.
+func testNoCopyWithoutWrite(t *testing.T, c *cluster) {
+	for _, tt := range []struct {
+		name              string
+		bridge, zooKeeper bool // away
+	}{
+		{"no bridge", true, false},
+		{"no bridge and no ZooKeeper", true, true},
+		{"no ZooKeeper", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if !tt.bridge && !c.on("CHAT_PLAIN_PROVES") {
+				t.Log("nothing to see: the copy waits for ZooKeeper, see ZooKeeper away")
+				return
+			}
+			alice, bob := c.apart(t)
+			chat := c.team(t, alice, bob)
+			first := alice.mustSend(chat, text())
+			eventually(t, "the first message", func() bool { return has(bob, first) })
+			time.Sleep(time.Second) // for the acks
+			master, _ := c.masterOf(bob.user)
+			writes := c.metric(master, "chat_plain_write_total", `result="saved"`)
+			var away []testkit.Node
+			if tt.bridge {
+				away = append(away, c.bridgeOf(master))
+			}
+			if tt.zooKeeper {
+				away = append(away, c.bookKeeper.ZooKeeper)
+			}
+			resume := pause(t, away...)
+			start := time.Now()
+			id := alice.mustSend(chat, text())
+			if took := time.Since(start); took > 3*time.Second {
+				t.Errorf("the single tick needed %v; the server of the sender has all it needs", took)
+			}
+			if !tt.bridge {
+				testkit.Eventually(t, 2*time.Second, "the copy, which its log has", func() bool { return has(bob, id) })
+				if c.metric(master, "chat_plain_write_total", `result="saved"`) <= writes {
+					t.Error("a copy arrived, but its server had saved nothing")
+				}
+			}
+			taken := false
+			for tt.bridge && time.Since(start) < 5*time.Second {
+				if has(bob, id) {
+					t.Errorf("a copy arrived after %v that its log cannot have", time.Since(start).Round(time.Millisecond))
+					break
+				}
+				taken = taken || c.metric(master, "chat_entries_taken", `kind="`+metrics.EntryOther+`"`) > 0
+				time.Sleep(20 * time.Millisecond)
+			}
+			// Without a proof by a write, the copy waits for ZooKeeper already at the sender.
+			if tt.bridge && !taken && (!tt.zooKeeper || c.on("CHAT_PLAIN_PROVES")) {
+				t.Error("the server never had the copy; the test has shown nothing")
+			}
+			resume()
+			testkit.Eventually(t, time.Minute, "the copy", func() bool { return has(bob, id) })
+			c.waitForMasters()
+			next := alice.mustSend(chat, text())
+			testkit.Eventually(t, time.Minute, "the next message", func() bool { return has(bob, next) })
+			if got, want := bob.messagesFrom(alice, chat.Id), []string{first, id, next}; !slices.Equal(got, want) {
+				t.Errorf("the messages %v, want %v", got, want)
+			}
+			testkit.Eventually(t, time.Minute, "the ticks", func() bool { return alice.ticked(bob.user, chat.Id, delivered) == next })
+			for _, d := range []*device{alice, bob} {
+				if err := d.healthy(); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+// testReplacedWhilePaused stops a server with SIGSTOP when it has taken a copy and a tick
+// for somebody and cannot save them, until he has another master. When the old one goes
+// on, it must not show him anything of this: only the log of the new master counts.
+func testReplacedWhilePaused(t *testing.T, c *cluster) {
+	alice, bob := c.apart(t)
+	chat := c.team(t, alice, bob)
+	alice.mu.Lock()
+	alice.silent = true // so the tick for bob can begin later
+	alice.mu.Unlock()
+	his := bob.mustSend(chat, text())
+	eventually(t, "bob's message", func() bool { return has(alice, his) })
+	time.Sleep(time.Second) // for everything that goes along with it
+	old, epoch := c.masterOf(bob.user)
+	resume := pause(t, c.bridgeOf(old))
+
+	hers := alice.mustSend(chat, text())
+	alice.mu.Lock()
+	seq, conn := alice.saved, alice.conn
+	alice.mu.Unlock()
+	_, err := call(c, alice.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.AckLogResponse, error) {
+		return chat.AckLog(ctx, &chatv1.AckLogRequest{UserId: alice.user, DeviceId: alice.id, Seq: seq, ConnId: conn})
+	})
+	check(t, err)
+	eventually(t, "a copy and a tick in the memory of the old master", func() bool {
+		return c.metric(old, "chat_entries_taken", `kind="`+metrics.EntryOther+`"`) > 0 &&
+			c.metric(old, "chat_entries_taken", `kind="`+metrics.EntryTicks+`"`) > 0
+	})
+	old.signal(syscall.SIGSTOP)
+	t.Cleanup(func() { old.signal(syscall.SIGCONT) })
+	if has(bob, hers) || bob.ticked(alice.user, chat.Id, delivered) == his {
+		t.Error("bob has a copy or a tick that his log cannot have")
+	}
+	testkit.Eventually(t, 40*time.Second, "another master", func() bool {
+		s, now := c.masterOf(bob.user)
+		return s != nil && s != old && now > epoch
+	})
+	bob.mu.Lock()
+	before := bob.conn // the only connection that the old master knows
+	bob.mu.Unlock()
+	bob.disconnect()
+	bob.connect()
+	testkit.Eventually(t, time.Minute, "the copy and the tick from the new master", func() bool {
+		return has(bob, hers) && bob.ticked(alice.user, chat.Id, delivered) == his
+	})
+	resume() // the new master has closed the ledger of the old one by now
+
+	late := c.devices.watch(before)
+	lost := func() float64 {
+		return c.refused(old) + c.metric(old, "chat_plain_write_total", `result="not_confirmed"`) + c.metric(old, "chat_plain_write_total", `result="unknown"`)
+	}
+	old.signal(syscall.SIGCONT)
+	eventually(t, "the old master to answer", func() bool { return c.metric(old, "chat_actors", "") >= 0 })
+	time.Sleep(5 * time.Second)
+	t.Logf("after the change the old master showed %d entries; it has %.0f writes that were refused or have no answer", late(), lost())
+	if late() > 0 {
+		t.Error("the old master showed something after it was replaced")
+	}
+	alice.disconnect()
+	alice.connect()
+	next := alice.mustSend(chat, text())
+	testkit.Eventually(t, time.Minute, "the next message", func() bool { return has(bob, next) })
+	if got, want := bob.messagesFrom(alice, chat.Id), []string{hers, next}; !slices.Equal(got, want) {
+		t.Errorf("the messages %v, want %v", got, want)
+	}
+	if got := bob.ticked(alice.user, chat.Id, delivered); got != his {
+		t.Errorf("the tick is at %s, want %s", got, his)
+	}
+	for _, d := range []*device{alice, bob} {
+		if err := d.healthy(); err != nil {
+			t.Error(err)
+		}
+	}
+	c.waitForBookies()
+	c.waitForMasters()
 }
 
 // testKilledServer kills the same server ten times during the traffic of groups.
@@ -270,67 +392,23 @@ func testKilledServer(t *testing.T, c *cluster) {
 func testNothingIsLeft(t *testing.T, c *cluster) {
 	var problems []string
 	finishedTicks, tasks, hints := 0, 0, 0
-	// Hints go when an actor stops, which is after 5 minutes without work.
-	for deadline := time.Now().Add(8 * time.Minute); ; time.Sleep(5 * time.Second) {
+	// Hints go when an actor stops, which is after 5 minutes without work. An actor that a
+	// request has started does not know of a hint that an earlier master has left, so that one
+	// stays. The next sweep, 5 seconds later at most, starts another actor, which deletes it
+	// after 5 more minutes: see TestAHintWithoutWorkGoesAfterTheNextSweep.
+	const idle, sweep, reserve = 5 * time.Minute, 5 * time.Second, 2 * time.Minute
+	for deadline := time.Now().Add(2*idle + sweep + reserve); ; time.Sleep(5 * time.Second) {
 		problems = nil
-		finishedTicks, tasks = c.plainTasks(t, func(problem string) { problems = append(problems, problem) })
-		check(t, c.db.Query(`SELECT COUNT(*) FROM `+keyspace+`.task_hints`).ScanContext(t.Context(), &hints))
+		finishedTicks, tasks, hints = c.plainTasks(func(problem string) { problems = append(problems, problem) })
 		if len(problems) == 0 && hints == 0 || time.Now().After(deadline) {
 			break
 		}
 	}
-	t.Logf("%d rows are in plain_tasks, %d of them are ticks that are finished; %d hints", tasks, finishedTicks, hints)
+	t.Logf("%d plain tasks are there, %d of them are ticks that are finished; %d hints", tasks, finishedTicks, hints)
 	if len(problems) > 0 {
-		t.Errorf("%d tasks are left in plain_tasks:\n%s", len(problems), strings.Join(problems[:min(10, len(problems))], "\n"))
+		t.Errorf("%d plain tasks are left:\n%s", len(problems), strings.Join(problems[:min(10, len(problems))], "\n"))
 	}
 	if hints > 0 {
 		t.Errorf("%d hints are left", hints)
 	}
-}
-
-// plainTasks looks at all rows of plain_tasks. Only one kind may stay for a while:
-// after a change of the master, a finished tick above the highest entry. It goes
-// with the next entry.
-func (c *cluster) plainTasks(t *testing.T, problem func(string)) (finishedTicks, all int) {
-	t.Helper()
-	type user struct{ finished, highest int64 }
-	users := map[gocql.UUID]user{}
-	of := func(id gocql.UUID) user {
-		u, known := users[id]
-		if known {
-			return u
-		}
-		numbers := func(query string) (n int64) {
-			var found *int64
-			check(t, c.db.Query(strings.ReplaceAll(query, "KS", keyspace), id).ScanContext(t.Context(), &found))
-			if found != nil {
-				n = *found
-			}
-			return n
-		}
-		u.finished = numbers(`SELECT MAX(up_to) FROM KS.finished_tasks WHERE user_id = ? AND work = 'receipts'`)
-		u.highest = max(numbers(`SELECT MAX(up_to) FROM KS.finished_tasks WHERE user_id = ? AND work = 'real'`),
-			numbers(`SELECT MAX(up_to) FROM KS.receipt_progress WHERE user_id = ?`))
-		users[id] = u
-		return u
-	}
-	rows := c.db.Query(`SELECT user_id, task_key, body FROM ` + keyspace + `.plain_tasks`).IterContext(t.Context())
-	var id gocql.UUID
-	var key string
-	var body []byte
-	for rows.Scan(&id, &key, &body) {
-		all++
-		row := &chatv1.TaskRow{}
-		check(t, proto.Unmarshal(body, row))
-		seq, err := strconv.ParseInt(key[:min(16, len(key))], 16, 64)
-		check(t, err)
-		u := of(id)
-		if row.GetReceipts() != nil && seq <= u.finished && seq > u.highest {
-			finishedTicks++
-			continue
-		}
-		problem(id.String() + " has " + key + ", finished up to " + strconv.FormatInt(u.finished, 10) + ", highest entry " + strconv.FormatInt(u.highest, 10))
-	}
-	check(t, rows.Close())
-	return finishedTicks, all
 }

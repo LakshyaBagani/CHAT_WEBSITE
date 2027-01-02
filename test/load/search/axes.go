@@ -130,14 +130,16 @@ func (s *Search) longest(p *part) (most *Point) {
 
 // burst is the highest one that was healthy, together with the time after it, or
 // else the lowest that was not.
-func (s *Search) burst(p *part) (found *Point) {
-	for i, t := range s.log {
-		if t.Phase != p.phase || !t.watched() || !t.known || t.excused {
+func (s *Search) burst(p *part) *Point { return burstIn(s.log, p.phase) }
+
+func burstIn(log []*trial, phase plan.Phase) (found *Point) {
+	for i, t := range log {
+		if t.Phase != phase || !t.watched() || !t.known || t.excused {
 			continue
 		}
 		x := &Point{Level: t.reached(), Stages: []int{i}, Seconds: (t.out.To - t.out.From).Seconds(), Health: t.out.Health, Why: t.out.Why}
-		if i+1 < len(s.log) && s.log[i+1].Chained && s.log[i+1].known {
-			after := s.log[i+1]
+		if i+1 < len(log) && log[i+1].Chained && log[i+1].known {
+			after := log[i+1]
 			x.Stages = append(x.Stages, i+1)
 			if !after.healthy() {
 				x.Health, x.Why = after.out.Health, cmp.Or(x.Why, "after it: "+after.out.Why)

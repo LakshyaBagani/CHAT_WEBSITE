@@ -2,12 +2,14 @@ package cluster
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 )
 
 // A consumer of Kafka runs on any Chat server, but only the master may change a
@@ -54,6 +56,16 @@ func peerMethod[Request any](name string, run func(context.Context, Peer, *Reque
 			}
 			return intercept(ctx, request, &grpc.UnaryServerInfo{Server: srv, FullMethod: fullMethod(name)}, apply)
 		},
+	}
+}
+
+// Manners say how the calls between Chat servers travel in a lane. Nobody waits for
+// them with a clock icon: they carry copies and ticks.
+func Manners(wait time.Duration) map[string]lane.Manners {
+	patient := lane.Manners{Wait: wait, Answer: wait}
+	return map[string]lane.Manners{
+		chatv1.ChatService_Append_FullMethodName: patient,
+		fullMethod(settleMethod):                 patient,
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -246,6 +247,7 @@ func (c *Client) Status(ctx context.Context) (s Status, err error) {
 
 // Prepare is Worker.Prepare.
 func (c *Client) Prepare(ctx context.Context, s Setup) error {
+	s.Arch = runtime.GOARCH
 	return c.call(ctx, http.MethodPost, "prepare", s, nil)
 }
 

@@ -103,16 +103,19 @@ func (s Shape) Workers() int { return s.Chats + s.Medias }
 
 // Owner is the worker that plays a user.
 func (s Shape) Owner(u User) int {
-	i := int(u)
-	if s.Chats == 0 || s.Medias > 0 && i < s.Callers() {
+	i, n := int(u), s.Chats
+	if s.Medias > 0 && i < s.Callers() {
 		return s.Chats + i%s.Medias
+	}
+	if n == 0 { // every worker has both kinds
+		n = s.Medias
 	}
 	if s.Turn > 0 {
 		// The writers are every second or every fifth user. In a fixed order, some of
 		// 15 workers would have all of them.
-		return (i%s.Chats + int(mix(s.Seed, uint64(i/s.Chats))%uint64(s.Chats))) % s.Chats
+		return (i%n + int(mix(s.Seed, uint64(i/n))%uint64(n))) % n
 	}
-	return i % s.Chats
+	return i % n
 }
 
 // Offline reports whether a user belongs to those who are away.

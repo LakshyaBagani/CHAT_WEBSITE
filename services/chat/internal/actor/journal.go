@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -193,6 +194,17 @@ func (a *Actor) writeRound(round []*job) {
 		a.flushAt = now
 		return
 	}
+	if len(a.acks) > 0 && a.state.ExpiredUnseen(now) {
+		a.save([]*job{{op: noteExpired{}}}, false, false)
+		if a.state != nil && a.state.ExpiredUnseen(time.Now()) { // it was not saved
+			a.failAll(round, ErrUnavailable)
+			a.journal.restAt = time.Time{}
+			a.markLater()
+			return
+		}
+		a.journal.queue = append(round, a.journal.queue...)
+		return
+	}
 
 	b := a.state.NewPlain(now)
 	s := &plainSave{state: a.state, at: now, result: make(chan error, 1)}
@@ -215,12 +227,16 @@ func (a *Actor) writeRound(round []*job) {
 	s.asks = b.Skips() > 0
 	switch {
 	case !b.Empty() || soon || rest && (a.journal.proved || !a.state.WantsProof()):
+		a.state.NoteAcks(a.acks, now)
 		s.batch, s.write = b, a.state.JournalWrite(b, a.acks)
 		a.ticket.Begin()
 		s.asks = s.asks || s.opens()
 		a.markAt, a.journal.restAt, a.journal.proved = time.Time{}, time.Time{}, false
 	case rest: // ask first, so that the write can also delete
 		s.asks = true
+	}
+	if a.registry.deps.Proves && !s.write.Empty() {
+		s.asks = true // it costs nothing, and allows the next write to delete
 	}
 	a.ticket.Hold() // unless the write has the acks
 	a.saving = s
@@ -235,8 +251,8 @@ func (a *Actor) writeRound(round []*job) {
 	a.helpers.Go(func() { s.result <- a.writeJournal(ctx, epoch, w, hint, asks) })
 }
 
-// writeJournal saves w and then asks ZooKeeper, if asks is set. If its error is not
-// one of confirm, w may not be saved. It runs in a helper.
+// writeJournal saves w and then asks ZooKeeper, if asks is set and w proves nothing. If its
+// error is not one of confirm, w may not be saved. It runs in a helper.
 func (a *Actor) writeJournal(ctx context.Context, epoch int64, w userlog.PlainWrite, hint, asks bool) error {
 	deps := a.registry.deps
 	if hint {
@@ -246,12 +262,16 @@ func (a *Actor) writeJournal(ctx context.Context, epoch int64, w userlog.PlainWr
 	}
 	results := deps.Metrics.PlainWrites
 	if !w.Empty() {
-		if err := deps.Plain.WritePlain(ctx, a.user, w); err != nil {
+		w.Owner = epoch
+		if err := deps.Plain.WritePlain(ctx, a.user, w); errors.Is(err, ErrNewerMaster) {
+			results.WithLabelValues("not_confirmed").Inc()
+			return fmt.Errorf("%w: %w", errReplaced, err)
+		} else if err != nil {
 			results.WithLabelValues("unknown").Inc()
 			return err
 		}
 	}
-	if asks {
+	if asks && (w.Empty() || !deps.Proves) {
 		if err := a.confirm(ctx, epoch); err != nil {
 			results.WithLabelValues("not_confirmed").Inc()
 			return err
@@ -346,8 +366,9 @@ func (a *Actor) tookAlong(answers []reply) {
 		return
 	}
 	a.state.Burn(s.write)
-	a.finish(s.jobs, answers)
+	jobs := s.jobs
 	s.batch, s.jobs, s.answers, s.write.Entries, s.write.Tasks = nil, nil, nil, nil, nil
+	a.finish(jobs, answers)
 }
 
 // errOvertaken means that there are entries above all seqs that this master has set
@@ -480,7 +501,13 @@ func (a *Actor) saveFacts() {
 	if a.state == nil {
 		return
 	}
-	w := a.state.FactsWrite(a.acks)
+	now := time.Now()
+	acks := a.acks
+	if a.state.ExpiredUnseen(now) {
+		acks = nil // they need a batch first; the devices send them again
+	}
+	a.state.NoteAcks(acks, now)
+	w := a.state.FactsWrite(acks)
 	if w.Empty() {
 		return
 	}

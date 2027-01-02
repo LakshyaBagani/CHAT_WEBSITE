@@ -1,0 +1,147 @@
+{
+ "run_id": "p0",
+ "run": 72,
+ "profile": "p0",
+ "options": {
+  "stretch": false,
+  "skew": false,
+  "reconnect": false,
+  "pause": false,
+  "break": false,
+  "seed": 0
+ },
+ "version": "19cbd06d3075 with changes",
+ "go": "go1.27.3",
+ "start": "2027-01-01T21:04:23.050985425Z",
+ "shape": {
+  "seed": 7,
+  "users": 5000,
+  "pool": 1000,
+  "pairs": 25,
+  "rooms": 0,
+  "chats": 8,
+  "medias": 1,
+  "hot": [
+   501,
+   1001
+  ],
+  "toggles": 10,
+  "turn_ns": 20000000000,
+  "daily": true
+ },
+ "timeline": [
+  {
+   "name": "pair",
+   "level": {
+    "users": 2,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "ramp": 0,
+   "hold": 40000000000,
+   "purpose": "p0"
+  },
+  {
+   "name": "connected",
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "ramp": 60000000000,
+   "hold": 60000000000,
+   "purpose": "p0"
+  },
+  {
+   "name": "background",
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "ramp": 20000000000,
+   "hold": 60000000000,
+   "purpose": "p0"
+  },
+  {
+   "name": "rate_120",
+   "level": {
+    "users": 5000,
+    "senders": 1000,
+    "sends_per_s": 120,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "ramp": 20000000000,
+   "hold": 200000000000,
+   "purpose": "p0"
+  },
+  {
+   "name": "rate_240",
+   "level": {
+    "users": 5000,
+    "senders": 1000,
+    "sends_per_s": 240,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "ramp": 20000000000,
+   "hold": 200000000000,
+   "purpose": "p0"
+  },
+  {
+   "name": "after",
+   "level": {
+    "users": 5000,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 25,
+    "group_rooms": 0
+   },
+   "ramp": 10000000000,
+   "hold": 60000000000,
+   "descent": true,
+   "purpose": "p0"
+  },
+  {
+   "name": "pair_again",
+   "level": {
+    "users": 2,
+    "senders": 2,
+    "sends_per_s": 0.2,
+    "pair_calls": 0,
+    "group_rooms": 0
+   },
+   "ramp": 30000000000,
+   "hold": 40000000000,
+   "descent": true,
+   "purpose": "p0"
+  }
+ ],
+ "limits": {
+  "reached": 0.99,
+  "first_try": 0.999,
+  "tick": 250000000,
+  "direct": 500000000,
+  "group": 1000000000,
+  "calls_ok": 0.995,
+  "call_setup": 2000000000,
+  "call_drops": 0.005,
+  "loss": 0.01,
+  "jitter": 30000000,
+  "lag": 200000000,
+  "two_ticks": 2000000000
+ },
+ "calls": {
+  "relay": "one",
+  "video": true
+ },
+ "first_number": 0,
+ "workers": []
+}

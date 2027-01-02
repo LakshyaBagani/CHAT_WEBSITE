@@ -35,8 +35,17 @@ fetch "$run/fleet.json" fleet.json
 me() { jq -r --arg name "$name" ".hosts[] | select(.name == \$name) | $1" fleet.json; }
 role=$(me .role)
 echo "== $name is a machine for: $role"
+# A machine asks AWS where it is, and starts nothing if that is another place. The id of
+# a zone is the same in every account; the name is not.
+place=$(jq -er .placement.zone_id fleet.json)
+token=$(again curl -fsS -m 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)
+at=$(again curl -fsS -m 5 -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/placement/availability-zone-id)
+if [ "$at" != "$place" ] || [ "$(me .zone_id)" != "$place" ]; then
+  echo "$name is in $at, and the whole test must be in $place. Nothing starts here." >&2
+  exit 1
+fi
 if [ "$role" = control ]; then # early, so that ready.sh can say what is missing
-  install -m 755 hosts/ready.sh hosts/test.sh hosts/live.sh /usr/local/bin/
+  install -m 755 hosts/ready.sh hosts/first-look.sh hosts/test.sh hosts/live.sh /usr/local/bin/
 fi
 # The programs that the control host may start again here, if there are any.
 jq -r --arg role "$role" '.repair.services[$role] // [] | .[]' fleet.json >repair.services
@@ -126,14 +135,19 @@ fi
 
 fetch "s3://$bucket/images/images.env" images.env
 again load_images
-if [ "$role" = cassandra ] || [ "$role" = kafka ]; then
-  fetch "s3://$bucket/images/bin/jmx-exporter.jar" bin/jmx-exporter.jar
-fi
-if [ "$role" = kafka ]; then
-  chown 1000:1000 /var/lib/kafka # the user of the Kafka image
-fi
+case $role in
+  app) chown 65532:65532 /var/lib/chat-index ;; # the user of our images
+  kafka)
+    fetch "s3://$bucket/images/bin/jmx-exporter.jar" bin/jmx-exporter.jar
+    chown 1000:1000 /var/lib/kafka # the user of the Kafka image
+    ;;
+  control) # the end-to-end tests, for first-look.sh
+    fetch "s3://$bucket/images/bin/e2e" /usr/local/bin/e2e.new
+    chmod 755 /usr/local/bin/e2e.new && mv /usr/local/bin/e2e.new /usr/local/bin/e2e
+    ;;
+esac
 
-# "stack" is docker compose with the files of this machine: stack ps, stack logs
+# "stack" is docker compose with the file of this machine: stack ps, stack logs
 # chat, stack restart chat.
 env_files=
 for file in images.env rendered/host.env secrets/secrets.env; do
@@ -154,8 +168,7 @@ case $role in
   control)
     chown load:load /var/lib/load
     install -o load -g load -m 644 rendered/run.json /var/lib/load/run.json
-    # Only a profile that counts its money while it runs has this one.
-    [ ! -f rendered/budget.json ] || install -o load -g load -m 644 rendered/budget.json /var/lib/load/budget.json
+    install -o load -g load -m 644 rendered/budget.json /var/lib/load/budget.json
     install -d -o 65534 -g 65534 /var/lib/load/prometheus # the user of its image
     echo "UPLOAD_TO=$run/evidence" >upload.env
     systemctl enable --now load-upload.timer

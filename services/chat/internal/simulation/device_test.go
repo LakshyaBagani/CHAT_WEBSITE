@@ -476,6 +476,9 @@ func (w *world) group(users ...string) string {
 	id := w.newID()
 	w.mu.Lock()
 	w.groups[id] = slices.Clone(users)
+	for _, u := range users {
+		w.stay(id, u, true)
+	}
 	w.mu.Unlock()
 	for _, u := range users {
 		w.seen.Members(id, u, true)()

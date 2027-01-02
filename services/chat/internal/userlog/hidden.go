@@ -21,6 +21,9 @@ const (
 	// copyDelay is how long a group message can take to a member's log: as long as
 	// Kafka keeps it, first in chat.copies and then in chat.copies.retry.
 	copyDelay = 10 * 24 * time.Hour
+	// expiryMargin is how much longer than now a range of the journal lasts, so that
+	// the acks that wait for it can be saved.
+	expiryMargin = time.Minute
 )
 
 func (b *Batch) hidden(sender string) *chatv1.HiddenRow {
@@ -69,11 +72,14 @@ func addRange(row *chatv1.HiddenRow, first, last int64) {
 // completeUntil is the time until which everything that came into the log was
 // confirmed by some device, or is in the row of everybody. 0: not known.
 func (b *Batch) completeUntil() (until int64) {
-	if b.s.LogSeq == 0 { // nothing came yet
+	if b.s.LogSeq == 0 || b.s.journaled() && b.s.journal.top == 0 && len(b.devices()) == 0 { // nothing came yet
 		return b.At.UnixMilli() - 1
 	}
 	for _, d := range b.devices() {
 		until = max(until, d.CompleteUntilMs)
+	}
+	if b.s.journaled() {
+		until = max(until, b.s.completeUntil())
 	}
 	return until
 }
@@ -91,6 +97,9 @@ func (b *Batch) expired() (row *chatv1.HiddenRow, added bool) {
 		row = &chatv1.HiddenRow{}
 	}
 	row = proto.CloneOf(row)
+	if b.s.journaled() {
+		gone += expiryMargin.Milliseconds()
+	}
 	addRange(row, since+1, gone)
 	return row, true
 }
@@ -102,17 +111,73 @@ func (b *Batch) noteComplete(device string, seq int64) {
 	if row, added := b.expired(); added {
 		b.add(Row{RowKey: RowKey{KindHidden, everyone}, Body: row})
 	}
-	until := b.At.UnixMilli() - 1
-	if i, _ := b.s.find(seq + 1); seq < b.s.tailFrom {
-		until = 0 // the next one is not in memory
-	} else if i < len(b.s.tail) {
-		// The database rounds the time that a message has left.
-		until = b.s.tail[i].expires.Add(-messageTTL - 2*time.Second).UnixMilli()
-	}
-	if until > since {
+	if until := b.s.completeAt(seq, b.At); until > since {
 		d := proto.CloneOf(b.device(device))
 		d.CompleteUntilMs = until
 		b.putDevice(device, d)
+	}
+}
+
+// completeAt is the time until which nothing is missing once everything up to a seq
+// is confirmed. 0: not known, because the next one is not in memory.
+func (s *State) completeAt(seq int64, now time.Time) int64 {
+	switch i, _ := s.find(seq + 1); {
+	case seq < s.tailFrom:
+		return 0
+	case i < len(s.tail):
+		// The database rounds the time that a message has left.
+		return s.tail[i].expires.Add(-messageTTL - 2*time.Second).UnixMilli()
+	}
+	return now.UnixMilli() - 1
+}
+
+// completeUntil is Batch.completeUntil for the journal, as far as it is saved.
+func (s *State) completeUntil() (until int64) {
+	for _, d := range s.devices {
+		until = max(until, d.CompleteUntilMs)
+	}
+	if n := len(s.hidden[everyone].GetRanges()); n > 0 {
+		until = max(until, s.hidden[everyone].Ranges[n-1].LastMs)
+	}
+	return max(until, s.finishedTo[WorkComplete])
+}
+
+// ExpiredUnseen reports whether messages can have expired before any device had
+// them, and no row says so yet. Then no ack may be saved before a batch with
+// PlanExpired: its double ticks would count for these messages too. Only with the
+// journal; without it, the batch of an ack does both.
+func (s *State) ExpiredUnseen(now time.Time) bool {
+	if !s.journaled() || s.Deleted || !s.limits.Fixes.ExpiredTicks {
+		return false
+	}
+	since := s.completeUntil()
+	return since > 0 && now.Add(-messageTTL).UnixMilli() > since
+}
+
+// PlanExpired notes the times of what has expired unseen.
+func (s *State) PlanExpired(b *Batch) {
+	if b.gone() {
+		return
+	}
+	if row, added := b.expired(); added {
+		b.add(Row{RowKey: RowKey{KindHidden, everyone}, Body: row})
+	}
+}
+
+// NoteAcks prepares the time that goes with acks into their plain write. Call it
+// before JournalWrite.
+func (s *State) NoteAcks(acks Acks, now time.Time) {
+	if s.Deleted || !s.limits.Fixes.ExpiredTicks {
+		return
+	}
+	highest := int64(0)
+	for id, seq := range acks {
+		if d := s.devices[id.String()]; d != nil && d.State != removed {
+			highest = max(highest, min(seq, s.journal.top))
+		}
+	}
+	if at := s.completeAt(highest, now); highest >= s.deliveredTo() && at > s.journal.complete {
+		s.journal.complete, s.journal.completeSeq = at, highest
 	}
 }
 
@@ -133,7 +198,7 @@ func (s *State) exceptions(key tickKey, upTo *commonv1.Position, expired, blocke
 	if s.limits.Fixes.ExpiredTicks {
 		for _, r := range expired.GetRanges() {
 			if !direct { // the position has the time of the sender's log
-				r = &chatv1.TimeRange{FirstMs: r.FirstMs - copyDelay.Milliseconds(), LastMs: r.LastMs}
+				r = &chatv1.TimeRange{FirstMs: max(min(r.FirstMs, 1), r.FirstMs-copyDelay.Milliseconds()), LastMs: r.LastMs}
 			}
 			all = append(all, r)
 		}

@@ -116,7 +116,8 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 		upTo = list[len(list)-1].Seq
 	}
 	r.pushing = true
-	to, user, deps := r.Route, a.user, a.registry.deps
+	a.givenTo[device] = max(a.givenTo[device], upTo)
+	to := r.Route
 	var gaps []userlog.Gap
 	if !inMemory && a.split().Journal {
 		gaps = a.state.GapsIn(from, upTo)
@@ -146,23 +147,29 @@ func (a *Actor) push(device userlog.DeviceID, r *route, now time.Time) {
 				return func() { a.pushed(device, to, nil, upTo, PushQueued) }
 			}
 		}
-		entries := make([]*chatv1.LogEntry, len(list))
-		for i, e := range list {
-			entries[i] = forDevice(user, device, e.LogEntry)
-		}
-		outcome, err := deps.Devices.Push(ctx, to, device, entries)
-		if err != nil && ctx.Err() == nil {
-			a.log.Warn("cannot reach a device", logging.KeyDeviceID, device, "err", err)
-		}
-		if outcome == PushQueued {
-			for _, e := range list {
-				if !e.SavedAt.IsZero() {
-					deps.Metrics.DeliverySeconds.Observe(time.Since(e.SavedAt).Seconds())
-				}
-			}
-		}
+		entries, outcome := a.deliver(ctx, to, device, list)
 		return func() { a.pushed(device, to, entries, upTo, outcome) }
 	})
+}
+
+// deliver sends entries to a device. It runs in a helper.
+func (a *Actor) deliver(ctx context.Context, to Route, device userlog.DeviceID, list []userlog.Entry) (entries []*chatv1.LogEntry, outcome PushOutcome) {
+	entries = make([]*chatv1.LogEntry, len(list))
+	for i, e := range list {
+		entries[i] = forDevice(a.user, device, e.LogEntry)
+	}
+	outcome, err := a.registry.deps.Devices.Push(ctx, to, device, entries)
+	if err != nil && ctx.Err() == nil {
+		a.log.Warn("cannot reach a device", logging.KeyDeviceID, device, "err", err)
+	}
+	if outcome == PushQueued {
+		for _, e := range list {
+			if !e.SavedAt.IsZero() {
+				a.registry.deps.Metrics.DeliverySeconds.Observe(time.Since(e.SavedAt).Seconds())
+			}
+		}
+	}
+	return entries, outcome
 }
 
 // withTicks adds the ticks that plain writes have saved to a page of messages.
@@ -251,8 +258,11 @@ func (a *Actor) connectionEnded(device userlog.DeviceID, conn string) {
 	}
 }
 
-// confirmed notes an ack. It is saved together with others.
+// confirmed notes an ack. It is saved together with others. An ack for more than the
+// device can have counts only as far as it can be true: the rest would be deleted, and
+// its senders would see double ticks.
 func (a *Actor) confirmed(device userlog.DeviceID, seq int64) {
+	seq = min(seq, max(a.loadedTo, a.givenTo[device]))
 	patient := a.split().Progress
 	if patient { // it may stay here for long, and must not confirm what comes later
 		seq = min(seq, a.state.Settled())

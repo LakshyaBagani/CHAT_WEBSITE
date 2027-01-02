@@ -24,12 +24,15 @@ const (
 	FirstTry  = "first_try" // confirmed within FirstTryLimit, without a second try
 	Confirmed = "confirmed" // single ticks, in the window in which they came
 	Refused   = "refused"
-	Copies    = "copies"  // messages that others wrote, shown for the first time
-	Resent    = "resent"  // the same entry again
-	Waited    = "waited"  // copies that were waiting while the phone was away
-	Overdue   = "overdue" // copies that a connected phone got only at its next connection
-	Unknown   = "unknown" // ids that nobody has written
-	Gaps      = "gaps"    // a message is missing in a chain for too long
+	OfStage   = "of_stage"       // confirmed in the stage in which they were written, in the window of the tick
+	TooLate   = "confirmed_late" // confirmed more than FirstTryLimit after the plan, in the window of the tick
+	CutOff    = "cut_off"        // the same, but the phone had no network because the tool had cut it off. In the window of the plan
+	Copies    = "copies"         // messages that others wrote, shown for the first time
+	Resent    = "resent"         // the same entry again
+	Waited    = "waited"         // copies that were waiting while the phone was away
+	Overdue   = "overdue"        // copies that a connected phone got only at its next connection
+	Unknown   = "unknown"        // ids that nobody has written
+	Gaps      = "gaps"           // a message is missing in a chain for too long
 	Receipts  = "receipts"
 	Opened    = "opened"
 	Lost      = "lost"   // connections that ended although the phone wanted to stay
@@ -46,19 +49,22 @@ const (
 	Fetched   = "fetched"    // copies that people who are mostly away got when they came online
 	FetchTime = "fetch_us"   // how long that took, in microseconds: the sum of all these people
 
-	Behind   = "behind"    // planned until written: how late the tool itself is
-	Lag      = "lag"       // planned until first sent
-	Tick     = "tick"      // first sent until the single tick
-	Total    = "total"     // planned until the single tick
-	Direct   = "direct"    // written until shown to the other person
-	InGroup  = "group"     // the same for groups up to 101 people
-	InHuge   = "huge"      // and for bigger ones
-	TwoTicks = "two_ticks" // written until the sender sees "delivered"
-	Connect  = "connect"   // dialling until "welcome"
-	Back     = "back"      // connection lost until "welcome"
-	CatchUp  = "catch_up"  // "welcome" until a waiting message is shown
-	Refresh  = "refresh"   // a new token over HTTP
-	Watch    = "watch"     // asking for the state of a person
+	Behind = "behind" // planned until written: how late the tool itself is
+	Lag    = "lag"    // planned until first sent
+	Tick   = "tick"   // first sent until the single tick
+	Total  = "total"  // planned until the single tick
+	// SincePlan is the same in the window of the plan, and only up to FirstTryLimit:
+	// what is missing there, took longer or never came.
+	SincePlan = "since_plan"
+	Direct    = "direct"    // written until shown to the other person
+	InGroup   = "group"     // the same for groups up to 101 people
+	InHuge    = "huge"      // and for bigger ones
+	TwoTicks  = "two_ticks" // written until the sender sees "delivered"
+	Connect   = "connect"   // dialling until "welcome"
+	Back      = "back"      // connection lost until "welcome"
+	CatchUp   = "catch_up"  // "welcome" until a waiting message is shown
+	Refresh   = "refresh"   // a new token over HTTP
+	Watch     = "watch"     // asking for the state of a person
 
 	PresenceOn  = "presence_on"  // app opened until somebody else sees "online"
 	PresenceOff = "presence_off" // app left until somebody else sees "last seen"
@@ -66,6 +72,9 @@ const (
 	PairTick  = "pair_tick"  // the first two users alone
 	PairShown = "pair_shown" // the same
 )
+
+// Seconds are the ten seconds of a window: OfStage in each of them.
+var Seconds = [10]string{"second_0", "second_1", "second_2", "second_3", "second_4", "second_5", "second_6", "second_7", "second_8", "second_9"}
 
 // FirstTryLimit is how long a first try may take to count as a success.
 const FirstTryLimit = 2 * time.Second

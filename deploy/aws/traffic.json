@@ -1,0 +1,44 @@
+{
+  "about": [
+    "Every way that bytes take in a run of bk300 or bk200, and what AWS asks for it. traffic.py reads it.",
+    "via: 'private' is between private addresses of our network. It is free in one zone and costs 'between-zones' in two. 'gateway-endpoint' is free. 'interface-endpoint' costs for each GB also in the same zone. 'internet' is what leaves AWS. 'internet-in' is free. 'requests' are counted and not weighed.",
+    "gb: null means that nobody has measured it. That is allowed only where bytes are free. line: the line of prices.json that has the money, so that nothing is counted twice.",
+    "rates: before tax, for a GB or for 10,000 requests. null means that no page with this price for Mumbai was read. up.sh does not start a run with such a rate: write the price of AWS and the page here first."
+  ],
+  "rates": {
+    "between-zones": { "usd": 0.02, "source": "https://www.cloudzero.com/blog/hiddencostsofdatatransfer: 0.01 on each side, for all regions. Read 2026-12-29. No route uses it: everything is in one zone" },
+    "gateway-endpoint": { "usd": 0, "source": "https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html: no additional charge. Known rule, the page was not read again for this plan" },
+    "internet-in": { "usd": 0, "source": "https://aws.amazon.com/ec2/pricing/on-demand/: data transfer in. Known rule, the page was not read again for this plan" },
+    "internet": { "usd": 0.1093, "source": "prices.json, s3" },
+    "interface-endpoint": { "usd": null, "source": "" },
+    "kms-requests": { "usd": null, "source": "" }
+  },
+  "routes": [
+    { "from": "workers", "to": "gateway", "what": "the phones: WebSocket and HTTP", "via": "private", "gb": null },
+    { "from": "gateway", "to": "app servers", "what": "Envoy to the services", "via": "private", "gb": null },
+    { "from": "app servers", "to": "app servers", "what": "gRPC between the services", "via": "private", "gb": null },
+    { "from": "app servers", "to": "bookies", "what": "the bridges: every entry to 3 of them, and what Chat reads at its start", "via": "private", "gb": null },
+    { "from": "bookies", "to": "bookies", "what": "new copies when one stays away", "via": "private", "gb": null },
+    { "from": "app servers", "to": "kafka", "what": "events, both ways", "via": "private", "gb": null },
+    { "from": "kafka", "to": "kafka", "what": "the 3 copies, ZooKeeper", "via": "private", "gb": null },
+    { "from": "app servers", "to": "valkey", "what": "ElastiCache, one server", "via": "private", "gb": null },
+    { "from": "app servers", "to": "postgres", "what": "RDS, one server", "via": "private", "gb": null },
+    { "from": "workers", "to": "media", "what": "calls, direct and over TURN", "via": "private", "gb": null },
+    { "from": "media", "to": "app servers", "what": "webhooks of LiveKit", "via": "private", "gb": null },
+    { "from": "control", "to": "all machines", "what": "orders to the workers, metrics, logs, the audit", "via": "private", "gb": null },
+    { "from": "workers and app servers", "to": "s3", "what": "files of the test users", "via": "gateway-endpoint", "gb": 97 },
+    { "from": "all machines", "to": "s3", "what": "images, packages, logs and evidence", "via": "gateway-endpoint", "gb": null },
+    { "from": "app servers, bookies, kafka, media, control", "to": "systems manager", "what": "orders to start a program again; the hours of the three endpoints are in prices.json", "via": "interface-endpoint", "gb": 1, "note": "A round number above the few KB of each order" },
+    { "from": "postgres", "to": "kms", "what": "the key of its disk", "via": "requests", "rate": "kms-requests", "gb": 1, "note": "In 10,000 requests, a round number: AWS makes them, not we" },
+    { "from": "s3", "to": "operator", "what": "download of the logs", "via": "internet", "gb": 23, "line": "logs/transfer-out" },
+    { "from": "s3", "to": "operator", "what": "download of the evidence", "via": "internet", "gb": 8.5, "line": "transfer/out" },
+    { "from": "operator", "to": "s3 and control", "what": "upload of the images, SSH", "via": "internet-in", "gb": 2 }
+  ],
+  "absent": [
+    "No load balancer: the workers reach the gateways by their private addresses.",
+    "No NAT gateway, no peering, no transit gateway, no VPN.",
+    "No standby of PostgreSQL and no replica of Valkey, so no copies to another zone.",
+    "No snapshots and no backups.",
+    "No CloudWatch agent and no custom metrics: Prometheus runs on the control host. Only the dead-man switch writes a log there, line guard/log."
+  ]
+}

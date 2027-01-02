@@ -91,7 +91,7 @@ func (r *Report) known(name string) bool {
 // failed loads were.
 func (r *Report) steady() (all []stats.Window) {
 	names := map[int]step{}
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		maps.Copy(names, r.steps(p.phase))
 	}
 	for _, s := range r.Result.Stages {

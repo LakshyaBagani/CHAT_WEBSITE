@@ -18,6 +18,9 @@ const (
 
 	breakAfter = 5
 	breakFor   = 5 * time.Second
+	// The master of a shard has no other server beside it, and most of its slow moments
+	// are short. A longer stop would add to each of them.
+	chatBreakFor = 500 * time.Millisecond
 
 	firstWait = 50 * time.Millisecond
 	maxWait   = time.Second
@@ -28,11 +31,17 @@ type limits struct {
 	try   time.Duration
 	total time.Duration
 	tries int
+	// unheard: the call does not wait for an answer, so its result says nothing about
+	// the server, and the breaker must not count it.
+	unheard bool
+	// sending: the call has a breaker and places of its own, so that no other kind of
+	// call can stop it.
+	sending bool
 }
 
 var (
 	usual    = limits{try: 500 * time.Millisecond, total: 2 * time.Second, tries: 3}
-	messages = limits{try: time.Second, total: 3 * time.Second, tries: 3}
+	messages = limits{try: time.Second, total: 3 * time.Second, tries: 3, sending: true}
 	// once is for calls that something else repeats, or that are not worth it.
 	once = limits{try: 500 * time.Millisecond, total: 500 * time.Millisecond, tries: 1}
 )
@@ -43,13 +52,14 @@ type guard struct {
 	breaker *gobreaker.CircuitBreaker[struct{}]
 }
 
-// newGuard makes a guard. onChange is told when the breaker opens or closes.
-func newGuard(name string, onChange func(open bool)) *guard {
+// newGuard makes a guard. Its breaker stays open for stop, and onChange is told when it
+// opens or closes.
+func newGuard(name string, stop time.Duration, onChange func(open bool)) *guard {
 	return &guard{
 		slots: make(chan struct{}, maxCalls),
 		breaker: gobreaker.NewCircuitBreaker[struct{}](gobreaker.Settings{
 			Name:        name,
-			Timeout:     breakFor,
+			Timeout:     stop,
 			MaxRequests: 1,
 			ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures >= breakAfter },
 			// Other errors are answers: the dependency works.

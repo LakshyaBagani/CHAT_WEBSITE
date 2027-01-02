@@ -106,9 +106,9 @@ var columns = []column{
 	{"lost_connections", counted(phone.Lost)},
 	{"dropped_calls", measured(func(s stage) any { return s.row.Dropped })},
 
-	{"heavy_writes_per_message", served(func(x *Servers) stats.Number { return x.Heavy })},
-	{"plain_writes_per_message", served(func(x *Servers) stats.Number { return x.Plain })},
-	{"reads_per_message", served(func(x *Servers) stats.Number { return x.Reads })},
+	{"entries_per_message", served(func(x *Servers) stats.Number { return x.Entries })},
+	{"changes_per_message", served(func(x *Servers) stats.Number { return x.Changes })},
+	{"bytes_per_message", served(func(x *Servers) stats.Number { return x.Bytes })},
 	{"waiting_tasks_highest", served(func(x *Servers) stats.Number { return x.Tasks })},
 	{"oldest_waiting_work_s", served(func(x *Servers) stats.Number { return x.Oldest })},
 
@@ -227,7 +227,7 @@ func copiesOf(shape fleet.Shape, l plan.Level) float64 {
 func (r *Report) stages() []stage {
 	copies := map[[2]int]float64{}
 	names := map[int]step{}
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		maps.Copy(names, r.steps(p.phase))
 	}
 	all := make([]stage, 0, len(r.Rows))

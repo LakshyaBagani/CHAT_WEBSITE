@@ -75,7 +75,7 @@ func (p *pool) get(addr string) (*peer, error) {
 		return nil, err
 	}
 	fresh := &peer{conn: conn, used: now}
-	fresh.guard = newGuard(addr, func(open bool) {
+	fresh.guard = newGuard(addr, breakFor, func(open bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.peers[addr] == fresh {

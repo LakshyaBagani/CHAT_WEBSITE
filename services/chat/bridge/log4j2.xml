@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="out"><PatternLayout pattern="%d{ISO8601} %-5p %c{1} %m%n"/></Console>
+  </Appenders>
+  <Loggers>
+    <Logger name="org.apache.bookkeeper.bookie.GarbageCollectorThread" level="info"/>
+    <Logger name="org.apache.zookeeper" level="warn"/>
+    <Root level="warn"><AppenderRef ref="out"/></Root>
+    <Logger name="bkexp" level="info"/>
+  </Loggers>
+</Configuration>

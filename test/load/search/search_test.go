@@ -24,7 +24,7 @@ type script struct {
 
 func (x script) play(t *testing.T, line plan.Timeline) (way Way) {
 	t.Helper()
-	s := New(line, x.extra)
+	s := For(line, x.extra)
 	var now time.Duration
 	var news, learned []Outcome
 	waiting := new(float64)

@@ -190,7 +190,15 @@ func (o devicesChecked) saved(a *Actor) {
 	}
 }
 
-var _ = []Op{Send{}, Append{}, MarkRead{}, DeleteChat{}, RegisterDevice{}, UserEvent{}, Attach{}, Detach{}, Ack{}, Wake{}, devicesChecked{}}
+// noteExpired saves which messages have expired before any device had them.
+type noteExpired struct{ noEffect }
+
+func (noteExpired) plan(a *Actor, b *userlog.Batch) (any, error) {
+	a.state.PlanExpired(b)
+	return nil, nil
+}
+
+var _ = []Op{Send{}, Append{}, MarkRead{}, DeleteChat{}, RegisterDevice{}, UserEvent{}, Attach{}, Detach{}, Ack{}, Wake{}, devicesChecked{}, noteExpired{}}
 
 // job is an Op on its way through the inbox.
 type job struct {

@@ -17,7 +17,7 @@ import (
 type doneTask struct {
 	key   string
 	work  Work
-	plain bool // the row is in plain_tasks
+	plain bool // a plain write has saved it
 }
 
 // openWork counts unfinished tasks for the limits.
@@ -57,7 +57,7 @@ func (s *State) Finish(key string) {
 	}
 }
 
-// taskDeleted notes that a batch has deleted a task. It deletes rows of user_log.
+// taskDeleted notes that a batch has deleted a task. That is never a plain task.
 func (s *State) taskDeleted(key string) {
 	if s.tasks[key] != nil {
 		s.Finish(key)
@@ -89,7 +89,7 @@ func (s *State) doneNumbers() map[Work]int64 {
 	return to
 }
 
-// doneTo returns the last key of plain_tasks, or of user_log, before which no task
+// doneTo returns the last key of the plain tasks, or of those of batches, before which no task
 // is unfinished, if there are rows to delete.
 func (s *State) doneTo(plain bool) (last string) {
 	j := &s.journal
@@ -128,7 +128,7 @@ func (s *State) doneTo(plain bool) (last string) {
 	return last
 }
 
-// hasRows reports whether user_entries, or the messages of user_log, can have
+// hasRows reports whether the plain entries, or the messages, can have
 // something up to a seq.
 func (s *State) hasRows(to int64, plain bool) bool {
 	deleted, left := s.deletedTo, s.journal.messageLeft

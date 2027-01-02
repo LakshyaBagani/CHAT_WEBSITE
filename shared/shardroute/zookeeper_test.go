@@ -389,7 +389,7 @@ func TestLostSessionStartsANewTerm(t *testing.T) {
 }
 
 // fencedStore is a database that refuses writes with an old number, as
-// Cassandra does with owner_epoch.
+// the ledgers of a shard do.
 type fencedStore struct {
 	mu       sync.Mutex
 	epoch    int64

@@ -33,6 +33,9 @@ message LogEntry {
   // writes that failed. A row of before the journal has no prev_seq. Devices
   // never get it.
   optional int64 prev_seq = 12;
+  // Only in the log of a group: the member list that allowed the message. It says for
+  // which members it is. Devices never get it.
+  int64 group_version = 13;
 }
 
 message Message {

@@ -3,7 +3,9 @@ package userlog
 import "slices"
 
 // Seen says which tasks the caller of NewTasks knows already. The zero value: none.
-type Seen struct{ saved, tick string }
+type Seen struct {
+	saved, tick string
+}
 
 // NewTasks returns the unfinished tasks that were added since the call that
 // returned seen, in order. Unlike Tasks it does not look at the others: a user can

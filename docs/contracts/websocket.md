@@ -167,7 +167,7 @@ Each entry has one of:
 | Key | Meaning for the app |
 |---|---|
 | `message` | A message, edit, delete or reaction. For `delete`, the server adds `target_sender_id`, `target_saved_at_ms` and `by_admin` |
-| `receipts` | List of `{ chat, from_user_id, kind: delivered or read, up_to, except }`. All of your messages in the chat up to that position, except those saved at the times in `except`: a list of `{ first_ms, last_ms }`, both included. The receipt says nothing about them. `except` is absent if it is empty, and is sent only with `CHAT_FIX_BLOCKED_TICKS` or `CHAT_FIX_EXPIRED_TICKS` |
+| `receipts` | List of `{ chat, from_user_id, kind: delivered or read, up_to, except }`. All of your messages in the chat up to that position, except those saved at the times in `except`: a list of `{ first_ms, last_ms }`, both included. The receipt says nothing about them. `except` is absent if it is empty |
 | `read_sync` | `{ chat, read }`: read on another of your devices. Remove its notifications |
 | `chat_deleted` | `{ chat, up_to_ms }`: delete your copy up to that time |
 | `group_event` | `{ group_id, version, actor_id, change }`, where `change` has one of `created`, `members_added`, `members_removed`, `role_changed`, `info_changed`, `policy_changed`. Load the group over HTTP if you do not have it |
@@ -186,7 +186,7 @@ Each entry has one of:
 7. Delete always wins. Between two edits, the later `saved_at_ms` wins, then the higher `message_id`.
 8. A receipt lower than the one already known is ignored. In a group, count a tick only when every current member has reached the message.
    - Only if receipts can have `except`: put them together. A message has the tick if any receipt gives it, and a tick never goes away. A message that was delivered is also read if a `read` receipt has a position at or after it.
-   - Only if the [list of members](http-api.md) has `joined_at_ms`, which the server sends with `GROUP_SEND_JOIN_TIMES`: count the members who joined before the message was saved and still are members.
+   - Only if the [list of members](http-api.md) has `joined_at_ms`, which the server sends unless `GROUP_SEND_JOIN_TIMES` is `false`: count the members who joined before the message was saved and still are members.
 
 ---
 

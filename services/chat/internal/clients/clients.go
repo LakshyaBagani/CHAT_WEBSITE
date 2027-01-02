@@ -17,13 +17,17 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 )
 
 const (
 	maxCalls = 256 // at the same time, for each client
 
 	breakAfter = 5
-	breakFor   = 5 * time.Second
+	// All these calls are on the way of a message, and nobody else can answer them. A longer
+	// stop would add to each slow moment, also to one of this server.
+	breakFor = 500 * time.Millisecond
 
 	firstWait = 50 * time.Millisecond
 	maxWait   = time.Second
@@ -149,7 +153,8 @@ func Dial(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 // Pool has one connection for each single server, by address.
 type Pool struct {
 	opts    []grpc.DialOption
-	changed func(open bool) // a breaker opened, or none is open any more
+	changed func(open bool)                     // a breaker opened, or none is open any more
+	lanes   func(*grpc.ClientConn) *lane.Client // nil: each call has its own stream
 
 	mu    sync.Mutex
 	peers map[string]*peer
@@ -158,6 +163,7 @@ type Pool struct {
 
 type peer struct {
 	conn  *grpc.ClientConn
+	lane  *lane.Client // nil: none
 	guard *Guard
 	used  time.Time
 
@@ -167,6 +173,25 @@ type peer struct {
 // NewPool makes an empty pool. Close must be called.
 func NewPool(changed func(open bool), opts ...grpc.DialOption) *Pool {
 	return &Pool{opts: opts, changed: changed, peers: map[string]*peer{}, open: map[string]bool{}}
+}
+
+// UseLanes makes the calls to one server travel together, see package lane. Call it
+// before the first call.
+func (p *Pool) UseLanes(open func(*grpc.ClientConn) *lane.Client) { p.lanes = open }
+
+// calls is the way for unary calls.
+func (p *peer) calls() grpc.ClientConnInterface {
+	if p.lane != nil {
+		return p.lane
+	}
+	return p.conn
+}
+
+func (p *peer) close() {
+	if p.lane != nil {
+		p.lane.Close()
+	}
+	_ = p.conn.Close() // it only reports that it was closed before
 }
 
 func (p *Pool) get(addr string) (*peer, error) {
@@ -179,7 +204,7 @@ func (p *Pool) get(addr string) (*peer, error) {
 	}
 	for other, old := range p.peers {
 		if old.streams == 0 && now.Sub(old.used) > unusedAfter {
-			_ = old.conn.Close() // it only reports that it was closed before
+			old.close()
 			delete(p.peers, other)
 			p.setOpenLocked(other, false)
 		}
@@ -190,6 +215,9 @@ func (p *Pool) get(addr string) (*peer, error) {
 		return nil, err
 	}
 	fresh := &peer{conn: conn, used: now}
+	if p.lanes != nil {
+		fresh.lane = p.lanes(conn)
+	}
 	fresh.guard = NewGuard(addr, func(open bool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -232,7 +260,7 @@ func (p *Pool) Try(ctx context.Context, addr string, within time.Duration, call 
 	if err != nil {
 		return status.Error(codes.Unavailable, err.Error())
 	}
-	return server.guard.Try(ctx, within, func(ctx context.Context) error { return call(ctx, server.conn) })
+	return server.guard.Try(ctx, within, func(ctx context.Context) error { return call(ctx, server.calls()) })
 }
 
 // Close closes all connections.
@@ -240,7 +268,7 @@ func (p *Pool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for addr, old := range p.peers {
-		_ = old.conn.Close() // as above
+		old.close()
 		delete(p.peers, addr)
 	}
 }

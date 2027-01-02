@@ -24,6 +24,7 @@ const (
 	attachMaxWait     = 5 * time.Second
 	attachSpread      = 2 * time.Second
 	unknownDeviceWait = 30 * time.Second
+	ackLimit          = 2 * time.Second
 )
 
 // chatState belongs to the goroutine of the chat lane.
@@ -66,6 +67,7 @@ func (s *Server) chatLane(ctx context.Context, c *Conn, savedSeq int64) error {
 		}
 		select {
 		case <-ctx.Done():
+			s.lastAck(ctx, c, st)
 			return nil
 		case <-changed:
 		case <-c.reattach:
@@ -211,14 +213,35 @@ func (s *Server) noteAck(ctx context.Context, c *Conn, in frame.In, st *chatStat
 }
 
 // sendAck is tried once. If it fails, Chat sends the entries again and the app
-// confirms them again.
+// confirms them again. The end of the connection does not stop it: an app often says
+// goodbye right after its last ack, and nobody would repeat that one.
 func (s *Server) sendAck(ctx context.Context, c *Conn, st *chatState) {
 	st.ackWaiting, st.ackSent = false, time.Now()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ackLimit)
+	defer cancel()
 	err := s.Chat.AckLog(ctx, &chatv1.AckLogRequest{
-		UserId: c.who.User.String(), DeviceId: c.who.Device.String(), Seq: st.saved,
+		UserId: c.who.User.String(), DeviceId: c.who.Device.String(), Seq: st.saved, ConnId: c.id.String(),
 	})
-	if err != nil && ctx.Err() == nil {
+	if err != nil {
 		s.log.DebugContext(ctx, "cannot pass on an ack", "code", status.Code(err))
+	}
+}
+
+// lastAck passes on what the app had saved when its connection ended. Otherwise the
+// senders would see no second tick until the app comes back.
+func (s *Server) lastAck(ctx context.Context, c *Conn, st *chatState) {
+	for more := true; more; {
+		select {
+		case in := <-c.chat:
+			if seq, err := in.LogAck(); in.Type == frame.LogAck && err == nil && seq > st.saved {
+				st.saved, st.ackWaiting = seq, true
+			}
+		default:
+			more = false
+		}
+	}
+	if st.ackWaiting {
+		s.sendAck(ctx, c, st)
 	}
 }
 

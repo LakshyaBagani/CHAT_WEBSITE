@@ -431,7 +431,7 @@ def services(run):
 
 
 def database(run):
-    """How Cassandra behaves when more messages are written."""
+    """How BookKeeper behaves when more messages are written."""
     rate = {}
     for x in run.lines:
         rate[round(x["elapsed_s"] / WIDTH)] = x["send_rps"]
@@ -444,10 +444,10 @@ def database(run):
         return found
 
     kinds = [
-        ("Asked by Chat, p99", "ms", [(None, points("dependency_p99", ("service", "dependency"), lambda k: k == ("chat", "cassandra"), 1000))]),
-        ("Inside Cassandra, p99", "ms", [(name, points("cassandra_p99", ("scope",), lambda k, s=scope: k == (s,), 1000)) for name, scope in (("conditional writes", "CASWrite"), ("writes", "Write"), ("reads", "Read"))]),
-        ("Writers in each other's way, p99", "tries", [(None, points("cassandra_contention", ("scope",), lambda k: k == ("CASWrite",), 1))]),
-        ("Wait for the disk, p99", "ms", [(None, points("cassandra_commit_wait_p99", (), lambda _: True, 1000))]),
+        ("On the disks of a quorum", "ms", [("half of the entries", points("store_append_p50", (), lambda _: True, 1000)), ("p99", points("store_append_p99", (), lambda _: True, 1000)), ("p99 of the slowest shard", points("store_append_p99_worst", (), lambda _: True, 1000))]),
+        ("Asked of a bookie, p99", "ms", [(None, points("bookie_add_p99", ("host",), lambda _: True, 1000))]),
+        ("Wait for the disk of the journal, p99", "ms", [(None, points("bookie_sync_p99", ("host",), lambda _: True, 1000))]),
+        ("Changes that wait in Chat", "changes", [(None, points("store_waiting", (), lambda _: True, 1))]),
     ]
     kinds = [k for k in kinds if any(p for _, p in k[2])]
     if not kinds:
@@ -462,7 +462,7 @@ def database(run):
         ax.set_xlabel("messages per second")
         if series[0][0]:
             ax.legend(loc="upper left", bbox_to_anchor=(0, 0.99), handletextpad=0.2)
-    headline(fig, "Cassandra when more is written", about(run) + ". Each dot is ten seconds.")
+    headline(fig, "BookKeeper when more is written", about(run) + ". Each dot is ten seconds.")
     return fig
 
 
@@ -611,7 +611,7 @@ def problems(run):
 
 PHASES = {
     "waves": "Waves", "reference": "Reference", "throughput": "Messages alone", "connections": "Connections alone",
-    "combined": "Together", "recovery": "Recovery",
+    "combined": "Together", "confirm": "Long hold", "bursts": "Bursts", "faults": "Faults", "recovery": "Recovery",
 }
 LOOKS = {  # verdict of a stage: color, marker, name
     "met": (GOOD, "o", "healthy"), "missed": (CRITICAL, "X", "failed"), "invalid": (WARNING, "s", "invalid: the load tool"),
@@ -710,7 +710,7 @@ def points_of(run, phase):
     found = collections.defaultdict(list)
     base = next((s["level"]["users"] for s in run.stages if s.get("phase") == phase), None)
     for s in run.stages:
-        mine = s.get("phase") == phase or s.get("phase") == "reference" and s["level"]["users"] == base
+        mine = s.get("phase") == phase or phase == "throughput" and s.get("phase") == "confirm" or s.get("phase") == "reference" and s["level"]["users"] == base
         if mine and run.steps.get(s["index"]) not in DRAINING and s["verdict"] in LOOKS and (w := held(run, s)):
             found[s["level"]["sends_per_s"], s["verdict"]] += w
     return found
@@ -875,13 +875,13 @@ def what_arrives(run):
 
 
 def requests(run):
-    """What a message needs from Cassandra."""
+    """What a message needs from BookKeeper."""
     acks = {round(x["elapsed_s"] / WIDTH): x["ack_rps"] for x in run.lines}
     enough = 0.1 * max(acks.values(), default=0)
     fig, (ax,) = over_time(run, 1, 4.6)
     found = False
-    for scope, color, name in (("Write", BLUE, "plain writes"), ("Read", AQUA, "reads"), ("CASWrite", ORANGE, "heavy writes (with a condition)")):
-        points = [(m, v / acks[i]) for m, v in run.signal("cassandra_requests", "scope").get((scope,), []) if (i := round(m * 60 / WIDTH)) in acks and acks[i] >= max(enough, 1e-9) and not math.isnan(v)]
+    for kind, color, name in (("changes", BLUE, "changes"), ("entries", ORANGE, "entries, each of which waits once for the disks")):
+        points = [(m, v / acks[i]) for m, v in run.signal("store_work", "kind").get((kind,), []) if (i := round(m * 60 / WIDTH)) in acks and acks[i] >= max(enough, 1e-9) and not math.isnan(v)]
         # Where there are too few messages, the line has a gap.
         x, y, before = [], [], None
         for m, v in points:
@@ -895,11 +895,11 @@ def requests(run):
     if not found:
         plt.close(fig)
         return None
-    tidy(ax, "Requests for each confirmed message")
+    tidy(ax, "For each confirmed message")
     ax.set_ylim(top=1.15 * ax.get_ylim()[1])
     legend(ax)
     phases(run, (ax,), ax)
-    headline(fig, "What a message costs Cassandra", f"{about(run)}. Only where at least {short(enough)} messages per second were confirmed.")
+    headline(fig, "What a message costs BookKeeper", f"{about(run)}. Only where at least {short(enough)} messages per second were confirmed.")
     return fig
 
 
@@ -1038,6 +1038,10 @@ def way_waves(run):
 
 def way_messages(run):
     return way(run, "throughput", "sends_per_s", "messages/s", "The way to the limit: messages alone")
+
+
+def way_long(run):
+    return way(run, "confirm", "sends_per_s", "messages/s", "The highest rates, held for long")
 
 
 def way_connections(run):
@@ -1237,7 +1241,7 @@ def draw_plan(source, out):
 
 CHARTS = [load, messages, waiting, first_pair, calls, services, database, zoom, waves, machines, problems]
 # Only for a run that looks for more than one limit.
-AXES = [whole_run, messages_alone, connections_alone, together, what_arrives, requests, waiting_work, way_waves, way_messages, way_connections, way_together, people, families, repairs]
+AXES = [whole_run, messages_alone, connections_alone, together, what_arrives, requests, waiting_work, way_waves, way_messages, way_long, way_connections, way_together, people, families, repairs]
 
 
 def main():

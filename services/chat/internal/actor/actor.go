@@ -87,6 +87,10 @@ type Actor struct {
 	routesKnown bool
 	lookupAt    time.Time
 	lookupWait  time.Duration
+	// A device can have what was in the log at the last load, because an earlier
+	// master may have sent it, and what it got from here. Nothing else.
+	loadedTo int64
+	givenTo  map[userlog.DeviceID]int64
 
 	sending  bool
 	sendAt   time.Time // not before, after a failure
@@ -107,7 +111,7 @@ func newActor(r *Registry, u userlog.UserID) *Actor {
 		inbox: make(chan *job, r.config.Inbox), internal: make(chan func(), internalLane), evict: make(chan struct{}, 1),
 		ctx: ctx, stop: stop, stopped: make(chan struct{}),
 		acks: userlog.Acks{}, done: map[string]bool{},
-		routes: map[userlog.DeviceID]*route{}, ended: map[userlog.DeviceID]string{},
+		routes: map[userlog.DeviceID]*route{}, ended: map[userlog.DeviceID]string{}, givenTo: map[userlog.DeviceID]int64{},
 		lastUsed: time.Now(),
 	}
 }
@@ -457,7 +461,7 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		return true, a.afterConflict(ctx, b)
 	default:
 		// It may still happen. The next load finishes or cancels it, unless
-		// Cassandra has not even begun with it. Then only another batch keeps it
+		// the store has not even begun with it. Then only another batch keeps it
 		// out, or collides with it. Without plain writes there nearly always is one.
 		// With the journal, the next claim sets seqs aside, and that keeps it out.
 		m.BatchResults.WithLabelValues("unknown").Inc()
@@ -614,7 +618,8 @@ var (
 
 // confirm returns nil if, at some moment after the call, nobody had replaced this
 // server as the master with the number epoch. Its errors are errReplaced and
-// errNotConfirmed. It asks ZooKeeper, so it runs in a helper.
+// errNotConfirmed. It asks ZooKeeper, or the store if that can prove it, so it runs
+// in a helper.
 func (a *Actor) confirm(ctx context.Context, epoch int64) error {
 	limit := helperLimit
 	if a.split().Journal {
@@ -622,8 +627,14 @@ func (a *Actor) confirm(ctx context.Context, epoch int64) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	if err := a.registry.term.Confirm(ctx, epoch); err != nil {
-		if a.split().Journal && !errors.Is(err, shardroute.ErrReplaced) {
+	ask := a.registry.term.Confirm
+	if a.registry.deps.Proves {
+		ask = func(ctx context.Context, epoch int64) error {
+			return a.registry.deps.Plain.WritePlain(ctx, a.user, userlog.PlainWrite{Owner: epoch})
+		}
+	}
+	if err := ask(ctx, epoch); err != nil {
+		if a.split().Journal && !errors.Is(err, shardroute.ErrReplaced) && !errors.Is(err, ErrNewerMaster) {
 			return fmt.Errorf("%w: %w", errNotConfirmed, err)
 		}
 		return fmt.Errorf("%w: %w", errReplaced, err)
@@ -774,7 +785,7 @@ func (a *Actor) load(ctx context.Context) error {
 	if !ok {
 		return ErrUnavailable
 	}
-	if (limits.Split.Receipts || limits.Fixes.ConfirmSkips) && !term.Owns(a.user, epoch) {
+	if !term.Owns(a.user, epoch) {
 		return ErrNewerMaster // that of another shard; Confirm says nothing about it
 	}
 	since := time.Now()
@@ -814,6 +825,7 @@ func (a *Actor) load(ctx context.Context) error {
 		a.state.Resume(a.numbers.last)
 	}
 	a.numbers = numbers{}
+	a.loadedTo = max(a.loadedTo, a.state.KnownTo())
 	if limits.Split.Read && !limits.Split.Journal {
 		a.state.AddPlain(plain, now)
 		for device, seq := range a.state.Confirmed() {
@@ -896,7 +908,7 @@ func (a *Actor) afterConflict(ctx context.Context, b *userlog.Batch) error {
 		a.forget() // a late write of an earlier master, or of this one
 		return nil
 	}
-	// The log is as we know it, so an id exists already. Cassandra names only
+	// The log is as we know it, so an id exists already. A store names only
 	// one of them.
 	for _, id := range b.NewIDs() {
 		key := userlog.RowKey{Kind: userlog.KindID, Sort: id}

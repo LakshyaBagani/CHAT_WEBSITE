@@ -132,12 +132,12 @@ func play(t *testing.T, seed uint64, s setting, prepare func(w *world) func() (m
 		time.Sleep(idleOut)
 		r.n = w.counted()
 		for u := range w.owned {
-			r.tasks += w.store.Rows(u, userlog.KindTask)
-			r.ticks += len(w.store.Ticking(u))
-			if n := w.store.Unfinished(u); n > 0 {
+			r.tasks += w.look.Rows(u, userlog.KindTask)
+			r.ticks += len(w.look.Ticking(u))
+			if n := w.look.Unfinished(u); n > 0 {
 				t.Errorf("%d unfinished tasks", n)
 			}
-			if n := w.store.Hints(u); n > 0 {
+			if n := w.look.Hints(u); n > 0 {
 				t.Errorf("%d hints are left", n)
 			}
 		}

@@ -29,7 +29,7 @@ func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, pat
 		if err != nil && !errors.Is(err, access.ErrNotFound) { // a deleted group has no members
 			return nil, err
 		}
-		users = acl.Receivers(t.Message.SenderId, t.Message.SavedAtMs)
+		users = acl.Receivers(t.Message.SenderId, group.Version, t.Message.SavedAtMs)
 	}
 	if len(t.OnlyUserIds) > 0 {
 		only := make(map[string]bool, len(t.OnlyUserIds))
@@ -38,7 +38,7 @@ func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, pat
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return !only[u] })
 	}
-	return f.try(ctx, copyEntry(t), t.AfterMessageId, users, patience)
+	return f.try(ctx, &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}, users, patience)
 }
 
 // tryTicks gives ticks for one user once, as one entry.
@@ -47,7 +47,7 @@ func (f *fanout) tryTicks(ctx context.Context, batches []*chatv1.ReceiptBatch) (
 	if entry == nil {
 		return nil, nil
 	}
-	return f.try(ctx, entry, "", []string{batches[0].ToUserId}, 0)
+	return f.try(ctx, &chatv1.AppendItem{Entry: entry}, []string{batches[0].ToUserId}, 0)
 }
 
 // byReader has one list for each user who gets ticks, in the order of batches.
@@ -76,8 +76,8 @@ func ticksEntry(batches []*chatv1.ReceiptBatch) *chatv1.LogEntry {
 // try fails only if ctx was canceled. If its time is over, those who were not
 // reached are left, and what is done stays done: a large group makes progress also
 // while the servers are slow.
-func (f *fanout) try(ctx context.Context, entry *chatv1.LogEntry, after string, users []string, patience time.Duration) (left []string, err error) {
-	left, early := f.once(ctx, entry, after, users, map[string]bool{}, patience)
+func (f *fanout) try(ctx context.Context, item *chatv1.AppendItem, users []string, patience time.Duration) (left []string, err error) {
+	left, early := f.once(ctx, item, users, map[string]bool{}, patience)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ctx.Err()
 	}

@@ -26,3 +26,6 @@ node_modules/
 
 # Locally generated signing keys
 /deploy/keys/
+
+# Java
+target/

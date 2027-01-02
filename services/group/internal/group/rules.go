@@ -69,7 +69,7 @@ func (s *Snapshot) Add(actor UserID, users []UserID, limit int, now time.Time) (
 	for _, u := range users {
 		if !known[u] {
 			known[u] = true
-			added = append(added, Member{User: u, Role: RoleMember, JoinedAt: now})
+			added = append(added, Member{User: u, Role: RoleMember, JoinedAt: now, JoinedVersion: s.Version + 1})
 		}
 	}
 	if len(added) == 0 {
@@ -218,10 +218,10 @@ func (n NewGroup) Start() (Snapshot, *Event) {
 	s := Snapshot{
 		Group: Group{ID: n.ID, Name: n.Name, Description: n.Description, Version: 1, CreatedAt: n.CreatedAt,
 			SendPolicy: PolicyAll, EditInfoPolicy: PolicyAll, AddMembersPolicy: PolicyAdmins},
-		Members: []Member{{User: n.Creator, Role: RoleAdmin, JoinedAt: n.CreatedAt}},
+		Members: []Member{{User: n.Creator, Role: RoleAdmin, JoinedAt: n.CreatedAt, JoinedVersion: 1}},
 	}
 	for _, u := range n.Others {
-		s.Members = append(s.Members, Member{User: u, Role: RoleMember, JoinedAt: n.CreatedAt})
+		s.Members = append(s.Members, Member{User: u, Role: RoleMember, JoinedAt: n.CreatedAt, JoinedVersion: 1})
 	}
 	sortMembers(s.Members)
 	names := make([]string, len(s.Members))

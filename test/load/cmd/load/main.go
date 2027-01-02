@@ -28,6 +28,7 @@ type command struct {
 
 var commands = []command{
 	{"dry-run", "show a plan and check it, without any connection", dryRun},
+	{"verify", "check the plan for the goal and its gates, without any connection; with -run, whether a run has met it", verify},
 	{"worker", "play users; waits for a controller", playUsers},
 	{"agent", "collect the logs of this machine and show how busy it is", watchMachine},
 	{"monitor", "collect the logs, metrics and problems of all machines", watchAll},

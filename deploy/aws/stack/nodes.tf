@@ -101,7 +101,6 @@ locals {
     # what must differ.
     {
       "local/envoy.yaml"               = "${local.deploy}/envoy/envoy.yaml"
-      "local/keyspace.cql"             = "${local.deploy}/cassandra/keyspace.cql"
       "local/livekit.yaml"             = "${local.deploy}/livekit/livekit.yaml"
       "local/topics.txt"               = "${local.deploy}/kafka/topics.txt"
       "local/kafka-init.sh"            = "${local.deploy}/kafka/init.sh"

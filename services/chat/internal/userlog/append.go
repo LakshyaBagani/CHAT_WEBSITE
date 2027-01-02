@@ -61,7 +61,7 @@ func (s *State) PlanAppend(b *Batch, entry *chatv1.LogEntry, trace map[string]st
 // and NeedError.
 func (s *State) CheckOrder(b *Batch, entry *chatv1.LogEntry, after string) error {
 	m := entry.GetMessage()
-	if after == "" || b.gone() || m.GetSenderId() == s.owner.String() && !b.otherDevice(m.SenderDeviceId, false) {
+	if after == "" || b.gone() || m.GetSenderId() == s.owner.String() && !b.keepsOwn(m.SenderDeviceId) {
 		return nil // also if nobody here needs it
 	}
 	if known, _ := b.id(entry.EntryId); known != nil {
@@ -76,10 +76,16 @@ func (s *State) CheckOrder(b *Batch, entry *chatv1.LogEntry, after string) error
 	return nil
 }
 
+// keepsOwn reports whether the log takes a direct message that its owner has sent from a
+// device: for another device, or for a phone that he gets later.
+func (b *Batch) keepsOwn(device string) bool {
+	return b.s.limits.KeepHistory || b.otherDevice(device, false)
+}
+
 func (s *State) planCopy(b *Batch, entry *chatv1.LogEntry, trace map[string]string) error {
 	m := entry.GetMessage()
 	own := m.SenderId == s.owner.String()
-	if own && !b.otherDevice(m.SenderDeviceId, false) {
+	if own && !b.keepsOwn(m.SenderDeviceId) {
 		b.skip()
 		return nil
 	}
@@ -114,12 +120,38 @@ type Read struct {
 	Trace  map[string]string
 }
 
-// PlanRead tells the user's other devices, and the senders. Its only error is
-// ErrBusy.
+// possible leaves out positions that are later than now, unless this log has just
+// that message: the clock of the server that saved it can be ahead. An app that
+// names a time to come would otherwise have read everything until then. Its only error
+// is NeedError.
+func (b *Batch) possible(upTo []*chatv1.ReadUpTo) ([]*chatv1.ReadUpTo, error) {
+	now, known := b.At.UnixMilli(), make([]*chatv1.ReadUpTo, 0, len(upTo))
+	for _, u := range upTo {
+		if u.UpTo.GetSavedAtMs() > now {
+			row, err := b.id(u.UpTo.GetMessageId())
+			if err != nil {
+				return nil, err
+			}
+			if row == nil || row.Hidden || row.SenderId != u.SenderId || row.SavedAtMs != u.UpTo.GetSavedAtMs() {
+				continue
+			}
+		}
+		known = append(known, u)
+	}
+	return known, nil
+}
+
+// PlanRead tells the user's other devices, and the senders. Its errors are ErrBusy
+// and NeedError.
 func (s *State) PlanRead(b *Batch, r Read) error {
 	if b.gone() || len(r.UpTo) == 0 {
 		return nil
 	}
+	upTo, err := b.possible(r.UpTo)
+	if err != nil || len(upTo) == 0 {
+		return err
+	}
+	r.UpTo = upTo
 	if b.busyForOthers() {
 		return ErrBusy
 	}

@@ -1,5 +1,6 @@
-# One app server: the gateway and one of each of our services. All servers are
-# the same, except for the shards of Chat and the media server that Call uses.
+# One app server: the gateway, one of each of our services, and the bridge, a Java program
+# through which Chat talks to the bookies. All servers are the same, except for the
+# shards of Chat and the media server that Call uses.
 #
 # Everything uses the network of the machine: no address translation and no
 # extra hop for tens of thousands of connections. So each service has ports of
@@ -7,8 +8,8 @@
 # each other at 127.0.0.1. Only Chat and Connection are also called by the other
 # servers, at the address that they announce.
 #
-# The memory limits add up to 7.5 GB of the 7.6 GB that the machine has. The
-# container names are the names of the services in the collected logs.
+# The memory limits add up to 6.8 or 7.0 GB of the 7.6 GB that the machine has: see MEMORY in
+# render.py. The container names are the names of the services in the collected logs.
 name: load-test
 
 x-service: &service
@@ -35,11 +36,11 @@ services:
     <<: *service
     container_name: gateway
     image: ${ENVOY_IMAGE:?}
-    command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, warn, --component-log-level, "jwt:error", --concurrency, "4"]
+    # 2 threads were enough for 470 messages a second on one machine.
+    command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, warn, --component-log-level, "jwt:error", --concurrency, "2"]
     volumes: [/opt/load-test/rendered/envoy.yaml:/etc/envoy/envoy.yaml:ro]
-    # 86 KB for each of 29,000 users, who have two connections here. A first
-    # guess: Envoy has no limit of its own, and its memory was not measured.
-    mem_limit: 2400m
+    # 86 KB for each user, who has two connections here. Envoy has no limit of its own.
+    mem_limit: ${GATEWAY_MEMORY:?}
 
   connection:
     <<: *service
@@ -58,9 +59,32 @@ services:
       CALL_ADDR: dns:///127.0.0.1:9011
       JWKS_URL: http://127.0.0.1:8006/.well-known/jwks.json
       ALLOWED_ORIGINS: http://localhost:3000
-      CONN_MAX: "30000"
-      GOMEMLIMIT: 2300MiB
-    mem_limit: 2600m
+      CONN_MAX: ${CONN_MAX:?} # server_users in the caps of the run
+      CONN_LANES: "true"
+      GOGC: "200"
+      GOMAXPROCS: "2" # enough for 235 messages a second, here it is about 227
+      GOMEMLIMIT: ${CONNECTION_GO_MEMORY:?}
+    mem_limit: ${CONNECTION_MEMORY:?}
+
+  bridge:
+    <<: *service
+    container_name: bridge
+    image: load-test/bookkeeper:${SERVICES_TAG:?}
+    environment:
+      BK_METADATA_URI: ${BK_METADATA_URI:?}
+      ZK_SERVERS: ${ZOOKEEPER_SERVERS:?}
+      # It listens on all addresses: the security group must not open this port.
+      BRIDGE_PORT: "9500"
+      BK_ENSEMBLE: "3"
+      BK_WRITE_QUORUM: "3"
+      BK_ACK_QUORUM: "2"
+      # One thread each used the least of the processors, without more waiting.
+      BRIDGE_WORKERS: "1"
+      BRIDGE_IO_THREADS: "1"
+      HEAP: 512m
+      DIRECT: 256m
+    mem_limit: ${BRIDGE_MEMORY:?}
+    command: [bridge]
 
   chat:
     <<: *service
@@ -74,27 +98,33 @@ services:
       GRPC_ADDR: :9001
       ADMIN_ADDR: :9101
       ADVERTISE_ADDR: ${HOST_IP:?}:9001
-      CASSANDRA_HOSTS: ${CASSANDRA_HOSTS:?}
-      CASSANDRA_KEYSPACE: chat
       ZOOKEEPER_SERVERS: ${ZOOKEEPER_SERVERS:?}
       USER_ADDR: dns:///127.0.0.1:9006
       GROUP_ADDR: dns:///127.0.0.1:9007
       CHAT_SHARDS: ${CHAT_SHARDS:?} # see candidates in render.py
       CHAT_CACHE_BYTES: "402653184"
-      CHAT_FANOUT_CALLS: ${CHAT_FANOUT_CALLS:?}
+      # A call to another server takes longer than on one machine, so there are many at
+      # the same time.
+      CHAT_FANOUT_CALLS: "256"
       CHAT_EVENT_LANES: "256"
-      # The storage mode: see storage in render.py.
-      CHAT_SPLIT_READ: ${CHAT_SPLIT_READ:?}
-      CHAT_SPLIT_RECEIPTS: ${CHAT_SPLIT_RECEIPTS:?}
-      CHAT_SPLIT_TASKS: ${CHAT_SPLIT_TASKS:?}
-      CHAT_SPLIT_PROGRESS: ${CHAT_SPLIT_PROGRESS:?}
-      CHAT_FIX_TICK_IDS: ${CHAT_FIX_TICK_IDS:?}
-      CHAT_FIX_LINKED_WEBSITE: ${CHAT_FIX_LINKED_WEBSITE:?}
-      CHAT_FIX_CONFIRM_SKIPS: ${CHAT_FIX_CONFIRM_SKIPS:?}
-      CHAT_FIX_COPY_ORDER: ${CHAT_FIX_COPY_ORDER:?}
-      CHAT_JOURNAL: ${CHAT_JOURNAL:?}
-      GOMEMLIMIT: 1300MiB
-    mem_limit: 1500m
+      CHAT_KEEP_HISTORY: ${CHAT_KEEP_HISTORY:?}
+      CHAT_LANES: ${CHAT_LANES:?}
+      BK_BRIDGE: 127.0.0.1:9500
+      BK_NAMESPACE: ${BK_NAMESPACE:?}
+      BK_INDEX_DIR: /index
+      BK_COPY_RATE: "4000000" # bytes a second, at most: see the next line
+      BK_COPY_FOLLOW: "1.25" # a checkpoint is written so many times as fast as the log grows. 0: always at the rate above
+      BK_CHECK_RATE: "16000000"
+      BK_INDEX_TABLE_BYTES: "33554432" # there are up to 4 of them
+      BK_CHECKPOINT_RATIO: "1"
+      BK_IN_FLIGHT: "1" # the next entry takes all that has come since
+      GOGC: "200"
+      GOMEMLIMIT: ${CHAT_GO_MEMORY:?}
+      GOMAXPROCS: ${CHAT_THREADS:-} # empty: one for each processor. Garbage collection needs 4 for half a second
+    mem_limit: ${CHAT_MEMORY:?}
+    volumes:
+      - /var/lib/chat-index:/index
+    depends_on: [bridge]
 
   user:
     <<: *service
@@ -115,9 +145,9 @@ services:
       OTP_PEPPER: ${OTP_PEPPER:?}
       REFRESH_KEY: ${REFRESH_KEY:?}
       SMS_SENDER: dev
-      GOMEMLIMIT: 170MiB
+      GOMEMLIMIT: 105MiB
     volumes: [/opt/load-test/secrets/keys:/keys:ro]
-    mem_limit: 200m
+    mem_limit: 128m
 
   group:
     <<: *service
@@ -133,8 +163,8 @@ services:
       POSTGRES_DSN: postgres://group_service:${GROUP_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/group_db?sslmode=require
       REDIS_WAIT_REPLICAS: "1"
       USER_ADDR: dns:///127.0.0.1:9006
-      GOMEMLIMIT: 170MiB
-    mem_limit: 200m
+      GOMEMLIMIT: 105MiB
+    mem_limit: 128m
 
   presence:
     <<: *service
@@ -150,8 +180,8 @@ services:
       USER_ADDR: dns:///127.0.0.1:9006
       GROUP_ADDR: dns:///127.0.0.1:9007
       CONNECTION_ADDR: dns:///127.0.0.1:9004
-      GOMEMLIMIT: 170MiB
-    mem_limit: 200m
+      GOMEMLIMIT: 105MiB
+    mem_limit: 128m
 
   media:
     <<: *service
@@ -174,8 +204,8 @@ services:
       S3_USE_TLS: "true"
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?}
-      GOMEMLIMIT: 170MiB
-    mem_limit: 200m
+      GOMEMLIMIT: 105MiB
+    mem_limit: 128m
 
   notification:
     <<: *service
@@ -193,8 +223,8 @@ services:
       GROUP_ADDR: dns:///127.0.0.1:9007
       CHAT_ADDR: dns:///127.0.0.1:9001
       PUSH_SENDER: dev
-      GOMEMLIMIT: 170MiB
-    mem_limit: 200m
+      GOMEMLIMIT: 105MiB
+    mem_limit: 128m
 
   call:
     <<: *service
@@ -217,5 +247,5 @@ services:
       LIVEKIT_PUBLIC_URL: ws://${MEDIA_IP:?}:7880
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?}
-      GOMEMLIMIT: 170MiB
-    mem_limit: 200m
+      GOMEMLIMIT: 105MiB
+    mem_limit: 128m

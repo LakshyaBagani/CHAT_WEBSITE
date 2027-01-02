@@ -55,6 +55,7 @@ const (
 var (
 	errKafkaSlow  = errors.New("Kafka does not answer in time")
 	errKafkaRests = errors.New("Kafka has just failed")
+	errUnknown    = errors.New("the work has ended before Kafka's answer")
 )
 
 // Tasks sends the tasks of the logs. It implements actor.TaskSender.
@@ -66,6 +67,7 @@ type Tasks struct {
 	direct  *fanout
 	members Members
 	offsets *Offsets
+	relay   *Relay        // nil: Kafka gets the copies and ticks too
 	tries   chan struct{} // one place for each Give that is running: as many as calls
 
 	mu     sync.Mutex
@@ -84,9 +86,14 @@ func (t *Tasks) Connect(d FanoutDeps, o *Offsets) {
 	t.tries = make(chan struct{}, max(1, d.Calls))
 }
 
+// Use makes this server try copies and ticks itself, without Kafka. Call it after
+// Connect.
+func (t *Tasks) Use(r *Relay) { t.relay = r }
+
 // Send implements actor.TaskSender. Kafka gets the tasks in order, and Send waits
 // for all of them, but not long for those with Report: the caller can give them.
-// If Kafka gets one later all the same, that does no harm.
+// If Kafka gets one later all the same, that does no harm. When ctx ends, nobody
+// knows about those without an answer, so they are not among the taken ones.
 func (t *Tasks) Send(ctx context.Context, u userlog.UserID, tasks []userlog.Task) (map[string]actor.Place, error) {
 	short, cancel := context.WithTimeout(ctx, reportWait)
 	defer cancel()
@@ -98,8 +105,27 @@ func (t *Tasks) Send(ctx context.Context, u userlog.UserID, tasks []userlog.Task
 	answers := make(chan answer, len(tasks)) // an answer that comes too late blocks nobody
 	errs := make([]error, len(tasks))
 	waiting := map[int]bool{}
+	taken := map[string]actor.Place{}
+	var relayed []bool
+	if t.relay != nil {
+		relayed = make([]bool, len(tasks))
+		for i, task := range tasks {
+			if !task.Report {
+				continue
+			}
+			if place, ok := t.relay.take(u, task); ok {
+				taken[task.Key], relayed[i] = place, true
+			}
+		}
+		if len(taken) == len(tasks) {
+			return taken, nil
+		}
+	}
 	rests := slices.ContainsFunc(tasks, func(t userlog.Task) bool { return t.Report }) && t.kafkaRests()
 	for i, task := range tasks {
+		if relayed != nil && relayed[i] {
+			continue
+		}
 		r, err := record(u, task)
 		if err == nil && task.Report && rests {
 			err = errKafkaRests
@@ -124,24 +150,34 @@ func (t *Tasks) Send(ctx context.Context, u userlog.UserID, tasks []userlog.Task
 			answers <- a
 		})
 	}
-	taken := map[string]actor.Place{}
 	works, failed, late := false, false, short.Done()
-	for len(waiting) > 0 { // the client gives up after produceWait
+	hear := func(a answer) {
+		if !waiting[a.task] {
+			return
+		}
+		delete(waiting, a.task)
+		task := tasks[a.task]
+		if errs[a.task] = a.err; a.err == nil {
+			taken[task.Key] = a.place
+			if task.Report && t.offsets != nil {
+				t.offsets.sent(a.place)
+			}
+		}
+		works = works || a.err == nil && task.Report
+		failed = failed || a.err != nil && task.Report
+	}
+	for len(waiting) > 0 { // the client gives up after produceWait, but not always
 		select {
 		case a := <-answers:
-			if !waiting[a.task] {
-				continue
+			hear(a)
+		case <-ctx.Done():
+			for len(answers) > 0 { // that came before
+				hear(<-answers)
 			}
-			delete(waiting, a.task)
-			task := tasks[a.task]
-			if errs[a.task] = a.err; a.err == nil {
-				taken[task.Key] = a.place
-				if task.Report && t.offsets != nil {
-					t.offsets.sent(a.place)
-				}
+			for i := range waiting {
+				errs[i] = errUnknown
 			}
-			works = works || a.err == nil && task.Report
-			failed = failed || a.err != nil && task.Report
+			clear(waiting)
 		case <-late:
 			late = nil
 			for i := range waiting {
@@ -227,7 +263,10 @@ func (t *Tasks) Give(ctx context.Context, _ userlog.UserID, task userlog.Task) (
 
 // Passed implements actor.TaskSender.
 func (t *Tasks) Passed(p actor.Place) (passed, known bool) {
-	if t.offsets == nil {
+	switch {
+	case p.Topic == relayTopic:
+		return true, true // its report comes soon, or never
+	case t.offsets == nil:
 		return false, false
 	}
 	return t.offsets.passed(p)

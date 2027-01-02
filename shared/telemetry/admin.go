@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"sync/atomic"
 	"time"
 
@@ -22,7 +23,8 @@ const (
 // this server out of service as well.
 type Check func(ctx context.Context) error
 
-// Admin is the server on the admin port: /healthz, /readyz and /metrics.
+// Admin is the server on the admin port: /healthz, /readyz and /metrics, and
+// /debug/pprof/ if Options.Profiles asks for it.
 type Admin struct {
 	mux      *http.ServeMux
 	ready    Check
@@ -37,6 +39,10 @@ func (t *Telemetry) NewAdmin(ready Check) *Admin {
 	})
 	a.mux.HandleFunc("GET /readyz", a.serveReady)
 	a.mux.Handle("GET /metrics", promhttp.HandlerFor(t.Registry, promhttp.HandlerOpts{Registry: t.Registry}))
+	if t.profiles {
+		a.mux.HandleFunc("GET /debug/pprof/", pprof.Index) // heap, allocs, goroutine, mutex, block
+		a.mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	}
 	return a
 }
 

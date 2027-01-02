@@ -52,8 +52,8 @@ type State struct {
 	ticksDeleted int64            // none is left up to here
 	ticksLeft    int64            // up to here there can be some that tail does not have
 
-	ids   *recent // *chatv1.IdRow, or nil: known not to exist
-	lasts *recent // *chatv1.LastRow, or nil
+	ids   *recentIDs
+	lasts *recent // *chatv1.LastRow, or nil: known not to exist
 
 	journal journal
 }
@@ -78,6 +78,9 @@ type Limits struct {
 	PushWait time.Duration
 	Split    Split
 	Fixes    Fixes
+	// KeepHistory: what all devices have stays in the tables until it expires, and a new
+	// phone gets it. Only with Split.Journal.
+	KeepHistory bool
 }
 
 // Fixes correct ticks that the first rules get wrong. The zero value is the
@@ -150,7 +153,7 @@ func (s *State) clear() {
 	s.tasks, s.taskKeys, s.taskBytes = map[string]*chatv1.TaskRow{}, nil, 0
 	s.finished, s.finishedTo, s.confirmed = map[string]bool{}, map[Work]int64{}, map[string]int64{}
 	s.ticksDeleted, s.ticksLeft, s.open = 0, 0, 0
-	s.ids, s.lasts = newRecent(maxIDs), newRecent(maxLasts)
+	s.ids, s.lasts = newRecentIDs(maxIDs), newRecent(maxLasts)
 	if s.journaled() {
 		s.startJournal(s.journal.since)
 	}
@@ -159,7 +162,7 @@ func (s *State) clear() {
 // Bytes is roughly the memory that the state takes.
 func (s *State) Bytes() int {
 	j := &s.journal
-	return 1024 + j.rounds.bytes() + (len(j.gaps)+len(j.oldGaps)+2*len(j.dueIDs)+len(j.done)+len(j.untold))*rowOverhead + s.tailBytes + s.taskBytes + (s.ids.len()+s.lasts.len())*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
+	return 1024 + j.rounds.bytes() + (len(j.gaps)+len(j.oldGaps)+2*len(j.dueIDs)+len(j.done)+len(j.untold))*rowOverhead + s.tailBytes + s.taskBytes + s.ids.bytes() + s.lasts.len()*2*rowOverhead + (len(s.devices)+2*len(s.hidden))*rowOverhead
 }
 
 // Apply changes the state after the batch was saved. It must be given each batch
@@ -433,7 +436,6 @@ type recent struct {
 type recentItem struct {
 	key string
 	row proto.Message
-	at  time.Time // when it came; only with the journal
 }
 
 func newRecent(limit int) *recent {
@@ -451,26 +453,16 @@ func (r *recent) get(key string) (row proto.Message, known bool) {
 	return e.Value.(*recentItem).row, true
 }
 
-func (r *recent) put(key string, row proto.Message) { r.putAt(key, row, time.Time{}) }
-
-// putAt also notes when the row came. If it has to forget a row that exists, it
-// returns the time at which that one came.
-func (r *recent) putAt(key string, row proto.Message, at time.Time) (forgotten time.Time, ok bool) {
+func (r *recent) put(key string, row proto.Message) {
 	if e := r.items[key]; e != nil {
-		it := e.Value.(*recentItem)
-		it.row, it.at = row, at
+		e.Value.(*recentItem).row = row
 		r.order.MoveToFront(e)
-		return forgotten, false
+		return
 	}
-	r.items[key] = r.order.PushFront(&recentItem{key, row, at})
-	if len(r.items) <= r.max {
-		return forgotten, false
+	r.items[key] = r.order.PushFront(&recentItem{key, row})
+	if len(r.items) > r.max {
+		delete(r.items, r.order.Remove(r.order.Back()).(*recentItem).key)
 	}
-	oldest := r.order.Back()
-	r.order.Remove(oldest)
-	it := oldest.Value.(*recentItem)
-	delete(r.items, it.key)
-	return it.at, it.row != nil
 }
 
 // rows returns what exists, the least recently used first.
@@ -494,7 +486,7 @@ func (s *State) Snapshot(now time.Time) *Batch {
 	for _, sender := range sortedKeys(s.hidden) {
 		b.Puts = append(b.Puts, Row{RowKey: RowKey{KindHidden, sender}, Body: s.hidden[sender]})
 	}
-	for _, r := range s.ids.rows(KindID) {
+	for _, r := range s.ids.rows() {
 		if !s.journal.unsure || r.Body.(*chatv1.IdRow).Seq <= s.journal.sureTo {
 			b.Puts = append(b.Puts, r)
 		}

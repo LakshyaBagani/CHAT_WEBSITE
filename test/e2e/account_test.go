@@ -74,11 +74,15 @@ func TestDeletedAccount(t *testing.T) {
 	arrives(t, carol.Device, say(t, alice.Device, g.chat()))
 	// Media: a file that no message uses is deleted an hour later. TestSendFile
 	// shows the deletion itself.
-	eventually(t, "his file to be given up", func() bool {
-		gone, err := stack.AgeUnlinkedFile(within(t, soon), unsent)
-		check(t, err)
-		return gone
-	})
+	if stack.Local() {
+		eventually(t, "his file to be given up", func() bool {
+			gone, err := stack.AgeUnlinkedFile(within(t, soon), unsent)
+			check(t, err)
+			return gone
+		})
+	} else {
+		t.Log("NOT CHECKED: that his unused file is deleted after an hour")
+	}
 	// Notification: the token is gone, and the old login cannot bring it back.
 	old := app.Request{Method: "PUT", Path: "/v1/push/token", Header: bearer(access), Body: map[string]any{"platform": "android", "token": string(token)}}
 	eventually(t, "the push token to be refused", func() bool {

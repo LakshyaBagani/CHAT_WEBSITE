@@ -21,41 +21,42 @@ PORTS = {
     "presence": 8, "media": 9, "notification": 10, "call": 11,
 }  # fmt: skip
 WORKER_LOGINS = 1000  # a second, for each worker at each gateway
-PARTITIONS = 24  # of the topics that have 6 locally
-VNODES = 16
-
-# What each part can take at most, for the profiles whose load tool stops there.
-# server_users is CONN_MAX in app.compose.yaml. The others are for one worker of
-# the type in stack/fleet.tf. worker_sends and worker_users were measured on a
-# laptop, in a Linux container and with a stand-in for the backend: 4,000 messages a
-# second with 1 of 4 processors, and 24,000 phones. Nobody has measured them on a
-# c7g.xlarge.
-CAPS = {"axes250": {"server_users": 30000, "worker_users": 24000, "worker_sends": 4100, "worker_calls": 1000}}
+PARTITIONS = 24  # of the topics that have 6 locally, or 2 for each Chat server if that is more
+KEEP_BYTES = 1610612736  # of each of 24 partitions, see kafka.compose.yaml
+MOST_VCPUS = 300  # of all machines of a run. The owner has set it, and nothing may raise it
+FEWEST_BOOKIES = 5  # of 4, one that is away and one that starts again would stop all writing
+# Seconds between two packings of old logs on bookie 1, and how much more on each next one.
+# They start together, and a write needs 2 of 3 bookies: one that packs alone holds up nobody.
+PACK_EVERY, PACK_APART = 3300, 300
 BUDGET_FILE = "/var/lib/load/budget.json"
+BOOKKEEPER = "/bookkeeper"  # where its cluster is in ZooKeeper
 
-# What each storage mode turns on in the Chat service, besides what the mode
-# before it has. The settings are fixed for the whole life of a cluster.
-SPLIT = (
-    "CHAT_SPLIT_READ", "CHAT_SPLIT_RECEIPTS", "CHAT_SPLIT_TASKS", "CHAT_SPLIT_PROGRESS",
-    "CHAT_FIX_TICK_IDS", "CHAT_FIX_LINKED_WEBSITE", "CHAT_FIX_CONFIRM_SKIPS", "CHAT_FIX_COPY_ORDER",
-)  # fmt: skip
-MODES = {"today": (), "split": SPLIT, "journal": (*SPLIT, "CHAT_JOURNAL")}
+# The memory of the four large programs of an app server in MB, calculated from an hour on
+# one machine, with 30% in reserve: a user needs 86 KB in the gateway and 165 KB in
+# Connection, and the bridge 231 MB and 1.55 for each message a second. Chat gets the rest,
+# because it then collects garbage less often. 0.5 GB or more of the 7.6 GB stay for the system.
+MEMORY = {
+    "bk300": {"gateway": 600, "connection": 1050, "bridge": 1000, "chat": 3500},
+    "bk200": {"gateway": 1100, "connection": 2000, "bridge": 1100, "chat": 2200},
+}
 
 
-def storage(mode):
-    """The settings of the Chat service for a storage mode.
-
-    With the journal, Chat itself also turns on CHAT_FIX_BLOCKED_TICKS, as in the
-    benchmark on one computer: see loadSettings in services/chat/cmd/chat/config.go.
-    """
-    on = MODES[mode]
+def memory(fleet):
+    """What each container may take, and where Go begins to clean up more often."""
+    sizes = MEMORY[fleet["profile"]]
     return {
-        **{name: "true" if name in on else "false" for name in MODES["journal"]},
-        # A call to another server takes longer than on one machine, so there are
-        # more at the same time than the 16 of the local setup. In the journal most
-        # of them are plain writes, which wait more than they work.
-        "CHAT_FANOUT_CALLS": 256 if mode == "journal" else 128,
+        **{f"{name.upper()}_MEMORY": f"{mb}m" for name, mb in sizes.items()},
+        **{f"{name.upper()}_GO_MEMORY": f"{mb * 86 // 100}MiB" for name, mb in sizes.items() if name in ("connection", "chat")},
     }
+
+
+def caps_of(fleet):
+    """What the parts take at most. There is no default: somebody has measured it, or
+    there is no run."""
+    caps, names = fleet.get("caps") or {}, ("server_users", "worker_users", "worker_sends", "worker_calls")
+    if set(caps) != set(names) or not all(caps[name] > 0 for name in names):
+        raise ValueError(f"fleet.json does not say what the servers and workers take: caps needs {', '.join(names)}")
+    return caps
 
 
 def change(text, old, new, times=1):
@@ -73,8 +74,12 @@ def addresses(fleet, role, port):
     return [f"{h['ip']}:{port}" for h in of_role(fleet, role)]
 
 
+def reach(fleet, role, port):
+    return [f"http://{a}" for a in addresses(fleet, role, port)]
+
+
 def everything(fleet):
-    return [h for role in ROLES for h in of_role(fleet, role)]
+    return [h for role in ROLES for h in sorted(of_role(fleet, role), key=lambda h: h["cluster"])]
 
 
 # ---- Chat: which server stands for which shards ----
@@ -104,23 +109,28 @@ def candidates(servers, shards):
 
 
 def app(fleet, host, local):
-    servers, shards = of_role(fleet, "app"), fleet["shards"]
+    servers, shards, media_servers = of_role(fleet, "app"), fleet["shards"], of_role(fleet, "media")
     at = servers.index(host)
-    media_servers = of_role(fleet, "media")
+    threads = fleet.get("chat_threads")
     return {
         "host.env": env(
             HOST_NUMBER=host["number"],
             HOST_IP=host["ip"],
             KAFKA_BROKERS=",".join(addresses(fleet, "kafka", 9092)),
             ZOOKEEPER_SERVERS=",".join(addresses(fleet, "kafka", 2181)),
-            CASSANDRA_HOSTS=",".join(addresses(fleet, "cassandra", 9042)),
+            BK_METADATA_URI=metadata(fleet),
+            BK_NAMESPACE=fleet["run_id"],
             POSTGRES_ADDR="{host}:{port}".format(**fleet["postgres"]),
             REDIS_ADDR="{host}:{port}".format(**fleet["redis"]),
             CHAT_SHARDS=",".join(shards[s] for s in candidates(len(servers), len(shards))[at]),
+            CHAT_KEEP_HISTORY="true" if fleet["keep_history"] else "false",
+            CHAT_LANES="true" if fleet["chat_lanes"] else "false",
+            CONN_MAX=caps_of(fleet)["server_users"],
             MEDIA_IP=media_servers[at % len(media_servers)]["ip"],
             MEDIA_BUCKET_HOST=f"{fleet['media_bucket']}.s3.{fleet['region']}.amazonaws.com",
             AWS_REGION=fleet["region"],
-            **storage(fleet["storage_mode"]),
+            **memory(fleet),
+            **({"CHAT_THREADS": threads} if threads else {}),
         ),
         "envoy.yaml": gateway(local("envoy.yaml"), [w["ip"] for w in of_role(fleet, "worker")]),
     }
@@ -146,24 +156,36 @@ def gateway(text, workers):
     return change(text, margin + limit, more + margin + limit)
 
 
-def cassandra(fleet, host, _):
-    nodes = of_role(fleet, "cassandra")
-    return {
-        "host.env": env(
-            HOST_IP=host["ip"],
-            CASSANDRA_SEEDS=",".join(n["ip"] for n in nodes[:3]),
-            CASSANDRA_TOKENS=",".join(map(str, tokens(len(nodes), nodes.index(host)))),
-            CASSANDRA_HEAP=f"{fleet['cassandra']['heap_gb']}G",
-            CASSANDRA_CONCURRENT_WRITES=fleet["cassandra"]["concurrent_writes"],
-            CASSANDRA_REQUEST_THREADS=fleet["cassandra"]["request_threads"],
-        )
-    }
+def placement(fleet):
+    """Where all machines must be: in one zone. All of them must say the same."""
+    place = fleet["placement"]
+    elsewhere = [h["name"] for h in everything(fleet) if (h["zone"], h["zone_id"]) != (place["zone"], place["zone_id"])]
+    if place["mode"] != "single_az" or not place["zone_id"] or elsewhere:
+        raise ValueError(f"not in the one zone {place}: {elsewhere}")
+    return place
 
 
-def tokens(nodes, at):
-    """Every node gets 16 places, and all places are equally far apart."""
-    places = nodes * VNODES
-    return [-(2**63) + place * 2**64 // places for place in range(at, places, nodes)]
+def metadata(fleet):
+    return f"zk+hierarchical://{';'.join(addresses(fleet, 'kafka', 2181))}{BOOKKEEPER}/ledgers"
+
+
+def bookie_conf(fleet, ip, number=1):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bookkeeper", "bookie.conf"), encoding="utf-8") as f:
+        text = f.read()
+    text = change(text, "minorCompactionInterval=3600\n", f"minorCompactionInterval={PACK_EVERY + PACK_APART * (number - 1)}\n")
+    return text + f"\nadvertisedAddress={ip}\nmetadataServiceUri={metadata(fleet)}\n"
+
+
+def bookie(fleet, host, _):
+    """One bookie. Every entry has a copy on 3 of them."""
+    if len(of_role(fleet, "bookie")) < FEWEST_BOOKIES:
+        raise ValueError(f"there are {len(of_role(fleet, 'bookie'))} bookies, and at least {FEWEST_BOOKIES} are needed")
+    return {"bookie.conf": bookie_conf(fleet, host["ip"], host["number"])}
+
+
+def partitions_of(fleet):
+    """Each Chat server needs work from each topic."""
+    return max(PARTITIONS, 2 * len(of_role(fleet, "app")))
 
 
 def kafka(fleet, host, _):
@@ -173,6 +195,7 @@ def kafka(fleet, host, _):
             HOST_NUMBER=host["number"],
             HOST_IP=host["ip"],
             KAFKA_VOTERS=",".join(f"{b['number']}@{b['ip']}:9093" for b in brokers),
+            **({"KAFKA_KEEP_BYTES": KEEP_BYTES * PARTITIONS // partitions_of(fleet)} if partitions_of(fleet) != PARTITIONS else {}),
             ZOOKEEPER_ENSEMBLE=" ".join(f"server.{b['number']}={b['ip']}:2888:3888;2181" for b in brokers),
         )
     }
@@ -203,23 +226,24 @@ def worker(fleet, host, _):
 def control(fleet, host, local):
     topics = local("topics.txt").splitlines()
     hot = [line.split() for line in topics if line and not line.startswith("#")]
-    money = {"budget.json": json.dumps(budget(fleet, json.loads(local("prices.json"))), indent=2) + "\n"} if fleet["profile"] in CAPS else {}
     return {
-        **money,
+        "budget.json": json.dumps(budget(fleet, json.loads(local("prices.json"))), indent=2) + "\n",
         "host.env": env(
-            CASSANDRA_HOSTS=",".join(addresses(fleet, "cassandra", 9042)),
-            CASSANDRA_FIRST=of_role(fleet, "cassandra")[0]["ip"],
             ZOOKEEPER_SERVERS=",".join(addresses(fleet, "kafka", 2181)),
             POSTGRES_HOST=fleet["postgres"]["host"],
             POSTGRES_ADDR="{host}:{port}".format(**fleet["postgres"]),
             REDIS_ADDR="{host}:{port}".format(**fleet["redis"]),
             RING=" ".join(fleet["shards"]),
+            ZOOKEEPER_FIRST=addresses(fleet, "kafka", 2181)[0],
+            BK_METADATA_URI=metadata(fleet),
+            BK_NAMESPACE=fleet["run_id"],
         ),
+        # The shell of BookKeeper reads it only to find ZooKeeper.
+        "bookie.conf": bookie_conf(fleet, "127.0.0.1"),
         "run.json": json.dumps(run(fleet), indent=2) + "\n",
         "prometheus.yaml": json.dumps(prometheus(fleet), indent=2) + "\n",  # JSON is YAML too
-        "keyspace.cql": change(local("keyspace.cql"), "'datacenter1': 1", "'datacenter1': 3"),
         "topics.txt": "".join(
-            f"{name} {PARTITIONS if partitions == '6' else partitions} {hours}\n" for name, partitions, hours in hot
+            f"{name} {partitions_of(fleet) if partitions == '6' else partitions} {hours}\n" for name, partitions, hours in hot
         ),
         "kafka-init.sh": change(
             change(
@@ -239,19 +263,19 @@ def control(fleet, host, local):
 def run(fleet):
     """run.json, from which the load tool learns where everything is. It refuses
     names that it does not know: see test/load/site/site.go."""
-    urls = {s: [f"http://{a}" for a in addresses(fleet, "app", 9100 + n)] for s, n in PORTS.items()}
-    urls["gateway"] = [f"http://{a}" for a in addresses(fleet, "app", 9901)]
-    urls["cassandra"] = [f"http://{a}" for a in addresses(fleet, "cassandra", 7072)]
-    urls["kafka"] = [f"http://{a}" for a in addresses(fleet, "kafka", 7072)]
-    urls["livekit"] = [f"http://{a}" for a in addresses(fleet, "media", 6789)]
-    urls["coturn"] = [f"http://{a}" for a in addresses(fleet, "media", 9641)]
+    urls = {s: reach(fleet, "app", 9100 + n) for s, n in PORTS.items()}
+    urls["gateway"] = reach(fleet, "app", 9901)
+    urls["bookie"] = reach(fleet, "bookie", 8000)
+    urls["kafka"] = reach(fleet, "kafka", 7072)
+    urls["livekit"] = reach(fleet, "media", 6789)
+    urls["coturn"] = reach(fleet, "media", 9641)
     postgres, redis = fleet["postgres"], fleet["redis"]
-    caps = CAPS.get(fleet["profile"])
     return {
         "run_id": fleet["run_id"],
         "profile": fleet["profile"],
-        "storage_mode": fleet["storage_mode"],
-        "gateways": [f"http://{a}" for a in addresses(fleet, "app", 8080)],
+        "keep_history": fleet["keep_history"],
+        "placement": placement(fleet),
+        "gateways": reach(fleet, "app", 8080),
         "otp": urls["user"],
         "admin": {
             **urls,
@@ -266,10 +290,11 @@ def run(fleet):
             ],
         },
         "workers": [
-            {"id": w["name"], "url": f"http://{w['ip']}:7070", "role": w["plays"]} for w in of_role(fleet, "worker")
+            # Each of them has people who write and people who call.
+            {"id": w["name"], "url": f"http://{w['ip']}:7070", "role": "media"} for w in of_role(fleet, "worker")
         ],
         "agents": [
-            {"host": h["name"], "role": h["role"], "cluster": h["cluster"], "url": f"http://{h['ip']}:7071"}
+            {"host": h["name"], "role": h["role"], "cluster": h["cluster"], "url": f"http://{h['ip']}:7071", "zone_id": h["zone_id"]}
             for h in everything(fleet)
         ],
         "monitor": "http://127.0.0.1:7072",
@@ -277,25 +302,15 @@ def run(fleet):
         "calls": {"relay": "both", "video": True},
         "accounts_per_second": 200,
         "catch_up_per_second": 500,
-        **({"caps": {**caps, "budget": BUDGET_FILE}} if caps else {}),
-        **repair(fleet),
+        "caps": {**caps_of(fleet), "budget": BUDGET_FILE},
+        "repair": {"region": fleet["region"], "tag": fleet["run_id"], **fleet["repair"]},
     }
-
-
-def repair(fleet):
-    """How the load tool may start a program again, if Terraform has made a way."""
-    way = fleet.get("repair")
-    if not way:
-        return {}
-    return {"repair": {"region": fleet["region"], "tag": fleet["run_id"], "documents": way["documents"], "services": way["services"]}}
 
 
 def budget(fleet, prices):
     """What the run costs, for test/load/budget: with tax, from prices.json and the
     machines that Terraform has counted."""
     known, given = prices[fleet["profile"]], fleet["budget"]
-    if not given or not given.get("approval"):
-        raise ValueError("fleet.json does not say when the run began, what it has and what is approved")
     approval = given["approval"]
     lines, tax = prices["lines"], 1 + prices["tax"]["percent"] / 100
     unknown = set(given["bill"]) - {line["id"] for line in lines}
@@ -311,6 +326,11 @@ def budget(fleet, prices):
             what = line.get("by", "once")
             estimates[what] = estimates.get(what, 0) + line["quantity"][fleet["profile"]] * line["price"]
     use = known["use"]
+
+    def each(what, amount):
+        """The price of one of what. Without lines that grow with it, it costs nothing more."""
+        return round(estimates.get(what, 0) * tax / amount, 6)
+
     return {
         "currency": prices["currency"],
         "taken": prices["checked"] + "T00:00:00Z",
@@ -318,10 +338,10 @@ def budget(fleet, prices):
         "hourly": round(hourly * tax, 6),
         # The last started hour of the cache is billed as a whole one.
         "once": round(given["spent"] + (started + estimates["once"]) * tax, 6),
-        "per_million_messages": round(estimates["messages"] * tax / use["messages"] * 1e6, 6),
-        "per_million_copies": 0,  # their traffic stays in one zone, and the evidence is counted in bytes
-        "per_gb": round(estimates["evidence"] * tax / use["evidence_gb"], 6),
-        "per_gb_files": round(estimates["files"] * tax / use["files_gb"], 6),
+        "per_million_messages": each("messages", use["messages"] / 1e6),
+        "per_million_copies": 0,  # their traffic stays in one zone, or is in that of the messages; the evidence is counted in bytes
+        "per_gb": each("evidence", use["evidence_gb"]),
+        "per_gb_files": each("files", use["files_gb"]),
         # What is reserved until the switch deletes everything, and the time that this takes.
         "after": int(approval["guaranteed_cleanup_reserve_seconds"] + prices["hours_to_delete"] * 3600) * 10**9,
         "approval": approval,
@@ -346,8 +366,8 @@ def prometheus(fleet):
         "rule_files": ["/etc/prometheus/alerts.yaml"],
         "scrape_configs": [
             {"job_name": "services", "static_configs": services},
-            {**job("gateway", "app", 9901), "metrics_path": "/stats/prometheus"},
-            job("cassandra", "cassandra", 7072),
+            {"job_name": "gateway", "static_configs": [target(h, 9901) for h in of_role(fleet, "app")], "metrics_path": "/stats/prometheus"},
+            job("bookie", "bookie", 8000),
             job("kafka", "kafka", 7072),
             job("zookeeper", "kafka", 7073),
             job("livekit", "media", 6789),
@@ -367,16 +387,13 @@ def env(**values):
     return "".join(f"{name}={value}\n" for name, value in values.items())
 
 
-ROLES = {f.__name__: f for f in (app, cassandra, kafka, media, worker, control)}
+ROLES = {f.__name__: f for f in (app, bookie, kafka, media, worker, control)}
 
 
-def render(fleet, name, folder):
-    """All files of one machine."""
-
-    def local(file):
-        with open(os.path.join(folder, file), encoding="utf-8") as f:
-            return f.read()
-
+def render(fleet, name, local):
+    """All files of one machine. local gives the text of a file of the local setup."""
+    if fleet["vcpus"] > MOST_VCPUS:
+        raise ValueError(f"the fleet has {fleet['vcpus']} vCPUs, and the most for a run is {MOST_VCPUS}")
     host = next((h for h in fleet["hosts"] if h["name"] == name), None)
     if host is None:
         raise ValueError(f"{name} is not in the fleet")
@@ -387,7 +404,12 @@ def main(fleet_file, name, folder, output):
     with open(fleet_file, encoding="utf-8") as f:
         fleet = json.load(f)
     os.makedirs(output, exist_ok=True)
-    for file, text in render(fleet, name, folder).items():
+
+    def local(file):
+        with open(os.path.join(folder, file), encoding="utf-8") as f:
+            return f.read()
+
+    for file, text in render(fleet, name, local).items():
         with open(os.path.join(output, file), "w", encoding="utf-8") as f:
             f.write(text)
 

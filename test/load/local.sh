@@ -4,6 +4,7 @@
 #   test/load/local.sh pair
 #   test/load/local.sh small -break -seed 7
 #   test/load/local.sh axes_small
+#   test/load/local.sh fixed_small
 #   test/load/local.sh axes_small -repair-command "test/load/local.sh repair"
 # With the last one, a program that has ended is started again as on AWS, but
 # with Docker: this is no test of AWS Systems Manager. The load calls
@@ -55,7 +56,7 @@ if [ "${1:-}" = repair ]; then
   repair "$@"
 fi
 
-profile=${1:?which profile? pair, small or axes_small}
+profile=${1:?which profile? pair, small, axes_small or fixed_small}
 shift
 secrets=${CHAT_ENV:-deploy/.env} # made by "make up"
 image=prom/prometheus:v3.17.0    # the same as in deploy/compose.yaml
@@ -64,13 +65,6 @@ sender=$(docker inspect "$project-user-1" --format '{{range .Config.Env}}{{print
 if [ "$sender" != dev ]; then
   echo "User sends its codes with \"$sender\". Start it with: SMS_SENDER=dev make up" >&2
   exit 1
-fi
-
-# How this Chat writes, for the report. A mixture has no name.
-settings=$(docker inspect "$project-chat-1-1" --format '{{range .Config.Env}}{{println .}}{{end}}')
-split=$(grep -cE '^CHAT_SPLIT_(READ|RECEIPTS|TASKS|PROGRESS)=true$' <<< "$settings" || true)
-if grep -qx CHAT_JOURNAL=true <<< "$settings"; then mode=journal; else
-  case $split in 0) mode="today" ;; 4) mode="split" ;; *) mode="" ;; esac
 fi
 
 out=$PWD/.load/$(date +%m%d-%H%M%S)-$profile
@@ -90,7 +84,6 @@ cat > "$out/run.json" <<JSON
 {
   "run_id": "local",
   "profile": "$profile",
-  "storage_mode": "$mode",
   "gateways": ["http://127.0.0.1:18080"],
   "otp": ["http://127.0.0.1:19106"],
   "admin": {
@@ -123,6 +116,12 @@ scrape_configs:
       - { targets: [media:9100], labels: { service: media } }
       - { targets: [call:9100], labels: { service: call } }
       - { targets: [notification:9100], labels: { service: notification } }
+  - job_name: bookie
+    static_configs:
+      - { targets: [bookie-1:8000], labels: { host: bookie-1, cluster: bookie } }
+      - { targets: [bookie-2:8000], labels: { host: bookie-2, cluster: bookie } }
+      - { targets: [bookie-3:8000], labels: { host: bookie-3, cluster: bookie } }
+      - { targets: [bookie-4:8000], labels: { host: bookie-4, cluster: bookie } }
   - job_name: gateway
     metrics_path: /stats/prometheus
     static_configs: [{ targets: [gateway:9901], labels: { service: gateway } }]
@@ -176,10 +175,10 @@ monitor=$!
 children+=("$monitor")
 answers http://127.0.0.1:17073/metrics
 
-# axes_small decides after each stage by itself whether the load may grow. The
+# The plans that look for a limit decide after each stage by themselves whether the load may grow. The
 # others go on after a missed goal, because a laptop misses them early.
 go_on=(-go-on)
-if [ "$profile" = axes_small ]; then go_on=(); fi
+case $profile in axes_small | fixed_small | bk_small) go_on=() ;; esac
 "$load" run -config "$out/run.json" -out "$out/runs" ${go_on[@]+"${go_on[@]}"} "$@" 2> "$out/run.log" &
 runner=$!
 # A run that is stopped still ends in order, and then has a report.

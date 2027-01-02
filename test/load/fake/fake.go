@@ -71,6 +71,7 @@ type Backend struct {
 
 type user struct {
 	id, device string
+	name       string
 	refresh    string
 	log        []entry
 	seq        int64
@@ -149,6 +150,12 @@ func New() *Backend {
 		}
 		answer(w, 200, map[string]any{"profiles": profiles})
 	})
+	private("PATCH /v1/me", func(u *user, w http.ResponseWriter, _ *http.Request, in map[string]any) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		u.name, _ = in["display_name"].(string)
+		w.WriteHeader(204)
+	})
 	private("PUT /v1/push/token", nothing)
 	private("PUT /v1/blocks/{id}", func(u *user, w http.ResponseWriter, r *http.Request, _ map[string]any) {
 		b.mu.Lock()
@@ -215,6 +222,16 @@ func (b *Backend) Requests() map[string]int {
 		all[k] = v
 	}
 	return all
+}
+
+// Names returns the names of all accounts, and "" for each that has none.
+func (b *Backend) Names() (names []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, u := range b.users {
+		names = append(names, u.name)
+	}
+	return names
 }
 
 // Connected is how many users are online.
