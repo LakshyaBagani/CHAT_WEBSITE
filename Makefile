@@ -34,7 +34,7 @@ dev-secrets: ## Fill deploy/.env with random secrets, if they are missing
 
 ##
 .PHONY: up down reset ps logs obs-up obs-down
-up: dev-secrets keys ## Build and start everything, and wait until it is healthy
+up: dev-secrets keys bridge ## Build and start everything, and wait until it is healthy
 	$(COMPOSE) up --detach --build
 	@$(WAIT)
 
@@ -60,7 +60,15 @@ obs-down: dev-secrets ## Stop them; their data stays
 	$(COMPOSE) --profile observability rm --stop --force $(OBSERVABILITY)
 
 ##
-.PHONY: fmt lint test test-integration e2e e2e-chaos load tidy
+.PHONY: bridge bookkeeper-image
+bridge: ## Build the way to BookKeeper, a Java program
+	@mvn --quiet --batch-mode --file services/chat/bridge/pom.xml package
+
+bookkeeper-image: bridge ## Build the image that the integration tests need
+	@docker build --quiet --tag chatapp/bookkeeper --file deploy/image/bookkeeper.Dockerfile .
+
+##
+.PHONY: fmt lint test test-integration verify-bkonly e2e e2e-chaos load tidy
 fmt: ## Format the Go code
 	@gofmt -w $(MODULES) deploy/image
 
@@ -69,14 +77,17 @@ lint: ## Check format, go vet and go.mod files
 	if [ -n "$$bad" ]; then echo "Not formatted (make fmt):"; echo "$$bad"; exit 1; fi
 	@for dir in $(MODULES); do \
 	  echo "lint $${dir#$(CURDIR)/}"; \
-	  (cd "$$dir" && go vet ./... && go vet -tags integration,e2e ./... && go vet -tags chaos ./... && GOWORK=off go mod tidy -diff) || exit 1; \
+	  (cd "$$dir" && go vet ./... && go vet -tags integration,e2e ./... && go vet -tags chaos ./... && go vet -tags verify ./... && GOWORK=off go mod tidy -diff) || exit 1; \
 	done
 
 test: ## Run the unit tests with the race detector
 	@for dir in $(MODULES); do (cd "$$dir" && go test -race ./...) || exit 1; done
 
-test-integration: ## Run all tests, also those that start containers
-	@for dir in $(MODULES); do (cd "$$dir" && go test -race -tags integration -timeout 15m ./...) || exit 1; done
+test-integration: bookkeeper-image ## Run all tests, also those that start containers
+	@for dir in $(MODULES); do (cd "$$dir" && go test -race -tags integration -timeout 60m ./...) || exit 1; done
+
+verify-bkonly: ## Prove that everything is built and runs without Cassandra
+	@scripts/verify-bkonly.sh
 
 e2e: ## Test everything together; needs make up
 	@cd test/e2e && go test -race -tags e2e -count=1 -parallel 32 -timeout 5m .

@@ -1,9 +1,9 @@
 # Chat service
 
-Checks, saves, copies and delivers messages, ticks, edits and deletes. Read [LLD sections 3 to 7](../LLD.md#3-shard-routing) first; this file adds what is needed to build it. [journal.md](journal.md) describes the mode with one heavy write for each message.
+Checks, saves, copies and delivers messages, ticks, edits and deletes. Read [LLD sections 3 to 7](../LLD.md#3-shard-routing) first; this file adds what is needed to build it. [journal.md](journal.md) explains how Chat saves.
 
 **APIs:** `ChatService`, `ReplicaService` (`proto/chat/v1/chat.proto`). No HTTP.
-**Data:** Cassandra [`user_log`, `task_hints`](../contracts/storage.md#1-cassandra-keyspace-chat), and with `CHAT_SPLIT_*` the [tables of plain writes](../contracts/storage.md#13-user_entries-entry_ids-plain_tasks-finished_tasks-receipt_progress). Reads Redis `acl:*`, `conn:user:*`.
+**Data:** BookKeeper, [one range for each shard](../contracts/storage.md#1-bookkeeper-the-logs-of-chat). Reads Redis `acl:*`, `conn:user:*`.
 **Kafka:** sends `chat.copies`, `chat.copies.retry`, `chat.receipts`, `chat.media-links`, `notify.push`, `failed.chat`. Reads `chat.copies`, `chat.copies.retry`, `chat.receipts`, `user.events`, `group.events`.
 
 ## Packages
@@ -15,22 +15,23 @@ Checks, saves, copies and delivers messages, ticks, edits and deletes. Read [LLD
 | `internal/shard` | Candidate, master, takeover, sweep, slave |
 | `internal/access` | Block and membership checks: Redis, then User or Group |
 | `internal/deliver` | Routes and `Push` calls |
-| `internal/cassandra` | `LogStore`, `HintStore`, `PlainStore` |
+| `internal/bkstore` | `LogStore`, `HintStore`, `PlainStore` on ledgers of BookKeeper: one `Range` for each shard, with its state, checkpoints, and the index on the local disk |
+| `bridge/` (Java) | The official client of BookKeeper behind a small gRPC service |
 | `internal/events` | Task sender, consumers |
 | `internal/grpcapi` | Handlers |
 | `internal/cluster` | Finding the master, forwarding to it, reports about copies and ticks |
 | `internal/ackbatch` | One queue for the acks of all users, only with `CHAT_ACK_BATCH` |
 | `internal/redis`, `internal/clients` | Reading Redis, calling other services |
 
-The program has the commands `chat migrate` and `chat ring init|add|remove`; without one it runs the server.
+The program has the command `chat ring init <shards>`; without one it runs the server. Shards cannot be added or removed later: [why](../contracts/storage.md#17-names-in-zookeeper).
 
 Planning is separate from IO because it holds nearly all the rules and can be tested with tables.
 
 ```go
 // userlog
-type State struct { /* static columns, devices, waiting messages, tasks, id and last caches */ }
+type State struct { /* numbers, devices, waiting messages, tasks, id and last caches */ }
 
-// Batch is one atomic change. The same value goes to Cassandra, to State.Apply and to the slaves.
+// Batch is one atomic change. The same value goes to the range, to State.Apply and to the slaves.
 type Batch struct {
 	FromRev, ToRev   int64
 	Static           Static
@@ -63,26 +64,27 @@ Loop:
 
 1. Wait for a request, the timer, or stop.
 2. Collect what waits: up to 32 requests or 64 KB.
-3. If there is no state: claim, then load. If the claim finds a newer master, answer `UNAVAILABLE` and stop. With `CHAT_SPLIT_READ`, the tables of plain writes are read after the claim too, at the same time as the log, or beside a copy from the time as slave.
+3. If there is no state: claim, then load. If the claim finds a newer master, answer `UNAVAILABLE` and stop. What plain changes have saved is read after the claim too, also beside a copy from the time as slave.
 4. Plan each request in order into one `Batch`. If a plan needs an `id` or `last` row that is not cached, read it, then plan again. Acks and finished tasks are added to any batch; alone, they wait at most 200 ms.
-   - With `CHAT_SPLIT_*`, ticks and finished tasks alone need no batch: a helper goroutine saves them with a plain write, one at a time, and the loop goes on. After ticks it asks ZooKeeper whether this server still is the master, and only then the caller gets its answer. See [storage 1.3](../contracts/storage.md#13-user_entries-entry_ids-plain_tasks-finished_tasks-receipt_progress).
-   - With `CHAT_JOURNAL`, only what this user sends, changes of his devices, profile and blocks, and deleted chats go into a batch. Copies, ticks and reads wait in a queue of 256 for the next plain write; acks (after 200 ms), finished tasks and deletes (after at most 30 s) go along. After a write with entries or tasks a helper asks ZooKeeper, at most 1 s, and only then the callers get their answers and devices the entries. A batch that comes meanwhile takes the waiting jobs along with new numbers. See [storage 1.4](../contracts/storage.md#14-what-chat_journal-adds).
-   - With `CHAT_FIX_CONFIRM_SKIPS`, an answer that saves nothing because something is not there also waits for ZooKeeper: nothing else tells an old master that it is wrong about that.
+   - Only what this user sends, changes of his devices, profile and blocks, and deleted chats go into a batch. Copies, ticks and reads wait in a queue of 256 for the next plain change; acks (after 200 ms), finished tasks and deletes (after at most 30 s) go along. Only when BookKeeper has the change, which also shows that this server is still the master, the callers get their answers and devices the entries. A batch that comes meanwhile takes the waiting jobs along with new numbers. See [journal.md](journal.md).
+   - An answer that saves nothing because something is not there also waits for such a write, if need be an empty one: nothing else tells an old master that it is wrong about that.
 5. If the batch adds the first task, write the hint first.
 6. `Write`. Then by result:
 
 | Result | Do |
 |---|---|
 | Applied | `Apply`, send to slaves, answer, deliver, send tasks |
-| `ErrConflict`: a new id already exists | Read the `id` rows of **all** new ids in this batch, because Cassandra names only one of them. Then plan again, once |
+| `ErrConflict`: a new id already exists | Read the `id` rows of **all** new ids in this batch, because the answer names only one of them. Then plan again, once |
 | `ErrConflict`: other epoch or `rev` | Drop the state, load again, plan again, once. A higher epoch: stop |
 | `ErrUnknown` (timeout) | Answer `UNAVAILABLE`, drop the state |
 
-If ZooKeeper does not confirm this server as master, the answer is `UNAVAILABLE` too, the state is dropped, and the actor loads it again after a short wait. The claim then shows whether there is a newer master.
+If BookKeeper refuses the write of a plain change, or does not answer, the answer is `UNAVAILABLE` too, the state is dropped, and the actor loads it again after a short wait. The claim then shows whether there is a newer master.
 
 7. Start sending what changed. `Push` calls and Kafka sends run in one helper goroutine for each actor while there is work. Results come back through the inbox's internal lane, which has its own space (32) and is read first, so a full inbox cannot block them.
 
-An actor stops after 5 idle minutes if it has no unfinished tasks: it deletes its hint and leaves the registry. With `CHAT_SPLIT_TASKS` it first deletes the rows of finished tasks. While it runs, they stay for at most 5 minutes. When memory is needed, idle actors with tasks can be stopped too; then the hint stays, and the sweep starts them again. With `CHAT_JOURNAL`, an actor with open copies or ticks always stays, and one with a connected device that has not confirmed everything stays until memory is needed; one without tasks first saves and deletes what would have waited, so that its hint can go.
+An actor stops after 5 idle minutes if it has no unfinished tasks: it deletes its hint and leaves the registry. When memory is needed, idle actors with tasks can be stopped too; then the hint stays, and the sweep starts them again. An actor with open copies or ticks always stays, and one with a connected device that has not confirmed everything stays until memory is needed; one without tasks first saves and deletes what would have waited, so that its hint can go.
+
+**Remembered ids** (`userlog/ids.go`): a `State` knows its last 1,000 message ids with their rows, and also ids that certainly do not exist. So a repeat is found without a read. They are one block without pointers, 96 bytes for each and 2 for the table that finds them, which grows by half until it has room for 1,000. The hash only says where to look; all 16 bytes of the id are compared. An id whose text would not come back exactly from 16 bytes, or a row with such an id, stays as a whole beside the block. Only the owner of the `State` uses the block, and everybody else gets copies. What is stored and sent to slaves does not depend on it.
 
 **Registry:** `map[UserID]*actor` under one mutex. An actor that wants to stop asks the registry, which removes it only if its inbox is empty. So a user never has two actors in one server.
 
@@ -99,14 +101,14 @@ Sending is described in [LLD 4.3 and 4.4](../LLD.md#43-saving-a-direct-message-a
 | Send, group | yes | yes | yes, own log | copy, media link | |
 | Append `message` from someone else | yes | | yes | push | |
 | Append `message`, own copy | yes | | yes | | Nothing is saved if the user has no device other than the one that sent it |
-| Append `receipts` | | | yes; with `CHAT_SPLIT_RECEIPTS` a row in `user_entries` instead, and no batch | | |
+| Append `receipts` | | | yes | | |
 | Append other entries | yes | | yes | push for `missed_call` | |
 | Ack | | | | ticks | cursor, deletes |
 | Read | | | `read_sync`, if there is another device | ticks, push `dismiss` if there is a phone other than the reader | |
 | Delete chat | yes (`op_id`) | | `chat_deleted`, if there is another device | | |
 | Register device | | | | | `dev` row; old phone's cursor |
 
-With `CHAT_JOURNAL`, the rows of an Append and of Read are in the [tables of plain writes](../contracts/storage.md#14-what-chat_journal-adds), and the double ticks of an ack are no row at all: they are made in memory.
+An Append and a Read are plain changes, everything else is a batch. The double ticks of an ack are no row at all: they are made in memory.
 
 - **Push task:** only for `text`, `media`, `gif` and `delete`. Edits and reactions make none.
 - **Media link:** `ADD` for a new media message, from the log where it is saved first. `REMOVE` for a delete for everyone, with the target's id. Copies make none.
@@ -122,7 +124,7 @@ With `CHAT_JOURNAL`, the rows of an Append and of Read are in the [tables of pla
 
 **Daily check:** when an actor loads and `devices_checked_at_ms` is older than 24 hours, it compares its devices with `UserService.ListDevices` in the background. It notes its own devices first and asks User second. A noted device that User does not list is removed; an active device that has no row is registered. The order matters: User saves a device before it registers it here, so a device that is being added is never removed by mistake.
 
-**Ring change:** a master gets a new number, drops the actors of slots it lost, and reads the hints of slots it gained. With `CHAT_SPLIT_RECEIPTS` or `CHAT_FIX_CONFIRM_SKIPS`, an actor that is not dropped yet claims no user of another shard with the new number. With `CHAT_JOURNAL`, each actor that stays loads its user again before its next write.
+**Ring change:** a master gets a new number, drops the actors of slots it lost, and reads the hints of slots it gained. An actor that is not dropped yet claims no user of another shard with the new number, and each actor that stays loads its user again before its next write. The list of shards itself cannot change; a server whose ring is not that of its data stops.
 
 **Forwarding:** the handler looks up the master. If it is another server, it calls it with `x-chat-hops` + 1. `Append` with users of several shards is split first. A consumer of `user.events` can run on any server too, so it passes the event to the master with a private call between Chat servers, `chat.internal.PeerService/ApplyUserEvent` (`internal/cluster`).
 
@@ -144,12 +146,13 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 
 | What | Effect |
 |---|---|
-| Cassandra slow or down | `UNAVAILABLE`; the phones keep the messages |
-| Redis down | Checks fail closed: `UNAVAILABLE`. Delivery goes on with known routes |
+| BookKeeper or the bridge slow or down | `UNAVAILABLE`; the phones keep the messages. There is no other store, and nobody hears "sent". Chat opens the range again by itself |
+| One bookie down | Nothing, as long as 3 are left. With only 2 of 4 nobody can write |
+| Redis down | Checks fail closed: `UNAVAILABLE`. Delivery goes on with known routes. Chat asks again every 0.5 seconds, so messages go on within a second after Redis answers |
 | User or Group down | Only matters when Redis has no entry |
-| Kafka down | Tasks wait. After 1,000 for one user: `busy`. With `CHAT_JOURNAL` only notifications and media links wait: the master gives copies and ticks to the other logs itself. New messages and reads of a user get `busy` when 10,000 of his saved tasks for copies and ticks are open, or 4 MiB of them |
+| Kafka down | Tasks wait. Only notifications and media links wait; after 1,000 for one user: `busy`. the master gives copies and ticks to the other logs itself. New messages and reads of a user get `busy` when 10,000 of his saved tasks for copies and ticks are open, or 4 MiB of them |
 | Connection server down | Routes are forgotten; the push task covers the phone |
-| ZooKeeper lost | The gate closes; everything answers `UNAVAILABLE`. With `CHAT_JOURNAL`, copies, ticks and reads wait already before that, as soon as ZooKeeper does not answer |
+| ZooKeeper lost | The gate closes; everything answers `UNAVAILABLE`. Until the server notices it, everything goes on: the writes in BookKeeper show that it is still the master |
 | One server has the shards of others after a crash | They [even out](../LLD.md#3-shard-routing), one shard every 30 seconds |
 
 ## Configuration
@@ -157,53 +160,49 @@ A mastership has its own `context`. Losing it, or giving it to a server with few
 | Variable | Default |
 |---|---|
 | `CHAT_SHARDS` | `s0,s1`: shards this server is a candidate for |
-| `CHAT_CASSANDRA_CALLS` | `128` calls to Cassandra at the same time. Others wait; the wait counts against their time limit |
-| `CHAT_FANOUT_CALLS` | `16` calls to Chat servers at the same time, for each topic, to put copies, ticks and group changes into the logs of others |
+| `BK_BRIDGE`, `BK_NAMESPACE` | none: the address of the bridge, and the first part of all names of the data |
+| `BK_INDEX_DIR`, `BK_INDEX_CACHE_BYTES` | empty: the rows stay in memory. A folder: they are on this disk, with a cache of `67108864` bytes for all shards. It cannot be changed for data that is there |
+| `BK_INDEX_TABLE_BYTES` | `33554432`: the newest rows, in memory. Up to 4 such tables wait for the disk. Smaller ones are written more often |
+| `BK_IN_FLIGHT` | `32` entries of a shard without an answer. Fewer make bigger entries |
+| `BK_CACHE_BYTES` | `67108864`: texts of a shard in memory |
+| `BK_ROTATE_BYTES`, `BK_ROTATE_EVERY` | `268435456`, `1h`: a ledger ends |
+| `BK_CHECKPOINT_BYTES`, `_EVERY`, `_RATIO` | `268435456`, `6h`, `0`: a checkpoint is made; with a ratio it also waits until so many times its last size is written |
+| `BK_COPY_RATE` | `0`, no limit: bytes a second at which a checkpoint is written |
+| `BK_COPY_FOLLOW` | `0`: always at `BK_COPY_RATE`. `1.25`: 1.25 times as fast as the log grows meanwhile, but at most at that rate, and at least 1 MB a second. So the checkpoints of several shards are an even load for the disks, see [storage](../contracts/storage.md#15-checkpoints-and-deletes) |
+| `BK_CHECK_RATE` | `16000000`, `0` is no limit: bytes a second at which a checkpoint is read again before it is used |
+| `BK_SINGLE_CHANGES` | `false`; `true` puts each change into an entry of its own, only for comparisons |
+| `CHAT_FANOUT_CALLS` | `256` calls to Chat servers at the same time, for each topic, to put copies, ticks and group changes into the logs of others |
 | `CHAT_EVENT_LANES` | `64` records of one topic that are handled at the same time. At most 16 times as many are read ahead |
 | `CHAT_ACTOR_INBOX`, `CHAT_ACTOR_IDLE` | `256`, `5m` |
-| `CHAT_CACHE_BYTES` | `134217728` |
+| `CHAT_CACHE_BYTES` | `134217728`: memory for the logs of users. One with 1,000 remembered ids takes about 100 KB |
 | `CHAT_FLUSH_DELAY` | `200ms` |
 | `CHAT_PUSH_WAIT` | `5s` |
 | `CHAT_MAX_TASKS_PER_USER` | `1000` |
 | `CHAT_SWEEP_EVERY` | `60s` |
 | `CHAT_BALANCE_AFTER` | `30s` without a change of any master, before this server asks for a shard of a server with at least 2 more. `0`: it never asks |
 | `ZK_SESSION_TIMEOUT` | `10s` |
-| `CHAT_SPLIT_READ` | `false`: read and clean up the [tables of plain writes](../contracts/storage.md#13-user_entries-entry_ids-plain_tasks-finished_tasks-receipt_progress). The next three need it. Set them before the first message and do not change them |
-| `CHAT_SPLIT_RECEIPTS` | `false`: save ticks with plain writes |
-| `CHAT_SPLIT_TASKS` | `false`: note finished tasks with plain writes |
-| `CHAT_SPLIT_PROGRESS` | `false`: save with plain writes which ticks a device has confirmed |
-| `CHAT_JOURNAL` | `false`: save everything but what a user sends with plain writes. It turns on the four above and `CHAT_FIX_TICK_IDS`, `_LINKED_WEBSITE`, `_CONFIRM_SKIPS` and `_COPY_ORDER`; the start refuses it if one of them is set to `false`. `CHAT_FIX_BLOCKED_TICKS` and `CHAT_FIX_EXPIRED_TICKS` are on too if they are not set. `CHAT_FANOUT_CALLS` is then `256` if it is not set. Set it before the first message and do not change it |
-| `CHAT_GROUP_LOG` | `off`: each member has a copy of a group message. `shadow`: also one [log for each group](journal.md#one-log-for-each-group), which nobody reads. `full`: only that log. Only with `CHAT_JOURNAL`. An experiment. Never go from `full` back to another value with data in use: the members have no copies |
-| `CHAT_KEEP_HISTORY` | `false`: a message is deleted when all devices have it, as the HLD says. `true`: it stays for its 30 days, and [a new phone gets it](journal.md#history-on-the-server). Only with `CHAT_JOURNAL`. An experiment |
-| `CHAT_ACK_BATCH` | `false`: one queue for all users of the server says when acks are saved, instead of a timer for each user. Only with `CHAT_JOURNAL` |
+| `CHAT_KEEP_HISTORY` | `false`: a message is deleted when all devices have it, as the HLD says. `true`: it stays for its 30 days, and [a new phone gets it](journal.md#history-on-the-server). An experiment |
+| `CHAT_ACK_BATCH` | `false`: one queue for all users of the server says when acks are saved, instead of a timer for each user |
 | `CHAT_ACK_BATCH_COUNT`, `_DELAY` | `512`, `200ms`: acks are saved when so many wait, or so long after the first of them |
 | `CHAT_ACK_BATCH_BYTES` | `67108864`: memory for waiting acks. From 70% they are saved at once, from 90% new messages get `busy`, and at 100% new acks are left out: the device sends them again |
-| `CHAT_ACK_BATCH_WRITES` | `64` users whose acks are saved at the same time. Less than `CHAT_CASSANDRA_CALLS` |
+| `CHAT_ACK_BATCH_WRITES` | `64` users whose acks are saved at the same time |
+| `CHAT_RELAY` | `true`: this server gives copies and ticks to the other logs itself, [without Kafka](../contracts/events.md#consumer-rules), and a server that gets ticks gathers those of one user for 150 ms |
+| `CHAT_PLAIN_PROVES` | `true`: a plain write that BookKeeper has taken shows that this server is still the master, and nobody asks ZooKeeper |
+| `CHAT_LANES`, `CHAT_LANES_WAIT` | `false`, `5ms`: pushes, copies and ticks to one server share a stream |
 
-These repair wrong ticks. All are `false`, are read at the start, and can be turned off at any time. With `CHAT_JOURNAL` the first four must stay on.
+**Rules for correct ticks.** They are always on:
 
-| Variable | With it | Needs before |
-|---|---|---|
-| `CHAT_FIX_TICK_IDS` | An entry with the ticks of several records gets an id [made of all of them](../contracts/events.md#consumer-rules) | |
-| `CHAT_FIX_LINKED_WEBSITE` | A new website starts at what some device and also the phone have confirmed, not at the end of the log | |
-| `CHAT_FIX_CONFIRM_SKIPS` | An answer that saves nothing waits until ZooKeeper has confirmed this server as master | |
-| `CHAT_FIX_COPY_ORDER` | A member's log takes a group message only [after the one](../contracts/events.md#consumer-rules) that its sender had sent before | The new version on all Chat servers |
-| `CHAT_FIX_BLOCKED_TICKS` | A tick names the messages that its reader never gets because he had blocked the sender | The new version of Connection, then on all Chat servers |
-| `CHAT_FIX_EXPIRED_TICKS` | A tick also names the times of messages that have expired before any device had them | The same |
+- An entry with the ticks of several records gets an id [made of all of them](../contracts/events.md#consumer-rules).
+- A new website starts at what some device and also the phone have confirmed, not at the end of the log.
+- An answer that saves nothing waits until a write in BookKeeper has shown that this server is still the master.
+- A member's log takes a group message only [after the one](../contracts/events.md#consumer-rules) that its sender had sent before.
+- A tick names the messages that its reader never gets because he had blocked the sender, and the times of messages that have expired before any device had them.
 
 ## Metrics
 
-`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_plain_write_total{result}` (only with `CHAT_SPLIT_*`: `saved`, `unknown`, `not_confirmed`), `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`, `chat_cassandra_calls`, `chat_cassandra_calls_limit`, `chat_cassandra_wait_seconds{result}`, `chat_fanout_wait_seconds{topic}`. Only with `CHAT_JOURNAL`: `chat_settle_seconds` (from a copy or tick to the moment when every log has it), `chat_direct_tasks_total{reason}` (copies and ticks that the master gives to the logs without Kafka), `chat_settle_reports_total{result}`. With `CHAT_ACK_BATCH` also `chat_ack_*`: the acks that wait, their memory, and what became of them.
+`chat_send_total{result}`, `chat_send_seconds`, `chat_delivery_seconds` (saved to queued on a connection), `chat_batch_requests`, `chat_batch_result_total{result}`, `chat_plain_write_total{result}` (`saved`, `unknown`, `not_confirmed`), `chat_actors`, `chat_cache_bytes`, `chat_cache_total{result}`, `chat_tasks_waiting`, `chat_oldest_task_seconds`, `chat_master{shard}`, `chat_epoch{shard}`, `chat_takeover_seconds`, `chat_fenced_total`, `chat_fanout_wait_seconds{topic}`, `chat_settle_seconds` (from a copy or tick to the moment when every log has it), `chat_direct_tasks_total{reason}` (copies and ticks that the master gives to the logs without Kafka), `chat_settle_reports_total{result}`, `chat_entries_taken{kind}` (entries that other servers gave to this one and that are not answered yet). With `CHAT_ACK_BATCH` also `chat_ack_*`: the acks that wait, their memory, and what became of them.
 
-**Is Cassandra slow, or is our own limit too low?** `dependency_duration_seconds{dependency="cassandra"}` has the time of the calls without their wait, and `chat_cassandra_wait_seconds` has only the wait. `chat_fanout_wait_seconds` says the same about `CHAT_FANOUT_CALLS`.
-
-| Wait | Time of the calls | Reason |
-|---|---|---|
-| grows | as usual | `CHAT_CASSANDRA_CALLS` is too low |
-| grows | grows | Cassandra is slow, so calls queue up here too. More calls at once would make it slower |
-| about 0 | grows | Cassandra is slow, although this server has few calls running |
-
-`result="gave_up"` counts calls that never started. They are not in `dependency_duration_seconds`.
+The storage has `chat_bk_*`: entries, changes and bytes written, time until an entry is saved, what is on its way, ledgers, checkpoints and their time, reads, rows and memory.
 
 ## Tests
 
@@ -212,15 +211,15 @@ These repair wrong ticks. All are `false`, are read at the start, and can be tur
 - **Actor with a fake store that fails before or after a write:** every answer `SAVED` is in the store, once.
 - **Two masters on one store:** the lower epoch gets `ErrConflict` after a claim; before a claim its write is found by the new one.
 - **Plain writes and a new master:** taking the number, the load, the write and the question to ZooKeeper in every order. The old master accepts the ticks only if the new one finds them.
-- **Whole logs and whole clusters in memory:** `internal/onelog` (one user, a failure at every call) and `internal/simulation` (three servers, with lost, late and half-done writes) compare what people got with what was confirmed. `internal/golden` fails if anything changes while all switches are off.
-- **Real servers:** `internal/integration` runs three Chat servers with Cassandra, Kafka, Redis and ZooKeeper in containers, and kills, pauses and stops them.
-- **Real Cassandra:** claim, batch, conflict, range delete, TTL. **Real ZooKeeper:** takeover, ring change, session loss, evening out, a handover that breaks off at each step.
+- **Whole logs and whole clusters in memory:** `internal/onelog` (one user, a failure at every call) and `internal/simulation` (three servers, with lost, late and half-done writes) compare what people got with what was confirmed. Cases about Kafka always go through Kafka, and `TestRelay` always uses the relay, whatever `-relay` and `-proves` say.
+- **Real servers:** `internal/integration` runs three Chat servers with BookKeeper, Kafka, Redis and ZooKeeper in containers, and kills, pauses and stops them.
+- **Storage:** `internal/storetest` has one set of tests for the fake in memory and for `internal/bkstore`, and `bkstore` has its own for crashes at every step, old writers, checkpoints, and deletes. **Real ZooKeeper:** takeover, ring change, session loss, evening out, a handover that breaks off at each step.
 
 ## Build steps
 
 1. `shardroute`: slots, ring, watcher, with ring tests (100 to 101 shards moves about 1%).
 2. `userlog` planning for direct messages, with tables.
-3. Cassandra store and the shared store tests.
+3. The store and the shared store tests.
 4. Actor and registry with the fake store.
 5. `Send`, `Attach`, `AckLog` on one server without ZooKeeper: two clients can talk.
 6. Candidate, claim, takeover, sweep, forwarding.

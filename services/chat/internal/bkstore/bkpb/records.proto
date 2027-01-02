@@ -1,0 +1,151 @@
+syntax = "proto3";
+
+package bkexp.v1;
+
+option go_package = "github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/bkstore/bkpb";
+
+// Record is one entry of a ledger: changes that were accepted, in order. Whoever
+// applies all records gets the same state. A record is never applied in part.
+message Record {
+  uint32 format = 1;
+  int64 first_change = 2; // number of the first change; the next record goes on without a gap
+  int64 at_ms = 3;        // the clock of the range, which never goes back
+  repeated Change changes = 4;
+  repeated Content contents = 5; // that these changes are the first to use
+}
+
+// Content is what a person wrote. All rows with the same message share it.
+message Content {
+  bytes key = 1;  // hash of the message id and the data
+  bytes data = 2; // in a checkpoint instead the place of the data:
+  int64 ledger = 3;
+  int64 entry = 4;
+  int32 index = 5; // in contents of that entry
+  int32 size = 6;
+}
+
+// Contents reads only the contents of a Record or a Checkpoint.
+message Contents { repeated Content contents = 5; }
+
+message Change {
+  bytes user = 1;
+  oneof kind {
+    Claim claim = 2;
+    Write write = 3;
+    Plain plain = 4;
+    bool drop = 5;    // everything that plain writes have saved
+    int64 hint = 6;   // epoch
+    int64 unhint = 7; // up to this epoch
+  }
+}
+
+message Claim {
+  int64 epoch = 1;
+  int64 reserve = 2;
+}
+
+message Static {
+  int64 owner_epoch = 1;
+  int64 rev = 2;
+  int64 log_seq = 3;
+  int64 last_saved_at_ms = 4;
+  int64 delivered_seq = 5;
+  bool deleted = 6;
+  int64 devices_checked_at_ms = 7;
+}
+
+message Row {
+  string kind = 1;
+  string key = 2;
+  bytes body = 3;    // without the content
+  bytes content = 4; // its key, or nothing
+  int64 expires_ms = 5; // 0: never
+  Place place = 6; // of the content; only if the range has its rows on the disk (format 2)
+}
+
+// Place is where the data of a content is.
+message Place {
+  int64 ledger = 1;
+  int64 entry = 2;
+  int32 index = 3; // in contents of that entry
+  int32 size = 4;
+}
+
+message Write {
+  Static static = 1;
+  repeated Row puts = 2;
+  repeated Row deletes = 3; // only kind and key
+  int64 delete_messages_to = 4;
+}
+
+message Plain {
+  message Number {
+    string key = 1;
+    int64 value = 2;
+    int64 expires_ms = 3;
+  }
+  message Gap {
+    int64 after = 1;
+    int64 before = 2;
+  }
+  repeated Row puts = 1; // of the kinds entry, plain_task and plain_id
+  repeated Number finished = 2;
+  repeated Number confirmed = 3;
+  repeated Gap burnt = 4;
+  int64 delete_entries_to = 5;
+  string delete_tasks_to = 6;
+  int64 delete_messages_to = 7;
+  string delete_log_tasks_to = 8;
+}
+
+// User is the whole state of one user, in a checkpoint.
+message User {
+  bytes user = 1;
+  bool owned = 2;
+  Static static = 3;
+  repeated Row rows = 4;
+  repeated Plain.Number finished = 5;
+  repeated Plain.Number confirmed = 6;
+  repeated Plain.Gap burnt = 7;
+  int64 entries_deleted_to = 8;
+  string tasks_deleted_to = 9;
+  int64 messages_deleted_to = 10;
+  string log_tasks_deleted_to = 11;
+  bool dropped = 12;
+  repeated int64 hints = 13;
+}
+
+// Checkpoint is one entry of the ledger of a checkpoint. The last entry has
+// only the totals.
+message Checkpoint {
+  uint32 format = 1;
+  repeated User users = 3;
+  Totals totals = 4;
+  repeated Content contents = 5;
+  message Totals {
+    int64 last_change = 1;
+    int64 at_ms = 2;
+    int64 users = 3;
+    int64 rows = 4;
+    int64 contents = 5;
+  }
+}
+
+// Manifest names the ledgers that belong to a range. It is the content of one
+// node of ZooKeeper, and changes only if nobody else has changed it.
+message Manifest {
+  uint32 format = 1; // 1: rows in memory; 2: rows on the disk, each with the place of its content
+  int64 generation = 2; // grows each time that somebody opens the range
+  int64 epoch = 3;      // the number of that master
+  string owner = 4;     // its instance, only to read
+  int64 checkpoint = 5; // ledger; 0: none
+  repeated int64 logs = 6;    // to apply after the checkpoint, in order; the last one is written
+  repeated Kept kept = 7;     // older ones that have contents that somebody still needs
+  repeated int64 doomed = 8;  // nobody needs them: to be deleted
+  bool has_checkpoint = 9;    // a ledger can have the number 0
+  int64 clock_ms = 10;        // the range had this time when the manifest was written
+  message Kept {
+    int64 ledger = 1;
+    int64 bytes = 2;
+  }
+}

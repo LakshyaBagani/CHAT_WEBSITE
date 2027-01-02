@@ -19,8 +19,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Slots is the number of slots. It can never change: Chat stores slot numbers
-// in Cassandra.
+// Slots is the number of slots. It can never change: Chat saves slot numbers.
 const Slots = 4096
 
 // DefaultVNodes is the number of places each shard has on the ring.
@@ -88,6 +87,16 @@ func (r *Ring) Owner(s Slot) ShardID { return r.owners[s%Slots] }
 
 // Shards returns the shards in alphabetical order.
 func (r *Ring) Shards() []ShardID { return slices.Clone(r.shards) }
+
+// String has all that decides which shard a user belongs to. It is the same for two
+// rings if and only if they divide the users in the same way. Chat saves it.
+func (r *Ring) String() string {
+	names := make([]string, len(r.shards))
+	for i, s := range r.shards {
+		names[i] = strconv.Quote(string(s))
+	}
+	return fmt.Sprintf("[%s] with %d places each", strings.Join(names, " "), r.VNodes)
+}
 
 // ringData is the content of /chat/ring.
 type ringData struct {

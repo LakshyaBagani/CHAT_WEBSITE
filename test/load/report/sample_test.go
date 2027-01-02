@@ -191,9 +191,9 @@ func (s *sample) window(name string, want, end plan.Level) {
 		values[signal][labels] = monitor.Value(v)
 	}
 	rate, users := done/width, float64(end.Users)
-	set("cassandra_requests", `{scope="CASWrite"}`, 1.05*rate*noise())
-	set("cassandra_requests", `{scope="Write"}`, 6.4*rate*noise())
-	set("cassandra_requests", `{scope="Read"}`, 2.2*rate*noise())
+	set("store_work", `{kind="entries"}`, 0.31*rate*noise())
+	set("store_work", `{kind="changes"}`, 9.4*rate*noise())
+	set("store_work", `{kind="bytes"}`, 2200*rate*noise())
 	set("chat_tasks_waiting", `{}`, 40*noise()+4*s.backlog)
 	set("chat_oldest_task", `{}`, 0.2*noise()+1.5*wait)
 	set("kafka_oldest", `{topic="chat.fanout"}`, 0.1+wait)
@@ -205,9 +205,9 @@ func (s *sample) window(name string, want, end plan.Level) {
 	set("service_cpu", `{service="chat"}`, 0.3+rate*9e-3)
 	for h := range 4 {
 		set("host_cpu", fmt.Sprintf(`{cluster="app",host="app-%d"}`, h+1), min((0.04+0.24*busy+users*8e-7)*noise(), 1))
-		set("host_cpu", fmt.Sprintf(`{cluster="cassandra",host="cassandra-%d"}`, h+1), min((0.05+0.88*busy)*noise(), 1))
+		set("host_cpu", fmt.Sprintf(`{cluster="bookie",host="bookie-%d"}`, h+1), min((0.05+0.88*busy)*noise(), 1))
 		set("host_memory", fmt.Sprintf(`{cluster="app",host="app-%d"}`, h+1), 0.21+users*2.4e-6)
-		set("host_memory", fmt.Sprintf(`{cluster="cassandra",host="cassandra-%d"}`, h+1), 0.62)
+		set("host_memory", fmt.Sprintf(`{cluster="bookie",host="bookie-%d"}`, h+1), 0.62)
 	}
 	s.reads = append(s.reads, monitor.Reading{Time: s.start.Add(time.Duration(i+1) * stats.Width), Values: values})
 }
@@ -334,7 +334,7 @@ func searchedRun(t *testing.T, dir string) (run, watched string) {
 	for _, x := range []struct {
 		cluster string
 		n       int
-	}{{"app", 12}, {"cassandra", 12}, {"kafka", 3}, {"media", 2}} {
+	}{{"app", 12}, {"bookie", 12}, {"kafka", 3}, {"media", 2}} {
 		for i := range x.n {
 			agents = append(agents, site.Agent{Cluster: x.cluster, Host: fmt.Sprintf("%s-%d", x.cluster, i+1)})
 		}

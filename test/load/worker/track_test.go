@@ -10,19 +10,6 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
 )
 
-// commands puts a timeline on the clock.
-func commands(t plan.Timeline, start time.Time) []Command {
-	var list []Command
-	var base float64
-	before := t[0].Level
-	for i, s := range t {
-		list = append(list, Command{Index: i, Stage: s, Before: before, Start: start, Base: base})
-		base += s.Sent(before, s.Length())
-		start, before = start.Add(s.Length()), s.Level
-	}
-	return list
-}
-
 func TestEveryMessageHasItsMoment(t *testing.T) {
 	timeline, err := plan.New(plan.Small, plan.Options{Break: true, Seed: 4})
 	if err != nil {

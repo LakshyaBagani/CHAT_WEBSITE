@@ -213,6 +213,17 @@ func (c *crowd) verify(t *testing.T) {
 	t.Logf("so far %d messages were confirmed and %d copies are right; %d entries came again and were ignored, %d of them ticks with a new number", confirmed, copies, repeated, twice)
 }
 
+// confirmed counts the messages that somebody believes to be sent.
+func (c *crowd) confirmed() (n int) {
+	for _, d := range append(c.devices(), c.admin.Device) {
+		chats := append([]app.Chat{app.Direct(c.bob.UserID), c.guarded.chat()}, c.chats[d]...)
+		for _, chat := range chats {
+			n += len(d.Confirmed(chat))
+		}
+	}
+	return n
+}
+
 // during runs a failure in the middle of traffic, puts everything back, and
 // checks the result.
 func (c *crowd) during(t *testing.T, failure func(t *testing.T)) {
@@ -357,11 +368,48 @@ func TestChaos(t *testing.T) {
 			}
 		})
 	})
-	t.Run("RestartCassandra", func(t *testing.T) {
+	bookies := []string{"bookie-1", "bookie-2", "bookie-3", "bookie-4"}
+	bridges := []string{"bridge-1", "bridge-2", "bridge-3"}
+	// There is no other store: without this one nobody gets a tick, and afterwards every
+	// message that was waiting arrives once.
+	t.Run("NothingIsConfirmedWithoutBookKeeper", func(t *testing.T) {
 		c.during(t, func(t *testing.T) {
-			check(t, docker.Kill(t.Context(), "cassandra"))
-			start(t, "cassandra")
+			for _, away := range [][]string{bookies, bridges} {
+				for _, service := range away {
+					check(t, docker.Pause(t.Context(), service))
+				}
+				pause(t, 3*time.Second) // for answers that were on their way
+				before := c.confirmed()
+				waits := c.admin.Send(toBob, app.Say("later"))
+				pause(t, 15*time.Second)
+				if n := c.confirmed() - before; n > 0 {
+					t.Errorf("%d messages were confirmed without %v", n, away)
+				}
+				for _, service := range away {
+					check(t, docker.Unpause(t.Context(), service))
+				}
+				for _, service := range away {
+					check(t, stack.WaitHealthy(within(t, repairLimit), service))
+				}
+				arrives(t, c.bob.Device, final(t, waits).ID)
+				c.works(t, toBob, c.bob)
+			}
+		})
+	})
+	t.Run("RestartBookKeeper", func(t *testing.T) {
+		c.during(t, func(t *testing.T) {
+			for _, service := range bookies {
+				check(t, docker.Kill(t.Context(), service))
+			}
+			for _, service := range bookies {
+				start(t, service)
+			}
 			c.works(t, toBob, c.bob)
+			for _, service := range bridges {
+				check(t, docker.Kill(t.Context(), service))
+				start(t, service)
+				c.works(t, toBob, c.bob)
+			}
 		})
 	})
 }

@@ -172,8 +172,8 @@ func (u *user) taskKeys(kinds ...Work) (keys []string) {
 
 func TestJournalFinishedTasksWithHoles(t *testing.T) {
 	u := newJournalUser(t)
-	u.save(nil, u.copyOf(newID()), u.copyOf(newID()), u.copyOf(newID())) // pushes 1, 2, 3 in plain_tasks
-	u.sendNew(alice, "")                                                 // copy and push 4 in user_log
+	u.save(nil, u.copyOf(newID()), u.copyOf(newID()), u.copyOf(newID())) // pushes 1, 2, 3 are plain tasks
+	u.sendNew(alice, "")                                                 // copy and push 4 are tasks of a batch
 	pushes := u.taskKeys(WorkPush)
 	if len(pushes) != 4 {
 		t.Fatalf("%v", pushes)
@@ -314,7 +314,7 @@ func TestJournalUnknownIDs(t *testing.T) {
 		t.Fatalf("since went back to %v", got)
 	}
 	if row, _ := u.s.id(first.EntryId); row == nil {
-		t.Fatal("its row in entry_ids is not saved yet, so it must stay in memory")
+		t.Fatal("its id row is not saved yet, so it must stay in memory")
 	}
 }
 
@@ -329,7 +329,7 @@ func TestJournalForgetsNoIDSilently(t *testing.T) {
 		u.now = start.Add(time.Hour)
 		m := u.copyOf(newID())
 		u.save(nil, m)
-		u.save(nil) // its row in entry_ids
+		u.save(nil) // its id row
 		for range maxIDs {
 			remember(u.s, newID())
 		}
@@ -559,7 +559,7 @@ func TestJournalSend(t *testing.T) {
 	}
 }
 
-// reload is a new master that finds rows, and messages of user_log.
+// reload is a new master that finds rows, and messages.
 func reload(t *testing.T, rows PlainRows, lastSeq int64, messagesFrom int64, messages ...*chatv1.LogEntry) *user {
 	u := newJournalUser(t)
 	l := Loaded{Devices: u.s.devices, MessagesFrom: messagesFrom}

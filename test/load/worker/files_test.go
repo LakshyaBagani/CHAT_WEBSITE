@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -49,7 +50,7 @@ func newAfternoon(t *testing.T, shape fleet.Shape, profile *talk.Profile, faults
 		t.Cleanup(server.Close)
 		a.workers = append(a.workers, w)
 		a.clients = append(a.clients, NewClient(server.URL, token))
-		a.must(w.Prepare(Setup{Run: 9, Worker: i, Shape: shape, Gateways: []string{b.URL}, Codes: []string{b.URL}, PerSecond: 5000, Talk: profile}))
+		a.must(w.Prepare(Setup{Run: 9, Worker: i, Shape: shape, Gateways: []string{b.URL}, Codes: []string{b.URL}, PerSecond: 5000, Talk: profile, Arch: runtime.GOARCH}))
 	}
 	a.reach(Accounts)
 	var lists [][]uuid.UUID

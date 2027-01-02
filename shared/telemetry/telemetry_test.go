@@ -285,6 +285,23 @@ func TestHealthAndReadiness(t *testing.T) {
 	check("stopping", "/readyz", 503)
 }
 
+func TestProfilesAreOnlyThereIfAskedFor(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		tel, err := New(t.Context(), Options{Service: "user", Instance: "user-1", Profiles: on}, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin := tel.NewAdmin(nil)
+		for _, page := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/profile?seconds=1"} {
+			w := httptest.NewRecorder()
+			admin.ServeHTTP(w, httptest.NewRequest("GET", page, nil))
+			if got := w.Code == http.StatusOK; got != on {
+				t.Errorf("asked for: %v, %s answers with %d", on, page, w.Code)
+			}
+		}
+	}
+}
+
 func TestAdminStopsWithItsContext(t *testing.T) {
 	admin := newTelemetry(t, "").NewAdmin(nil)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

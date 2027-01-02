@@ -21,7 +21,7 @@ func TestRow10ShellRestartsARealContainer(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	const name = "chatload-repair-test"
-	id := docker("run", "--detach", "--name", name, "--network", "none", "busybox:latest", "sh", "-c", "echo again >> /kept; trap 'exit 0' TERM; while :; do sleep 0.1; done")
+	id := docker("run", "--detach", "--quiet", "--name", name, "--network", "none", "busybox:latest", "sh", "-c", "echo again >> /kept; trap 'exit 0' TERM; while :; do sleep 0.1; done")
 	t.Cleanup(func() { _ = exec.Command("docker", "rm", "--force", "--volumes", name).Run() }) //nolint:gosec,noctx // a fixed word
 	docker("kill", name)
 	command, _ := script(t, `case $1 in

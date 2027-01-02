@@ -28,7 +28,10 @@ const (
 	poolSize   = 64
 
 	breakAfter = 5
-	breakFor   = 5 * time.Second
+	// Every message needs an answer from here, and there is no other Redis to ask. When this
+	// server itself stands still for a moment, all its calls fail at once, and a longer stop
+	// would add to it.
+	breakFor = 500 * time.Millisecond
 )
 
 // Dependency measures one call; see telemetry.Telemetry.

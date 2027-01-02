@@ -69,6 +69,7 @@ type Report struct {
 	Servers  []Servers        `json:"servers,omitempty"`
 	Monitor  *monitor.Summary `json:"monitor,omitempty"`
 	Families []Family         `json:"families,omitempty"` // of a run that imitates a day
+	Goal     *Goal            `json:"goal,omitempty"`     // of a plan for the goal
 	Missing  []string         `json:"missing,omitempty"`  // what is not known, and why
 
 	windows   []stats.Window
@@ -141,6 +142,7 @@ func Make(run, watched string) (*Report, error) {
 		length = max(length, time.Duration(windows[n-1].Index+1)*stats.Width)
 	}
 	if watched == "" {
+		r.goal("")
 		return r, nil
 	}
 	start, end := r.Manifest.Start, r.Manifest.Start.Add(length)
@@ -148,6 +150,7 @@ func Make(run, watched string) (*Report, error) {
 	switch err := read(filepath.Join(watched, monitor.SummaryFile), &seen); {
 	case err != nil:
 		r.miss("What the monitor has seen is missing", err)
+		r.goal("")
 		return r, nil
 	case seen.From.After(end) || seen.To.Before(start):
 		return nil, fmt.Errorf("report: the monitor of %s has watched another run, from %s to %s", watched, seen.From.Format(time.DateTime), seen.To.Format(time.DateTime))
@@ -160,6 +163,7 @@ func Make(run, watched string) (*Report, error) {
 	if r.Servers, r.waited, err = servers(filepath.Join(watched, monitor.ReadingsFile), start, r.Rows); err != nil {
 		r.miss("Numbers of the servers are missing", err)
 	}
+	r.goal(filepath.Join(watched, monitor.ReadingsFile))
 	return r, nil
 }
 
@@ -255,11 +259,7 @@ func (r *Report) Markdown() string {
 	m := r.Manifest
 	line("# Load test %s: %s\n", m.RunID, r.Result.Verdict)
 	line("Profile `%s`, %s, %.0f minutes, code `%s`.\n", m.Profile, m.Start.UTC().Format("2006-01-02 15:04 MST"), r.Result.Seconds/60, m.Version)
-	if m.StorageMode == "" {
-		line("Storage mode of Chat: not known.\n")
-	} else {
-		line("Storage mode of Chat: `%s`.\n", m.StorageMode)
-	}
+	line("The messages were in BookKeeper. They stay for 30 days: %v.\n", m.KeepHistory)
 	for _, why := range r.Result.Why {
 		line("- %s", why)
 	}
@@ -269,6 +269,7 @@ func (r *Report) Markdown() string {
 	for _, what := range r.Missing {
 		line("- **Not complete.** %s", what)
 	}
+	r.aboutTheGoal(line)
 	if r.searched() {
 		r.axes(line)
 		return r.details(&b)
@@ -326,6 +327,7 @@ func (r *Report) details(b *strings.Builder) string {
 			line("- `%s`: %s", x.Stage, x.Why)
 		}
 	}
+	r.eachMinute(line)
 
 	if len(r.Result.Signs) > 0 {
 		line("\n## What went wrong while the run went on, in order\n")

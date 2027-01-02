@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -62,6 +63,8 @@ type Setup struct {
 	PerSecond   float64       `json:"per_second"`   // accounts, and then groups
 	Calls       calls.Options `json:"calls"`
 	Talk        *talk.Profile `json:"talk,omitempty"` // nil: fixed texts and files, as in all older plans
+	// Arch is the kind of processor of the controller. Client.Prepare fills it in.
+	Arch string `json:"arch"`
 }
 
 // Command puts a stage on the track. Base is how many messages were planned
@@ -310,6 +313,9 @@ func (w *Worker) Prepare(s Setup) error {
 	}
 	if s.Worker < 0 || s.Worker >= s.Shape.Workers() || len(s.Gateways) == 0 || len(s.Codes) == 0 || s.PerSecond <= 0 {
 		return errors.New("the setup is not complete")
+	}
+	if s.Arch != runtime.GOARCH {
+		return fmt.Errorf("the plan was made on %q, and this worker is %s: they round differently, so they would not have the same messages", s.Arch, runtime.GOARCH)
 	}
 	w.preparing.Lock()
 	defer w.preparing.Unlock()

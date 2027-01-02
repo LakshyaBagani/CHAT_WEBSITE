@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -189,16 +191,23 @@ func TestWriters(t *testing.T) {
 	}
 }
 
-// These are the plans of the commit before the axes, as JSON.
+// These are the plans of the commit before the axes, as JSON. They were made on ARM, as
+// the fleet is. The random waves are not the same on another kind of processor, because it
+// rounds differently, so nobody can compare them there.
 func TestTheOlderProfilesAreAsBefore(t *testing.T) {
 	for _, c := range older {
-		text, err := json.Marshal(must(t, c.profile, c.options))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if sum := sha256.Sum256(text); hex.EncodeToString(sum[:8]) != c.sum {
-			t.Errorf("%s with %+v has changed: %x", c.profile, c.options, sum[:8])
-		}
+		t.Run(fmt.Sprintf("%s/seed=%d,break=%t,skew=%t", c.profile, c.options.Seed, c.options.Break, c.options.Skew), func(t *testing.T) {
+			if (c.options.Break || c.profile == Break250) && runtime.GOARCH != "arm64" {
+				t.Skipf("NOT RUN on %s: a plan with random waves can only be compared on arm64, where its fingerprint was made", runtime.GOARCH)
+			}
+			text, err := json.Marshal(must(t, c.profile, c.options))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sum := sha256.Sum256(text); hex.EncodeToString(sum[:8]) != c.sum {
+				t.Errorf("it has changed: %x", sum[:8])
+			}
+		})
 	}
 	for _, name := range []string{Axes250, AxesSmall} {
 		if _, err := New(name, Options{Break: true}); err == nil {

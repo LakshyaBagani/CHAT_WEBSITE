@@ -21,6 +21,9 @@ mock_provider "aws" {
   mock_resource "aws_iam_access_key" {
     defaults = { id = "MOCKACCESSKEY", secret = "mock-secret-key" }
   }
+  mock_data "aws_availability_zone" {
+    defaults = { zone_id = "aps1-az7" } # made up: no such zone
+  }
   mock_data "aws_partition" {
     defaults = { partition = "aws" }
   }
@@ -36,307 +39,194 @@ variables {
   artifact_bucket = "chat-load-test-artifacts-mock"
   operator_cidr   = "203.0.113.7/32"
   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockMockMockMockMockMockMockMockMockMockMock"
-  profile         = "pilot"
-  approval        = { soft_budget_usd = 100, approved_max_cost_usd = 150, nominal_runtime_seconds = 21600, approved_max_runtime_seconds = 28800, guaranteed_cleanup_reserve_seconds = 3600, cleanup_cost_reserve_usd = 10 }
+  profile         = "bk300"
+  began           = "2026-12-26T15:30:00Z"
+  zone_id         = "aps1-az7"
+  # Made up: nobody has measured them.
+  caps     = { server_users = 9000, worker_users = 20600, worker_sends = 1100, worker_calls = 210 }
+  approval = { soft_budget_usd = 100, approved_max_cost_usd = 150, nominal_runtime_seconds = 18000, approved_max_runtime_seconds = 21600, guaranteed_cleanup_reserve_seconds = 3600, cleanup_cost_reserve_usd = 10 }
 }
 
-# ---- The six profiles: each makes what prices.json counts. check.sh uses these
-# runs by their names. ----
+# ---- The two fleets: each makes what prices.json counts. check.sh uses these
+# runs by their names. That more than 300 vCPUs are refused is checked there too,
+# with a changed copy of fleet.tf, because no variable can ask for more. ----
 
-run "pilot" {
-  command = apply
-  assert {
-    condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.pilot if l.counted == "fleet" && l.quantity.pilot > 0
-    }
-    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
-  }
-  assert {
-    condition     = output.vcpus == 68 && length(output.fleet.hosts) == 18
-    error_message = "The README says 18 machines and 68 vCPUs."
-  }
-}
-
-run "core" {
+run "bk300" {
   command = apply
   variables {
-    profile = "core"
-  }
-  assert {
-    condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.core if l.counted == "fleet" && l.quantity.core > 0
-    }
-    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
-  }
-  assert {
-    condition     = output.vcpus == 104 && length(output.fleet.hosts) == 24
-    error_message = "The README says 24 machines and 104 vCPUs."
-  }
-}
-
-run "climb" {
-  command = apply
-  variables {
-    profile = "climb"
-  }
-  assert {
-    condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.climb if l.counted == "fleet" && l.quantity.climb > 0
-    }
-    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
-  }
-  assert {
-    condition     = output.vcpus == 116 && length(output.fleet.hosts) == 27
-    error_message = "The README says 27 machines and 116 vCPUs."
-  }
-}
-
-run "break250" {
-  command = apply
-  variables {
-    profile = "break250"
-  }
-  assert {
-    condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.break250 if l.counted == "fleet" && l.quantity.break250 > 0
-    }
-    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
-  }
-  assert {
-    condition     = output.vcpus == 196 && length(output.fleet.hosts) == 46
-    error_message = "The README says 46 machines and 196 vCPUs."
-  }
-  assert {
-    condition     = length(output.fleet.shards) == 12
-    error_message = "One shard for each app server."
-  }
-}
-
-run "break250x" {
-  command = apply
-  variables {
-    profile = "break250x"
-  }
-  assert {
-    condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.break250x if l.counted == "fleet" && l.quantity.break250x > 0
-    }
-    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
-  }
-  assert {
-    condition     = output.vcpus == 196 && length(output.fleet.hosts) == 47
-    error_message = "The README says 47 machines and 196 vCPUs."
-  }
-  assert {
-    condition     = length(output.fleet.shards) == 12 && length([for h in output.fleet.hosts : h if h.role == "cassandra"]) == 18
-    error_message = "12 shards and 18 Cassandra nodes."
-  }
-  assert {
-    condition     = output.fleet.profile == "break250"
-    error_message = "The load tool has no plan with the name ${output.fleet.profile}."
-  }
-  assert {
-    condition     = alltrue([for i in aws_instance.node : can(regex("^[cmr]8g[.]", i.instance_type))])
-    error_message = "All machines must be of the 8g generation."
-  }
-  assert {
-    condition     = length(distinct([for h in output.fleet.hosts : h.ip])) == 47
-    error_message = "Two machines have the same address."
-  }
-}
-
-run "break250x_with_the_older_machines" {
-  command = apply
-  variables {
-    profile    = "break250x"
-    generation = "7g"
-  }
-  assert {
-    condition     = alltrue([for i in aws_instance.node : can(regex("^[cmr]7g[.]", i.instance_type))]) && output.vcpus == 196
-    error_message = "All machines must be of the 7g generation."
-  }
-  assert {
-    condition     = length(setsubtract(keys(output.bill), [for l in jsondecode(file("../prices.json")).lines : l.id])) == 0
-    error_message = "prices.json does not have every line of ${jsonencode(output.bill)}"
-  }
-}
-
-run "axes250" {
-  command = apply
-  variables {
-    profile = "axes250"
+    profile = "bk300"
     began   = "2026-12-26T15:30:00Z"
     spent   = 1.5
   }
   assert {
     condition = { for id, n in output.bill : id => n if n > 0 } == {
-      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.axes250 if l.counted == "fleet" && l.quantity.axes250 > 0
+      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.bk300 if l.counted == "fleet" && l.quantity.bk300 > 0
     }
     error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
   }
   assert {
     condition = { for kind in distinct([for i in aws_instance.node : "${i.tags.role} ${i.instance_type}"]) :
       kind => length([for i in aws_instance.node : i if "${i.tags.role} ${i.instance_type}" == kind]) } == {
-      "app c7g.xlarge"       = 12
-      "cassandra r7g.xlarge" = 12
-      "kafka m7g.xlarge"     = 3
-      "media c7g.large"      = 2
-      "worker c7g.xlarge"    = 15
-      "worker c7g.2xlarge"   = 3
-      "control m7g.xlarge"   = 1
+      "app c7g.xlarge"     = 44
+      "bookie r7g.xlarge"  = 6
+      "kafka m7g.2xlarge"  = 5
+      "media c7g.xlarge"   = 4
+      "worker c7g.xlarge"  = 10
+      "control m7g.xlarge" = 1
     }
     error_message = "Not the planned machines: ${jsonencode(output.bill)}"
   }
   assert {
-    condition     = output.vcpus == 200 && length(output.fleet.hosts) == 48 && length(distinct([for h in output.fleet.hosts : h.ip])) == 48
-    error_message = "The README says 48 machines and 200 vCPUs, each with an address of its own."
+    condition     = output.vcpus == 300 && output.fleet.vcpus == 300 && output.vcpus <= local.most_vcpus && local.most_vcpus == 300
+    error_message = "The README says 300 vCPUs, and the most is 300: ${output.vcpus}."
   }
   assert {
-    condition     = output.fleet.shards == [for i in range(12) : "s${i}"]
+    condition     = length(output.fleet.hosts) == 70 && length(output.inventory) == 70 && length(distinct([for h in output.fleet.hosts : h.ip])) == 70
+    error_message = "The README says 70 machines, each with an address of its own."
+  }
+  assert {
+    condition     = output.fleet.shards == [for i in range(44) : "s${i}"]
     error_message = "One shard for each app server."
   }
   assert {
-    condition = alltrue([
-      for name, i in aws_instance.node : toset([for d in i.ebs_block_device : d.volume_size]) == toset([320, 25]) if i.tags.role == "cassandra"
-    ])
-    error_message = "Each Cassandra node has a disk for data and one of 25 GB for the commit log."
+    condition     = [for p in aws_db_parameter_group.postgres.parameter : p.value if p.name == "max_connections"] == ["3680"]
+    error_message = "44 app servers open up to 3520 connections to PostgreSQL."
   }
   assert {
-    condition     = output.fleet.profile == "axes250" && output.fleet.budget.began == "2026-12-26T15:30:00Z" && output.fleet.budget.spent == 1.5 && output.fleet.budget.bill == output.bill && output.fleet.budget.approval == var.approval
+    condition     = output.fleet.profile == "bk300" && output.fleet.budget.began == "2026-12-26T15:30:00Z" && output.fleet.budget.spent == 1.5 && output.fleet.budget.bill == output.bill && output.fleet.budget.approval == var.approval
     error_message = "The control host could not count the money."
   }
-}
-
-run "axes250_refuses_other_app_servers" {
-  command = plan
-  variables {
-    profile     = "axes250"
-    began       = "2026-12-26T15:30:00Z"
-    app_servers = 11
+  assert {
+    condition     = output.fleet.caps == var.caps && !output.fleet.keep_history && output.fleet.chat_lanes && output.fleet.chat_threads == null
+    error_message = "The lanes are on and the other switches off unless the run says something else."
   }
-  expect_failures = [terraform_data.sizes]
 }
 
-run "axes250_refuses_other_chat_shards" {
-  command = plan
+run "bk200" {
+  command = apply
   variables {
-    profile     = "axes250"
-    began       = "2026-12-26T15:30:00Z"
-    chat_shards = 11
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_cassandra_nodes" {
-  command = plan
-  variables {
-    profile         = "axes250"
-    began           = "2026-12-26T15:30:00Z"
-    cassandra_nodes = 11
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_media_servers" {
-  command = plan
-  variables {
-    profile       = "axes250"
-    began         = "2026-12-26T15:30:00Z"
-    media_servers = 1
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_chat_workers" {
-  command = plan
-  variables {
-    profile      = "axes250"
-    began        = "2026-12-26T15:30:00Z"
-    chat_workers = 14
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_media_workers" {
-  command = plan
-  variables {
-    profile       = "axes250"
-    began         = "2026-12-26T15:30:00Z"
-    media_workers = 2
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_media_worker_type" {
-  command = plan
-  variables {
-    profile           = "axes250"
-    began             = "2026-12-26T15:30:00Z"
-    media_worker_type = "c7g.xlarge"
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_other_generation" {
-  command = plan
-  variables {
-    profile    = "axes250"
-    began      = "2026-12-26T15:30:00Z"
-    generation = "8g"
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-
-run "axes250_refuses_to_count_without_a_beginning" {
-  command = plan
-  variables {
-    profile = "axes250"
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_refuses_to_start_without_an_approval" {
-  command = plan
-  variables {
-    profile  = "axes250"
-    began    = "2026-12-26T15:30:00Z"
-    approval = null
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "axes250_may_take_the_approved_time" {
-  command = plan
-  variables {
-    profile    = "axes250"
-    began      = "2026-12-26T15:30:00Z"
-    expires_at = timeadd(timestamp(), "479m")
+    profile = "bk200"
+    began   = "2026-12-26T15:30:00Z"
+    spent   = 1.5
   }
   assert {
-    condition     = output.vcpus == 200
-    error_message = "Not the fleet of axes250."
+    condition = { for id, n in output.bill : id => n if n > 0 } == {
+      for l in jsondecode(file("../prices.json")).lines : l.id => l.quantity.bk200 if l.counted == "fleet" && l.quantity.bk200 > 0
+    }
+    error_message = "Not the quantities of prices.json: ${jsonencode(output.bill)}"
+  }
+  assert {
+    condition = { for kind in distinct([for i in aws_instance.node : "${i.tags.role} ${i.instance_type}"]) :
+      kind => length([for i in aws_instance.node : i if "${i.tags.role} ${i.instance_type}" == kind]) } == {
+      "app c7g.xlarge"     = 23
+      "bookie r7g.xlarge"  = 6
+      "kafka m7g.2xlarge"  = 3
+      "media c7g.xlarge"   = 4
+      "worker c7g.xlarge"  = 10
+      "control m7g.xlarge" = 1
+    }
+    error_message = "Not the planned machines: ${jsonencode(output.bill)}"
+  }
+  assert {
+    condition     = output.vcpus == 200 && output.fleet.vcpus == 200 && output.vcpus <= local.most_vcpus && local.most_vcpus == 300
+    error_message = "The README says 200 vCPUs, and the most is 300: ${output.vcpus}."
+  }
+  assert {
+    condition     = length(output.fleet.hosts) == 47 && length(output.inventory) == 47 && length(distinct([for h in output.fleet.hosts : h.ip])) == 47
+    error_message = "The README says 47 machines, each with an address of its own."
+  }
+  assert {
+    condition     = output.fleet.shards == [for i in range(23) : "s${i}"]
+    error_message = "One shard for each app server."
+  }
+  assert {
+    condition     = [for p in aws_db_parameter_group.postgres.parameter : p.value if p.name == "max_connections"] == ["2000"]
+    error_message = "23 app servers open up to 1840 connections to PostgreSQL."
+  }
+  assert {
+    condition     = output.fleet.profile == "bk200" && output.fleet.budget.began == "2026-12-26T15:30:00Z" && output.fleet.budget.spent == 1.5 && output.fleet.budget.bill == output.bill && output.fleet.budget.approval == var.approval
+    error_message = "The control host could not count the money."
+  }
+  assert {
+    condition     = output.fleet.caps == var.caps && !output.fleet.keep_history && output.fleet.chat_lanes && output.fleet.chat_threads == null
+    error_message = "The lanes are on and the other switches off unless the run says something else."
   }
 }
 
-run "axes250_refuses_more_than_the_approved_time" {
+run "the_switches_reach_the_machines" {
+  command = apply
+  variables {
+    chat_threads = 2
+    chat_lanes   = false
+    keep_history = true
+  }
+  assert {
+    condition     = output.fleet.chat_threads == 2 && !output.fleet.chat_lanes && output.fleet.keep_history
+    error_message = "A switch got lost: ${jsonencode([output.fleet.chat_threads, output.fleet.chat_lanes, output.fleet.keep_history])}"
+  }
+}
+
+# ---- One zone ----
+
+run "everything_is_in_one_zone" {
+  command = apply
+  assert {
+    condition     = alltrue([for i in aws_instance.node : contains([for s in aws_subnet.all : s.id if s.availability_zone == "ap-south-1a"], i.subnet_id)]) && alltrue([for h in output.fleet.hosts : h.zone == "ap-south-1a" && h.zone_id == "aps1-az7"])
+    error_message = "A machine is in another zone."
+  }
+  assert {
+    # What is in the second zone: one subnet, which nothing uses but the group of RDS.
+    condition     = [for name, s in aws_subnet.all : name if s.availability_zone != "ap-south-1a"] == ["standby"]
+    error_message = "Something else is in another zone."
+  }
+  assert {
+    condition     = !aws_db_instance.postgres.multi_az && aws_db_instance.postgres.availability_zone == "ap-south-1a"
+    error_message = "PostgreSQL must be one server in the zone."
+  }
+  assert {
+    condition = (aws_elasticache_replication_group.redis.num_cache_clusters == 1 && !aws_elasticache_replication_group.redis.multi_az_enabled &&
+      !aws_elasticache_replication_group.redis.automatic_failover_enabled && aws_elasticache_replication_group.redis.preferred_cache_cluster_azs == tolist(["ap-south-1a"]) &&
+    length(aws_elasticache_subnet_group.redis.subnet_ids) == 1)
+    error_message = "Valkey must be one server in the zone."
+  }
+  assert {
+    condition     = alltrue([for e in aws_vpc_endpoint.orders : e.subnet_ids == toset([aws_subnet.all["servers"].id])])
+    error_message = "The way to Systems Manager must be in the zone."
+  }
+  assert {
+    condition     = output.fleet.placement == { mode = "single_az", zone = "ap-south-1a", zone_id = "aps1-az7" }
+    error_message = "The machines must know where they have to be."
+  }
+}
+
+run "refuses_a_zone_with_another_id" {
   command = plan
   variables {
-    profile    = "axes250"
-    began      = "2026-12-26T15:30:00Z"
-    expires_at = timeadd(timestamp(), "482m")
+    zone_id = "aps1-az8"
+  }
+  expect_failures = [data.aws_availability_zone.only]
+}
+
+run "refuses_a_name_as_id" {
+  command = plan
+  variables {
+    zone_id = "ap-south-1a"
+  }
+  expect_failures = [var.zone_id]
+}
+
+run "needs_the_other_zone_to_be_empty" {
+  command = plan
+  variables {
+    standby_zone = "ap-south-1a"
   }
   expect_failures = [terraform_data.sizes]
 }
 
 # ---- Repairs: two orders, for the programs of the backend, and no other right ----
 
-run "axes250_can_repair" {
+run "it_can_repair" {
   command = apply
-  variables {
-    profile = "axes250"
-    began   = "2026-12-26T15:30:00Z"
-  }
   assert {
     condition = output.fleet.repair == {
       documents = {
@@ -365,7 +255,11 @@ run "axes250_can_repair" {
     error_message = "A name that must never be started again."
   }
   assert {
-    condition = { for s in jsondecode(aws_iam_role_policy.order[0].policy).Statement : s.Sid => flatten([s.Action]) } == {
+    condition     = contains(output.fleet.repair.services.app, "bridge") && contains(output.fleet.repair.services.app, "chat") && contains(output.fleet.repair.services.bookie, "bookie")
+    error_message = "The load tool must be able to start Chat, the bridges and the bookies again."
+  }
+  assert {
+    condition = { for s in jsondecode(aws_iam_role_policy.order.policy).Statement : s.Sid => flatten([s.Action]) } == {
       OnlyTheseOrders   = ["ssm:SendCommand"]
       OnlyTheseMachines = ["ssm:SendCommand"]
       Look              = ["ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation", "ssm:ListCommands"]
@@ -374,15 +268,15 @@ run "axes250_can_repair" {
   }
   assert {
     condition = alltrue([
-      for s in jsondecode(aws_iam_role_policy.order[0].policy).Statement :
+      for s in jsondecode(aws_iam_role_policy.order.policy).Statement :
       !strcontains(jsonencode(s.Resource), "*") && (s.Sid == "OnlyTheseOrders" ? length(s.Resource) == 2 :
-        length(s.Resource) == 29 && s.Condition.StringEquals["ssm:resourceTag/run_id"] == var.run_id && s.Condition.StringEquals["ssm:resourceTag/role"] == ["app", "cassandra", "kafka", "media"]
+        length(s.Resource) == 59 && s.Condition.StringEquals["ssm:resourceTag/run_id"] == var.run_id && s.Condition.StringEquals["ssm:resourceTag/role"] == ["app", "bookie", "kafka", "media"]
       ) if contains(flatten([s.Action]), "ssm:SendCommand")
     ])
     error_message = "An order could go to a machine outside of the backend of this run, or be another one."
   }
   assert {
-    condition = keys(aws_iam_role_policy.answer) == ["app", "cassandra", "kafka", "media"] && alltrue(flatten([
+    condition = keys(aws_iam_role_policy.answer) == ["app", "bookie", "kafka", "media"] && alltrue(flatten([
       for p in aws_iam_role_policy.answer : [
         for s in jsondecode(p.policy).Statement : [
           for a in s.Action : a == "ssm:UpdateInstanceInformation" || can(regex("^(ssmmessages:(Create|Open)ControlChannel|ec2messages:[A-Za-z]+)$", a))
@@ -395,18 +289,10 @@ run "axes250_can_repair" {
     condition = (
       keys(aws_vpc_endpoint.orders) == ["ec2messages", "ssm", "ssmmessages"] &&
       alltrue([for e in aws_vpc_endpoint.orders : e.vpc_endpoint_type == "Interface" && e.private_dns_enabled && length(e.subnet_ids) == 1]) &&
-      keys(aws_vpc_security_group_ingress_rule.orders) == ["app", "cassandra", "control", "kafka", "media"] &&
+      keys(aws_vpc_security_group_ingress_rule.orders) == ["app", "bookie", "control", "kafka", "media"] &&
       alltrue([for r in aws_vpc_security_group_ingress_rule.orders : r.from_port == 443 && r.to_port == 443 && r.cidr_ipv4 == null])
     )
     error_message = "Not the way to Systems Manager, or one for more machines."
-  }
-}
-
-run "the_other_profiles_repair_nothing" {
-  command = apply
-  assert {
-    condition     = output.fleet.repair == null && length(aws_ssm_document.repair) + length(aws_iam_role_policy.answer) + length(aws_iam_role_policy.order) + length(aws_vpc_endpoint.orders) == 0
-    error_message = "Only axes250 repairs."
   }
 }
 
@@ -414,10 +300,6 @@ run "the_other_profiles_repair_nothing" {
 
 run "every_machine_can_be_deleted" {
   command = apply
-  variables {
-    profile = "break250"
-  }
-
   assert {
     condition     = alltrue([for i in aws_instance.node : i.instance_initiated_shutdown_behavior == "terminate" && !i.disable_api_termination])
     error_message = "A machine that switches itself off must be deleted."
@@ -464,6 +346,39 @@ run "boot_can_tell_the_disks_apart" {
     ])
     error_message = "boot.sh knows each disk by its size."
   }
+  assert {
+    condition = alltrue([
+      for i in aws_instance.node : toset([for d in i.ebs_block_device : d.volume_size]) == toset([200, 25]) if i.tags.role == "bookie"
+    ])
+    error_message = "Each bookie has a disk for ledgers and one for the journal."
+  }
+}
+
+run "may_take_the_approved_time" {
+  command = plan
+  variables {
+    expires_at = timeadd(timestamp(), "359m")
+  }
+  assert {
+    condition     = output.vcpus == 300
+    error_message = "Not the fleet of bk300."
+  }
+}
+
+run "refuses_more_than_the_approved_time" {
+  command = plan
+  variables {
+    expires_at = timeadd(timestamp(), "362m")
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_an_expiry_in_the_past" {
+  command = plan
+  variables {
+    expires_at = timeadd(timestamp(), "-1m")
+  }
+  expect_failures = [terraform_data.sizes]
 }
 
 # ---- Who can reach what ----
@@ -493,7 +408,21 @@ run "only_the_control_host_is_public" {
   assert {
     condition     = length(aws_vpc_security_group_ingress_rule.all) == length(local.rules)
     error_message = "Two rules have the same name."
+
   }
+  assert {
+    # The bridge listens on all addresses. Nobody else may reach it.
+    condition     = alltrue([for r in local.rules : r.to != "app" || r.ports[0] > 9500 || r.ports[1] < 9500])
+    error_message = "Port 9500 is open."
+  }
+}
+
+run "refuses_the_whole_internet" {
+  command = plan
+  variables {
+    operator_cidr = "0.0.0.0/0"
+  }
+  expect_failures = [var.operator_cidr]
 }
 
 # ---- Secrets ----
@@ -553,121 +482,64 @@ run "roles_get_the_limit" {
   }
 }
 
-# ---- Other sizes ----
+# ---- What does not fit: 201,000 users and 10,100 messages a second, and 2% in reserve ----
 
-run "sizes_can_be_changed" {
-  command = apply
+run "refuses_an_unknown_profile" {
+  command = plan
   variables {
-    app_servers     = 9
-    chat_shards     = 5
-    cassandra_nodes = 6
-    chat_workers    = 3
-    media_workers   = 0
+    profile = "bk400"
+  }
+  expect_failures = [var.profile]
+}
+
+run "refuses_servers_for_too_few_users" {
+  command = plan
+  variables {
+    caps = { server_users = 4661, worker_users = 20600, worker_sends = 1100, worker_calls = 210 }
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_workers_for_too_few_users" {
+  command = plan
+  variables {
+    caps = { server_users = 9000, worker_users = 20510, worker_sends = 1100, worker_calls = 210 }
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_workers_that_write_too_little" {
+  command = plan
+  variables {
+    caps = { server_users = 9000, worker_users = 20600, worker_sends = 1030, worker_calls = 210 }
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "bk200_needs_larger_servers" {
+  command = plan
+  variables {
+    profile = "bk200"
+    caps    = { server_users = 8917, worker_users = 20600, worker_sends = 1100, worker_calls = 210 }
+  }
+  expect_failures = [terraform_data.sizes]
+}
+
+run "refuses_five_threads" {
+  command = plan
+  variables {
+    chat_threads = 5
+  }
+  expect_failures = [var.chat_threads]
+}
+
+run "takes_the_smallest_caps" {
+  command = plan
+  variables {
+    caps = { server_users = 4662, worker_users = 20511, worker_sends = 1031, worker_calls = 210 }
   }
   assert {
-    condition     = output.bill["app/c7g.xlarge"] == 9 && output.bill["cassandra/r7g.xlarge"] == 6 && !contains(keys(output.bill), "media-worker/c7g.xlarge")
-    error_message = "The variables do not replace the profile: ${jsonencode(output.bill)}"
+    condition     = output.vcpus == 300
+    error_message = "Not the fleet of bk300."
   }
-  assert {
-    condition     = output.fleet.shards == ["s0", "s1", "s2", "s3", "s4"]
-    error_message = "Five shards were asked for."
-  }
-}
-
-run "refuses_more_than_200_vcpus" {
-  command = plan
-  variables {
-    profile      = "break250"
-    chat_workers = 20
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "journal_is_the_default" {
-  command = apply
-  assert {
-    condition     = output.fleet.storage_mode == "journal" && output.fleet.cassandra == { concurrent_writes = 128, request_threads = 256, heap_gb = 12 }
-    error_message = "Not the settings of the README: ${jsonencode([output.fleet.storage_mode, output.fleet.cassandra])}"
-  }
-}
-
-run "refuses_an_unknown_storage_mode" {
-  command = plan
-  variables {
-    storage_mode = "yesterday"
-  }
-  expect_failures = [var.storage_mode]
-}
-
-run "refuses_more_shards_than_servers" {
-  command = plan
-  variables {
-    chat_shards = 7
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_a_server_without_a_shard" {
-  command = plan
-  variables {
-    app_servers = 13
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_servers_that_do_not_fit_into_groups" {
-  command = plan
-  variables {
-    app_servers = 5
-    chat_shards = 5
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_two_cassandra_nodes" {
-  command = plan
-  variables {
-    cassandra_nodes = 2
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_more_cassandra_nodes_than_addresses" {
-  command = plan
-  variables {
-    cassandra_nodes = 21
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_an_unknown_generation" {
-  command = plan
-  variables {
-    generation = "9g"
-  }
-  expect_failures = [var.generation]
-}
-
-run "refuses_more_than_six_hours" {
-  command = plan
-  variables {
-    expires_at = timeadd(timestamp(), "361m")
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_an_expiry_in_the_past" {
-  command = plan
-  variables {
-    expires_at = timeadd(timestamp(), "-1m")
-  }
-  expect_failures = [terraform_data.sizes]
-}
-
-run "refuses_the_whole_internet" {
-  command = plan
-  variables {
-    operator_cidr = "0.0.0.0/0"
-  }
-  expect_failures = [var.operator_cidr]
 }

@@ -63,6 +63,14 @@ func (w *Worker) signUp(ctx context.Context, s Setup) error {
 		if err != nil {
 			return fmt.Errorf("account %d: %w", u, err)
 		}
+		// Real people have a name. Without one, the Notification service asks the User
+		// service again for nearly every push.
+		err = phone.Persist(ctx, func() error {
+			return backend.Do(ctx, sessions[i], http.MethodPatch, "/v1/me", map[string]any{"display_name": fmt.Sprintf("Test person %d", u)}, nil)
+		})
+		if err != nil {
+			return fmt.Errorf("name of account %d: %w", u, err)
+		}
 		if !s.Shape.Offline(users[i]) {
 			return nil
 		}

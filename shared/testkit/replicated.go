@@ -1,7 +1,6 @@
 package testkit
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -18,39 +17,6 @@ import (
 type Node struct {
 	Addr      string // host:port for clients
 	Container testcontainers.Container
-}
-
-// CassandraNodes starts a cluster that saves as in production: a node confirms a
-// write only when it is on its disk. Each node has all data if the keyspace asks
-// for as many copies as there are nodes. The data centre is datacenter1. Clients
-// outside reach a node only at its own Addr.
-func CassandraNodes(t testing.TB, count int) []Node {
-	t.Helper()
-	inside := newNetwork(t)
-	const command = `sed -i -e 's/^commitlog_sync: .*/commitlog_sync: batch/' -e 's/^commitlog_sync_period:/# &/' /etc/cassandra/cassandra.yaml
-		grep -qx 'commitlog_sync: batch' /etc/cassandra/cassandra.yaml
-		if [ -n "$MORE_SETTINGS" ]; then
-			awk -v keys="$(printf '%s\n' "$MORE_SETTINGS" | sed -n 's/^\([a-z_]*:\).*/\1/p' | tr '\n' ' ')" \
-				'BEGIN { split(keys, k, " "); for (i in k) drop[k[i]] = 1 } /^[^ #]/ { skip = ($1 in drop) } !skip' /etc/cassandra/cassandra.yaml > /tmp/settings
-			printf '\n%s\n' "$MORE_SETTINGS" >> /tmp/settings
-			cat /tmp/settings > /etc/cassandra/cassandra.yaml
-		fi
-		exec docker-entrypoint.sh cassandra -f`
-	nodes := make([]Node, count)
-	for i := range nodes {
-		name := fmt.Sprintf("cassandra-%d", i+1)
-		nodes[i].Container = run(t, cassandraImage, []string{"9042/tcp"},
-			network.WithNetwork([]string{name}, inside),
-			testcontainers.WithEntrypoint("bash", "-ec", command),
-			testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": cmp.Or(os.Getenv("TESTKIT_CASSANDRA_HEAP"), "512M"), "HEAP_NEWSIZE": "128M", "CASSANDRA_SEEDS": "cassandra-1",
-				"JVM_EXTRA_OPTS": "-Dcassandra.ring_delay_ms=5000 " + os.Getenv("TESTKIT_CASSANDRA_JVM"),
-				"MORE_SETTINGS":  os.Getenv("TESTKIT_CASSANDRA_YAML")}), // these settings instead of the same ones of cassandra.yaml
-			testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients").WithStartupTimeout(startWithin)),
-			onlyOn("TESTKIT_CASSANDRA_CPUS", i),
-		)
-		nodes[i].Addr = address(t, nodes[i].Container, "9042/tcp")
-	}
-	return nodes
 }
 
 // KafkaNodes starts brokers that keep three copies of their own topics if there
@@ -121,7 +87,7 @@ func onlyOn(variable string, i int) testcontainers.ContainerCustomizer {
 
 func newNetwork(t testing.TB) *testcontainers.DockerNetwork {
 	t.Helper()
-	n, err := network.New(t.Context())
+	n, err := network.New(t.Context(), network.WithLabels(labels()))
 	testcontainers.CleanupNetwork(t, n)
 	if err != nil {
 		t.Fatalf("make a network: %v", err)

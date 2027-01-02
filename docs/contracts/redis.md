@@ -56,7 +56,7 @@ After the write, the owner calls `WAIT <REDIS_WAIT_REPLICAS> 100`. In production
 
 - Direct chat from A to B: `HMGET acl:user:B _v _s A` and `HMGET acl:user:A _v _s B` in one pipeline.
 - Send to a group: `HMGET acl:group:G _v _send A`.
-- Copy to a group: `HGETALL acl:group:G`. Fields that begin with `_` are not members. With `CHAT_JOURNAL`, if `_v` is lower than the version that allowed the message, Chat calls `LoadGroupAcl` instead.
+- Copy to a group: `HGETALL acl:group:G`. Fields that begin with `_` are not members. If `_v` is lower than the version that allowed the message, Chat calls `LoadGroupAcl` instead.
 - `_v` missing means a miss: call the owner's `LoadUserAcl` or `LoadGroupAcl`. It fills the key and returns the data.
 - **Fail closed.** If neither Redis nor the owner answers, the caller answers "try again". It never guesses.
 

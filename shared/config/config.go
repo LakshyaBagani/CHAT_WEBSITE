@@ -48,6 +48,7 @@ type Common struct {
 	GRPCAddr     string     `env:"GRPC_ADDR" default:":9090"`
 	AdminAddr    string     `env:"ADMIN_ADDR" default:":9100"`
 	OTLPEndpoint string     `env:"OTEL_EXPORTER_OTLP_ENDPOINT" default:""` // empty: no export
+	Profiles     bool       `env:"ADMIN_PROFILES" default:"false"`         // see telemetry.Options
 }
 
 // Load fills the struct that dst points to from the environment.

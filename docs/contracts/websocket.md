@@ -167,7 +167,7 @@ Each entry has one of:
 | Key | Meaning for the app |
 |---|---|
 | `message` | A message, edit, delete or reaction. For `delete`, the server adds `target_sender_id`, `target_saved_at_ms` and `by_admin` |
-| `receipts` | List of `{ chat, from_user_id, kind: delivered or read, up_to, except }`. All of your messages in the chat up to that position, except those saved at the times in `except`: a list of `{ first_ms, last_ms }`, both included. The receipt says nothing about them. `except` is absent if it is empty, and is sent only with `CHAT_FIX_BLOCKED_TICKS` or `CHAT_FIX_EXPIRED_TICKS` |
+| `receipts` | List of `{ chat, from_user_id, kind: delivered or read, up_to, except }`. All of your messages in the chat up to that position, except those saved at the times in `except`: a list of `{ first_ms, last_ms }`, both included. The receipt says nothing about them. `except` is absent if it is empty |
 | `read_sync` | `{ chat, read }`: read on another of your devices. Remove its notifications |
 | `chat_deleted` | `{ chat, up_to_ms }`: delete your copy up to that time |
 | `group_event` | `{ group_id, version, actor_id, change }`, where `change` has one of `created`, `members_added`, `members_removed`, `role_changed`, `info_changed`, `policy_changed`. Load the group over HTTP if you do not have it |

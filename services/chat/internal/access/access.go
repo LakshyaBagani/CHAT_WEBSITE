@@ -195,32 +195,6 @@ func (c *Checker) loadGroup(ctx context.Context, group string) (GroupAcl, error)
 	return g, nil
 }
 
-// Stays implements actor.Memberships. For somebody who is still a member since before
-// all of these messages, Redis is enough. After a new join it knows only that one.
-func (c *Checker) Stays(ctx context.Context, group string, u userlog.UserID, lowest, highest int64) ([]userlog.Stay, error) {
-	user := u.String()
-	if lowest > 0 {
-		g, err := c.copies.Member(ctx, group, user)
-		joined := g.JoinedVersion[user]
-		if err == nil && g.Known && g.Version >= highest && g.Roles[user] != "" && joined > 0 && joined <= lowest {
-			return []userlog.Stay{{JoinedVersion: joined, JoinedMs: g.JoinedMs[user]}}, nil
-		}
-	}
-	var resp *groupv1.GetStaysResponse
-	err := c.groupGuard.Call(ctx, clients.Usual, func(ctx context.Context) (err error) {
-		resp, err = c.groups.GetStays(ctx, &groupv1.GetStaysRequest{GroupId: group, UserId: user})
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read when somebody was a member: %w", notFound(err))
-	}
-	stays := make([]userlog.Stay, len(resp.Stays))
-	for i, s := range resp.Stays {
-		stays[i] = userlog.Stay{JoinedVersion: s.JoinedVersion, JoinedMs: s.JoinedAtMs, LeftVersion: s.LeftVersion, LeftMs: s.LeftAtMs}
-	}
-	return stays, nil
-}
-
 func notFound(err error) error {
 	if status.Code(err) == codes.NotFound {
 		return ErrNotFound

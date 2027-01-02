@@ -3,12 +3,17 @@
 # metrics, login codes and logs.
 
 locals {
-  machines = ["app", "cassandra", "kafka", "media", "worker", "control"]
+  machines = ["app", "bookie", "kafka", "media", "worker", "control"]
 
   # The ports of the services on an app server: 80nn for HTTP, 90nn for gRPC and
   # 91nn for metrics. nn is the last part of the admin port that the service has
   # in the local setup (deploy/README.md), so User's admin port is 9106.
   rules = concat(
+    # first-look.sh makes a group call from the control host.
+    [
+      { to = "media", from = "control", protocol = "tcp", ports = [7881, 7881], why = "LiveKit: media over TCP, for the first look" },
+      { to = "media", from = "control", protocol = "udp", ports = [7882, 7892], why = "LiveKit: media, for the first look" },
+    ],
     [for m in local.machines : { to = m, from = "control", protocol = "tcp", ports = [7071, 7071], why = "load agent" } if m != "control"],
     [for m in local.machines : { to = m, from = "control", protocol = "tcp", ports = [22, 22], why = "SSH through the control host" } if m != "control"],
     [
@@ -20,10 +25,12 @@ locals {
       { to = "app", from = "app", protocol = "tcp", ports = [9004, 9004], why = "Connection, from other servers" },
       { to = "app", from = "media", protocol = "tcp", ports = [8011, 8011], why = "Call, for the messages of LiveKit" },
 
-      { to = "cassandra", from = "app", protocol = "tcp", ports = [9042, 9042], why = "queries" },
-      { to = "cassandra", from = "control", protocol = "tcp", ports = [9042, 9042], why = "keyspace and tables" },
-      { to = "cassandra", from = "control", protocol = "tcp", ports = [7072, 7072], why = "metrics" },
-      { to = "cassandra", from = "cassandra", protocol = "tcp", ports = [7000, 7000], why = "between the nodes" },
+      # Port 9500 of the bridge has no rule: only Chat on the same machine may use it.
+      { to = "bookie", from = "app", protocol = "tcp", ports = [3181, 3181], why = "entries, from the bridges" },
+      { to = "bookie", from = "bookie", protocol = "tcp", ports = [3181, 3181], why = "copies, when a bookie stays away" },
+      { to = "bookie", from = "control", protocol = "tcp", ports = [3181, 3181], why = "is it there?" },
+      { to = "bookie", from = "control", protocol = "tcp", ports = [8000, 8000], why = "metrics" },
+      { to = "kafka", from = "bookie", protocol = "tcp", ports = [2181, 2181], why = "ZooKeeper, which knows the bookies" },
 
       { to = "kafka", from = "app", protocol = "tcp", ports = [9092, 9092], why = "Kafka" },
       { to = "kafka", from = "app", protocol = "tcp", ports = [2181, 2181], why = "ZooKeeper" },

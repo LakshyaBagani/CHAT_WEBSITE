@@ -112,7 +112,7 @@ func TestRow4SeveralAlertsAreOneCase(t *testing.T) {
 // Row 5: members of clusters, and orders that go wrong.
 
 func TestRow5QuorumGate(t *testing.T) {
-	for _, service := range []string{"cassandra", "kafka", "zookeeper"} {
+	for _, service := range []string{"bookie", "kafka", "zookeeper"} {
 		host := service
 		if service == "zookeeper" {
 			host = "kafka"
@@ -148,31 +148,31 @@ func TestRow5QuorumGate(t *testing.T) {
 
 func TestRow5SecondMemberGoesAwayBeforeTheRestart(t *testing.T) {
 	w := newWorld(t)
-	w.end("cassandra-1", "cassandra")
+	w.end("bookie-1", "bookie")
 	w.until("diagnosis", 20, func(d Decision) bool { return d.Order != nil })
-	w.end("cassandra-2", "cassandra").itself = 100 * time.Second
+	w.end("bookie-2", "bookie").itself = 100 * time.Second
 	w.until("return of the second one", 20, func(d Decision) bool {
-		away := w.programs[Target{"cassandra-2", "cassandra"}].away
+		away := w.programs[Target{"bookie-2", "bookie"}].away
 		if away && d.Order != nil {
 			t.Errorf("a member was restarted while another one was away: %s", w.sent())
 		}
 		return !away
 	})
 	w.well()
-	if w.sent() != "diagnose cassandra@cassandra-1, restart cassandra@cassandra-1" {
+	if w.sent() != "diagnose bookie@bookie-1, restart bookie@bookie-1" {
 		t.Errorf("orders: %s", w.sent())
 	}
 }
 
 func TestRow5WhatOthersNeedComesFirst(t *testing.T) {
 	w := newWorld(t)
-	for _, x := range []Target{{"app-1", "gateway"}, {"app-1", "chat"}, {"cassandra-1", "cassandra"}, {"kafka-1", "zookeeper"}} {
+	for _, x := range []Target{{"app-1", "gateway"}, {"app-1", "chat"}, {"bookie-1", "bookie"}, {"kafka-1", "zookeeper"}} {
 		w.end(x.Host, x.Service)
 	}
 	w.takes = 5 * time.Second
 	w.until("case", 20, func(Decision) bool { return len(w.state.Cases) > 0 })
 	w.until("four restarts or the end", 60, func(d Decision) bool { return d.GiveUp != "" || len(w.state.Cases) == 0 })
-	want := []string{"zookeeper", "cassandra", "chat", "gateway"}
+	want := []string{"zookeeper", "bookie", "chat", "gateway"}
 	n := 0
 	for _, o := range w.orders {
 		if o.Document == Restart {
@@ -299,7 +299,7 @@ func TestRow5ControllerCrash(t *testing.T) {
 func TestRow6StopsAndStaysStopped(t *testing.T) {
 	incident := func(rule string, c search.Ceiling) func(*world) {
 		return func(w *world) {
-			w.extra = []monitor.Incident{{Rule: rule, Text: rule, Labels: prom.Labels{"host": "cassandra-1", "cluster": "cassandra"}, From: began.Add(w.now), Stop: true, Ceiling: c}}
+			w.extra = []monitor.Incident{{Rule: rule, Text: rule, Labels: prom.Labels{"host": "bookie-1", "cluster": "bookie"}, From: began.Add(w.now), Stop: true, Ceiling: c}}
 		}
 	}
 	stop := func(why string) func(*world) { return func(w *world) { w.stop = why } }
@@ -388,8 +388,8 @@ func TestRow7NextControllerPlaysTheJournal(t *testing.T) {
 // Row 8: the end of the 10 minutes is too near for another restart.
 func TestRow8NoTimeLeft(t *testing.T) {
 	w := newWorld(t)
-	w.end("cassandra-1", "cassandra")
-	w.end("cassandra-2", "cassandra").itself = 9 * time.Minute
+	w.end("bookie-1", "bookie")
+	w.end("bookie-2", "bookie").itself = 9 * time.Minute
 	w.givesUp("there is no time left")
 	if len(w.orders) != 0 {
 		t.Errorf("orders: %s", w.sent())
@@ -424,7 +424,11 @@ func TestClassify(t *testing.T) {
 	}{
 		{"app_cpu", true, search.Goal, prom.Labels{"host": "app-1", "cluster": "app"}, Overload, Target{"app-1", "gateway"}, false},
 		{"kafka_backlog", true, search.Goal, prom.Labels{"topic": "chat.copies"}, Overload, Target{}, false},
-		{"cassandra_disk", true, search.Safety, prom.Labels{"host": "cassandra-1", "cluster": "cassandra", "path": "/"}, Danger, Target{"cassandra-1", "cassandra"}, false},
+		{"bookkeeper_disk", true, search.Safety, prom.Labels{"host": "bookie-1", "cluster": "bookie", "path": "/"}, Danger, Target{"bookie-1", "bookie"}, false},
+		{"bookkeeper_disk", true, search.Safety, prom.Labels{"host": "bookie-1", "cluster": "bookie", "path": "/ledgers"}, Danger, Target{"bookie-1", "bookie"}, false},
+		{"silent", true, search.Down, prom.Labels{"host": "bookie-2", "cluster": "bookie"}, Member, Target{"bookie-2", "bookie"}, false},
+		{"silent", true, search.Down, prom.Labels{"service": "bookie", "instance": "bookie-3:8000"}, Member, Target{"local", "bookie-3"}, false},
+		{"restart", true, search.Down, prom.Labels{"host": "app-1", "cluster": "app", "role": "app", "service": "bridge"}, Stopped, Target{"app-1", "bridge"}, true},
 		{"two_masters", true, search.Safety, prom.Labels{"shard": "s1"}, Danger, Target{}, false},
 		{"no_master", true, search.Down, prom.Labels{"shard": "s1"}, Stopped, Target{"", "chat"}, false},
 		{"restart", true, search.Down, prom.Labels{"host": "app-1", "cluster": "app", "role": "app", "service": "chat"}, Stopped, Target{"app-1", "chat"}, true},
@@ -439,7 +443,7 @@ func TestClassify(t *testing.T) {
 		{"silent", true, search.Down, prom.Labels{"host": "app-1", "cluster": "app", "role": "app"}, Unreachable, Target{"app-1", ""}, false},
 		{"silent", true, search.Down, prom.Labels{"host": "worker-3", "cluster": "workers", "role": "worker"}, Unreachable, Target{"worker-3", ""}, false},
 		{"silent", true, search.Down, prom.Labels{"host": "docker", "cluster": "local"}, Unreachable, Target{"local", ""}, false},
-		{"silent", true, search.Down, prom.Labels{"host": "cassandra-2", "cluster": "cassandra"}, Member, Target{"cassandra-2", "cassandra"}, false},
+		{"silent", true, search.Down, prom.Labels{"host": "bookie-2", "cluster": "bookie"}, Member, Target{"bookie-2", "bookie"}, false},
 		{"silent", true, search.Down, prom.Labels{"host": "kafka-2", "cluster": "kafka"}, Member, Target{"kafka-2", "kafka"}, false},
 		{"silent_other", false, "", prom.Labels{"host": "kafka-2", "cluster": "kafka", "service": "zookeeper"}, Member, Target{"kafka-2", "zookeeper"}, false},
 		{"silent_other", false, "", prom.Labels{"host": "media-1", "cluster": "media", "service": "livekit"}, Stopped, Target{"media-1", "livekit"}, false},
@@ -484,7 +488,7 @@ func randomRuns(t *testing.T, from, runs uint64) {
 		w := newWorld(t)
 		w.quick, w.resumes = seed%10 != 0, seed%4 == 0
 		var targets []Target
-		for _, s := range []string{"cassandra", "kafka"} {
+		for _, s := range []string{"bookie", "kafka"} {
 			for i := range 3 {
 				targets = append(targets, Target{fmt.Sprintf("%s-%d", s, i+1), s})
 			}

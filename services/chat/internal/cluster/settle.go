@@ -80,7 +80,12 @@ func (r *Router) SettleHere(done []*chatv1.Settled) {
 
 // Close passes on the reports that wait, and waits for that. Settle must not be
 // called any more.
-func (r *Router) Close() { r.reports.close() }
+func (r *Router) Close() {
+	r.reports.close()
+	if r.gather != nil {
+		r.gather.stop()
+	}
+}
 
 // report makes one call to a server.
 func (r *Router) report(ctx context.Context, addr string, done []*chatv1.Settled) error {

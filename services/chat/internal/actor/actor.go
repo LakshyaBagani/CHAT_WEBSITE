@@ -101,7 +101,6 @@ type Actor struct {
 	checkAt  time.Time
 
 	journal journal          // only with Split.Journal
-	groups  groups           // only with Limits.Shared
 	ticket  *ackbatch.Ticket // only with Deps.Acks, see acks.go; nil: no ack waits
 }
 
@@ -220,7 +219,6 @@ func (a *Actor) nextWake() time.Time {
 		next = earliest(next, r.resendAt())
 	}
 	next = earliest(next, a.nextTask())
-	next = earliest(next, a.groups.next)
 	if next.IsZero() {
 		return time.Now().Add(a.registry.config.Idle)
 	}
@@ -438,11 +436,6 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		}
 		a.hintEpoch, a.hinted = a.epoch, true
 	}
-	if numbers := b.GroupNumbers(); len(numbers) > 0 {
-		if err := a.registry.deps.Plain.WritePlain(ctx, a.user, userlog.PlainWrite{Groups: numbers}); err != nil {
-			return false, err
-		}
-	}
 	m := a.registry.deps.Metrics
 	m.BatchRequests.Observe(float64(len(jobs)))
 	err = a.registry.deps.Log.Write(ctx, a.user, a.epoch, b)
@@ -468,7 +461,7 @@ func (a *Actor) attempt(jobs []*job, flushing, marking bool) (again bool, err er
 		return true, a.afterConflict(ctx, b)
 	default:
 		// It may still happen. The next load finishes or cancels it, unless
-		// Cassandra has not even begun with it. Then only another batch keeps it
+		// the store has not even begun with it. Then only another batch keeps it
 		// out, or collides with it. Without plain writes there nearly always is one.
 		// With the journal, the next claim sets seqs aside, and that keeps it out.
 		m.BatchResults.WithLabelValues("unknown").Inc()
@@ -517,7 +510,6 @@ type plainSave struct {
 	batch   *userlog.Batch // what is new; nil: nothing, or a batch has taken it along
 	answers []reply        // for jobs, once it is settled
 	asks    bool           // ZooKeeper is asked after the write
-	hints   int64          // the number of the hint that comes first, or 0
 }
 
 func (s *plainSave) over() <-chan error {
@@ -626,7 +618,8 @@ var (
 
 // confirm returns nil if, at some moment after the call, nobody had replaced this
 // server as the master with the number epoch. Its errors are errReplaced and
-// errNotConfirmed. It asks ZooKeeper, so it runs in a helper.
+// errNotConfirmed. It asks ZooKeeper, or the store if that can prove it, so it runs
+// in a helper.
 func (a *Actor) confirm(ctx context.Context, epoch int64) error {
 	limit := helperLimit
 	if a.split().Journal {
@@ -634,8 +627,14 @@ func (a *Actor) confirm(ctx context.Context, epoch int64) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	if err := a.registry.term.Confirm(ctx, epoch); err != nil {
-		if a.split().Journal && !errors.Is(err, shardroute.ErrReplaced) {
+	ask := a.registry.term.Confirm
+	if a.registry.deps.Proves {
+		ask = func(ctx context.Context, epoch int64) error {
+			return a.registry.deps.Plain.WritePlain(ctx, a.user, userlog.PlainWrite{Owner: epoch})
+		}
+	}
+	if err := ask(ctx, epoch); err != nil {
+		if a.split().Journal && !errors.Is(err, shardroute.ErrReplaced) && !errors.Is(err, ErrNewerMaster) {
 			return fmt.Errorf("%w: %w", errNotConfirmed, err)
 		}
 		return fmt.Errorf("%w: %w", errReplaced, err)
@@ -708,15 +707,6 @@ var errRead = errors.New("cannot read the log")
 func (a *Actor) plan(ctx context.Context, op Op, b *userlog.Batch) (any, error) {
 	for {
 		answer, err := op.plan(a, b)
-		var inGroup *userlog.NeedGroupError
-		if errors.As(err, &inGroup) {
-			found, err := a.findInGroup(ctx, inGroup)
-			if err != nil {
-				return nil, errors.Join(errRead, err)
-			}
-			a.state.RememberGroupMessage(inGroup.ID, found)
-			continue
-		}
 		var need *userlog.NeedError
 		if !errors.As(err, &need) {
 			return answer, err
@@ -813,12 +803,6 @@ func (a *Actor) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dirty := false
-	if limits.Shared {
-		if dirty, err = a.registry.deps.Groups.Hints.HasHint(ctx, a.user); err != nil {
-			return err
-		}
-	}
 	now, cache := time.Now(), a.registry.deps.Metrics.Cache
 	if copied != nil {
 		copied.Static = st
@@ -840,16 +824,12 @@ func (a *Actor) load(ctx context.Context) error {
 	} else if a.keepsSeqs(epoch) {
 		a.state.Resume(a.numbers.last)
 	}
-	if dirty { // a message of a group was taken perhaps, and is in no number
-		a.state.OpenGroups()
-		a.hinted = true
-	}
 	a.numbers = numbers{}
 	a.loadedTo = max(a.loadedTo, a.state.KnownTo())
 	if limits.Split.Read && !limits.Split.Journal {
 		a.state.AddPlain(plain, now)
 		for device, seq := range a.state.Confirmed() {
-			a.confirmed(device, seq, "")
+			a.confirmed(device, seq)
 		}
 	}
 	a.reconcileAcks()
@@ -928,7 +908,7 @@ func (a *Actor) afterConflict(ctx context.Context, b *userlog.Batch) error {
 		a.forget() // a late write of an earlier master, or of this one
 		return nil
 	}
-	// The log is as we know it, so an id exists already. Cassandra names only
+	// The log is as we know it, so an id exists already. A store names only
 	// one of them.
 	for _, id := range b.NewIDs() {
 		key := userlog.RowKey{Kind: userlog.KindID, Sort: id}
@@ -974,7 +954,7 @@ func (a *Actor) quiet() bool {
 		return false
 	}
 	if a.split().Journal { // saveFacts comes last
-		return len(a.journal.queue) == 0 && a.journal.round == nil && !a.journal.ticking && a.groups.quiet()
+		return len(a.journal.queue) == 0 && a.journal.round == nil && !a.journal.ticking
 	}
 	return a.markAt.IsZero()
 }
@@ -1058,9 +1038,6 @@ func (a *Actor) end() {
 	}
 	a.failAll(a.own, ErrUnavailable)
 	a.failAll(a.journal.round, ErrUnavailable)
-	for _, jobs := range a.groups.opening {
-		a.failAll(jobs, ErrUnavailable)
-	}
 	a.failQueue()
 	a.registry.resize(-a.bytes)
 	close(a.stopped) // helpers that want to report a result give up

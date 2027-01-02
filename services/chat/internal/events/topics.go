@@ -104,17 +104,6 @@ func (c *copies) copy(ctx context.Context, t *chatv1.CopyTask) error {
 	group, sender := t.GetGroup().GetGroupId(), t.Message.SenderId
 	item := &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}
 	later := func(users []string) error { return c.later(ctx, t, users) }
-	if group != "" && c.fanout.groups != nil {
-		place, err := c.fanout.toGroupSurely(ctx, t)
-		switch {
-		case err != nil:
-			return err
-		case c.fanout.shared && place == nil:
-			return nil // it has expired
-		case c.fanout.shared:
-			item = sharedItem(t, place)
-		}
-	}
 	left, err := c.fanout.giveInOrder(ctx, item, c.limit, func(ctx context.Context) ([]string, error) {
 		if group == "" {
 			return []string{sender}, nil // for the sender's other devices

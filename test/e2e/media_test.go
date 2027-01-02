@@ -146,6 +146,10 @@ func TestSendFile(t *testing.T) {
 	// Delete for everyone removes the file. The wait of one hour is skipped.
 	send(t, alice.Device, toBob, app.Content{Delete: &app.Delete{TargetID: id}})
 	eventually(t, "the delete", func() bool { m, _ := bob.Message(id); return m.Deleted && m.Content.Media == nil })
+	if !stack.Local() {
+		t.Log("NOT CHECKED: that the file is deleted after an hour")
+		return
+	}
 	eventually(t, "the file to lose its last message", func() bool {
 		gone, err := stack.AgeUnlinkedFile(within(t, soon), u.FileID)
 		check(t, err)

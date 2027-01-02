@@ -8,7 +8,6 @@ import (
 	"time"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
-	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/actor"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/events"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
@@ -184,7 +183,10 @@ func (w *world) applied(u userlog.UserID, b *userlog.Batch) {
 
 // pointsOfJournal is pointsOfPlain with the journal: one write can have everything.
 func pointsOfJournal(w userlog.PlainWrite) (names []string) {
-	has := map[string]bool{pointPlain: true, pointCursor: len(w.Confirmed)+len(w.Groups) > 0, "ack": len(w.Confirmed) > 0, pointIDs: len(w.IDs) > 0,
+	if w.Empty() {
+		return []string{pointProof}
+	}
+	has := map[string]bool{pointPlain: true, pointCursor: len(w.Confirmed) > 0, "ack": len(w.Confirmed) > 0, pointIDs: len(w.IDs) > 0,
 		pointDelete: len(w.Burnt) > 0 || w.DeleteEntriesTo > 0 || w.DeleteTasksTo != "" || w.DeleteMessagesTo > 0 || w.DeleteLogTasksTo != ""}
 	for _, e := range w.Entries {
 		if e.GetMessage() != nil {
@@ -210,7 +212,7 @@ func pointsOfJournal(w userlog.PlainWrite) (names []string) {
 func (w *world) scatters() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.faults == nil || !w.setting.Journal {
+	if w.faults == nil || !w.setting.Journal || w.setting.bk { // an entry of a ledger is whole or not there
 		return false
 	}
 	if w.faults.next["plain"] != "" {
@@ -221,12 +223,12 @@ func (w *world) scatters() bool {
 }
 
 // scatter saves a plain write on one replica, without an answer. A read of a table
-// finds its part there or not, until Cassandra repairs the others. So the parts
+// finds its part there or not, until the other replicas have it. So the parts
 // become visible one after the other.
 func (w *world) scatter(u userlog.UserID, p userlog.PlainWrite) error {
 	w.set(func() {
-		w.n["cassandra has it on one replica"]++
-		w.noted(event{what: "cassandra", fault: "has a plain write on one replica only", user: u.String()})
+		w.n["store has it on one replica"]++
+		w.noted(event{what: "store", fault: "has a plain write on one replica only", user: u.String()})
 	})
 	for _, part := range []userlog.PlainWrite{
 		{DeleteMessagesTo: p.DeleteMessagesTo, DeleteLogTasksTo: p.DeleteLogTasksTo},
@@ -235,7 +237,6 @@ func (w *world) scatter(u userlog.UserID, p userlog.PlainWrite) error {
 		{Tasks: p.Tasks, DeleteTasksTo: p.DeleteTasksTo},
 		{Finished: p.Finished},
 		{Confirmed: p.Confirmed},
-		{Groups: p.Groups},
 	} {
 		if !part.Empty() {
 			w.calls.Go(func() {
@@ -256,7 +257,7 @@ func (w *world) amidLoad(string) {
 	w.mu.Lock()
 	stops := w.faults != nil && !w.faults.healed && w.rnd.IntN(4) == 0
 	if stops {
-		w.n["cassandra load stopped between its reads"]++
+		w.n["store load stopped between its reads"]++
 	}
 	w.mu.Unlock()
 	if stops {
@@ -349,13 +350,13 @@ func (f *faults) slowed(where string, by time.Duration) {
 func (w *world) checkJournal(users []userlog.UserID) {
 	w.t.Helper()
 	for _, u := range users {
-		rows := w.store.Plain(u)
+		rows := w.look.Plain(u)
 		for key, t := range rows.Tasks {
 			// After a takeover, the row of a finished tick above the highest entry stays
 			// until the next entry: only that one shows that the row is not needed.
 			seq := must(strconv.ParseInt(key[:16], 16, 64))
 			if t.GetReceipts() == nil || seq > rows.Finished[userlog.WorkReceipts] || seq <= w.highest(u) {
-				w.t.Errorf("task %s is left in plain_tasks of %s, finished up to %v", key, u, rows.Finished)
+				w.t.Errorf("task %s is left in the plain tasks of %s, finished up to %v", key, u, rows.Finished)
 			} else {
 				w.add("finished ticks left", 1)
 			}
@@ -367,20 +368,17 @@ func (w *world) checkJournal(users []userlog.UserID) {
 		if told := rows.Finished[userlog.WorkDelivered]; told < highest {
 			w.t.Errorf("the devices of %s have everything up to %d, and the ticks are told up to %d", u, highest, told)
 		}
-		w.checkProgress(u)
 		w.mu.Lock()
 		var ids []string
 		for _, d := range w.devices {
 			if d.user == u.String() {
-				for id, m := range d.got {
-					if !w.setting.shared || m.Chat.GetKind() != commonv1.ChatKind_CHAT_KIND_GROUP || m.SenderId == d.user {
-						ids = append(ids, id)
-					}
+				for id := range d.got {
+					ids = append(ids, id)
 				}
 			}
 		}
 		w.mu.Unlock()
-		if unknown := slices.DeleteFunc(ids, func(id string) bool { return w.store.Knows(u, id) }); len(unknown) > 0 {
+		if unknown := slices.DeleteFunc(ids, func(id string) bool { return w.look.Knows(u, id) }); len(unknown) > 0 {
 			w.t.Errorf("%s has %d messages whose ids are not saved: a repeat would come twice", u, len(unknown))
 			w.set(func() { w.suspect(u.String() + " " + unknown[0]) })
 		}

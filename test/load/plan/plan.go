@@ -74,6 +74,11 @@ const (
 	Connections Phase = "connections" // only the connected users grow
 	Combined    Phase = "combined"    // everything grows together, as far as each limit allows
 	Recovery    Phase = "recovery"    // back to the first two users
+
+	// Only a search with a fixed crowd has these. They come after Throughput.
+	Confirmed Phase = "confirm" // the highest healthy rate for longer
+	Bursts    Phase = "bursts"  // sudden messages from the reference load
+	Faults    Phase = "faults"  // things that are broken on purpose
 )
 
 // Stage goes from the level before it to its own, and then holds it.
@@ -93,6 +98,14 @@ type Stage struct {
 	Chained bool `json:"chained,omitempty"`
 	// Descent stages are used to end the run, also after a failed check.
 	Descent bool `json:"descent,omitempty"`
+
+	// Fault is the program of the backend of which one is started again in this
+	// stage, on purpose.
+	Fault string `json:"fault,omitempty"`
+
+	// Fine is by how much a search grows the messages near the limit. Only its
+	// reference has it.
+	Fine float64 `json:"fine,omitempty"`
 
 	Phase Phase `json:"phase,omitempty"`
 	// Row is the number of the stage in the table of the agreed plan. Zero: the

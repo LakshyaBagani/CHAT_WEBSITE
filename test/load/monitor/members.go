@@ -14,7 +14,7 @@ type Members struct {
 
 const (
 	// serversExpr has one value for each server: 1 if it answers.
-	serversExpr = `up{job="services"} or label_replace(up{job=~"gateway|cassandra|kafka|zookeeper|livekit|coturn"}, "service", "$1", "job", "(.+)")` +
+	serversExpr = `up{job="services"} or label_replace(up{job=~"gateway|bookie|kafka|zookeeper|livekit|coturn"}, "service", "$1", "job", "(.+)")` +
 		` or label_replace(redis_up, "service", "redis", "", "") or label_replace(postgres_up, "service", "postgres", "", "")`
 	// containersExpr is 1 for a container that runs and that its own check does not
 	// call ill or not ready. A program can answer and still not be ready.
@@ -23,7 +23,7 @@ const (
 
 // clusters are the programs that only their containers show on a laptop, where
 // Prometheus does not ask them.
-var clusters = map[string]bool{"cassandra": true, "kafka": true, "zookeeper": true}
+var clusters = map[string]bool{"bookie": true, "kafka": true, "zookeeper": true}
 
 // members counts the servers that answer. It is nil if nothing is known.
 func members(servers, containers []prom.Series) map[string]Members {
@@ -79,9 +79,11 @@ func Program(l prom.Labels) (host, service string) {
 		return host, service
 	}
 	switch l["cluster"] {
-	case "cassandra", "kafka":
+	case "bookie", "kafka":
 		service = l["cluster"]
-	case "app":
+	case "connection", "chat": // where they have machines of their own
+		service = l["cluster"]
+	case "app", "shared":
 		service = "gateway"
 	}
 	return host, service

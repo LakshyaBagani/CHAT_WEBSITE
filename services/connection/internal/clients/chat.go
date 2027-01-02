@@ -13,6 +13,7 @@ import (
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/connection/internal/connection"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
@@ -24,24 +25,52 @@ type Chat struct {
 	masters    connection.Masters
 	opts       []grpc.DialOption
 	setBreaker func(dependency string, open bool)
-	closing    sync.WaitGroup // goroutines that close connections to old masters
+	lanes      func(*grpc.ClientConn) *lane.Client // nil: each call has its own stream
+	closing    sync.WaitGroup                      // goroutines that close connections to old masters
 
 	mu     sync.Mutex
 	shards map[shardroute.ShardID]*shard
 }
 
 // shard is the client of the present master of one shard. A new master starts
-// with a new breaker.
+// with new breakers.
 type shard struct {
-	addr  string
-	conn  *grpc.ClientConn
-	guard *guard
-	calls sync.WaitGroup // in progress
+	addr    string
+	conn    *grpc.ClientConn
+	lane    *lane.Client   // nil: none
+	guard   *guard         // of all calls but Send
+	sending *guard         // of Send
+	calls   sync.WaitGroup // in progress
 }
 
 // NewChat makes the client. Call Close when nobody uses it any more.
 func NewChat(m connection.Masters, setBreaker func(string, bool), opts ...grpc.DialOption) *Chat {
 	return &Chat{masters: m, opts: opts, setBreaker: setBreaker, shards: map[shardroute.ShardID]*shard{}}
+}
+
+// Manners say how the calls to Chat travel in a lane. An ack is one way: when it is
+// lost, Chat sends the entries again and the app confirms them again. Messages and
+// what else the app waits for are urgent.
+func Manners(ackWait time.Duration) map[string]lane.Manners {
+	return map[string]lane.Manners{chatv1.ChatService_AckLog_FullMethodName: {Wait: ackWait, OneWay: true}}
+}
+
+// UseLanes makes the calls to one master travel together, see package lane. Call it
+// before the first call.
+func (c *Chat) UseLanes(open func(*grpc.ClientConn) *lane.Client) { c.lanes = open }
+
+func (s *shard) api() chatv1.ChatServiceClient {
+	if s.lane != nil {
+		return chatv1.NewChatServiceClient(s.lane)
+	}
+	return chatv1.NewChatServiceClient(s.conn)
+}
+
+func (s *shard) close() {
+	if s.lane != nil {
+		s.lane.Close()
+	}
+	_ = s.conn.Close() // it only reports that it was closed before
 }
 
 // Close closes all connections to Chat.
@@ -50,7 +79,7 @@ func (c *Chat) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, s := range c.shards {
-		_ = s.conn.Close() // it only reports that it was closed before
+		s.close()
 		delete(c.shards, id)
 	}
 }
@@ -70,20 +99,26 @@ func (c *Chat) shard(m shardroute.Master) (*shard, error) {
 	}
 	name := "chat-" + string(m.Shard)
 	fresh := &shard{addr: m.Addr, conn: conn}
-	fresh.guard = newGuard(name, func(open bool) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.shards[m.Shard] == fresh { // not a master from before
-			c.setBreaker(name, open)
-		}
-	})
+	if c.lanes != nil {
+		fresh.lane = c.lanes(conn)
+	}
+	guarded := func(name string) *guard {
+		c.setBreaker(name, false)
+		return newGuard(name, chatBreakFor, func(open bool) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.shards[m.Shard] == fresh { // not a master from before
+				c.setBreaker(name, open)
+			}
+		})
+	}
+	fresh.guard, fresh.sending = guarded(name), guarded(name+"-send")
 	fresh.calls.Add(1)
 	c.shards[m.Shard] = fresh
-	c.setBreaker(name, false)
 	if old != nil {
 		c.closing.Go(func() {
 			old.calls.Wait()
-			_ = old.conn.Close()
+			old.close()
 		})
 	}
 	return fresh, nil
@@ -109,8 +144,17 @@ func (c *Chat) onMaster(ctx context.Context, owner string, l limits, call func(c
 			return status.Error(codes.Unavailable, err.Error())
 		}
 		defer s.calls.Done()
-		return s.guard.try(ctx, l.try, func(ctx context.Context) error {
-			return call(ctx, chatv1.NewChatServiceClient(s.conn))
+		if l.unheard {
+			ctx, cancel := context.WithTimeout(ctx, l.try)
+			defer cancel()
+			return call(ctx, s.api())
+		}
+		g := s.guard
+		if l.sending {
+			g = s.sending
+		}
+		return g.try(ctx, l.try, func(ctx context.Context) error {
+			return call(ctx, s.api())
 		})
 	})
 }
@@ -144,7 +188,9 @@ func (c *Chat) DeleteChat(ctx context.Context, r *chatv1.DeleteChatRequest) erro
 
 // AckLog is tried once: Chat sends unconfirmed entries again.
 func (c *Chat) AckLog(ctx context.Context, r *chatv1.AckLogRequest) error {
-	return c.onMaster(ctx, r.GetUserId(), once, func(ctx context.Context, chat chatv1.ChatServiceClient) error {
+	limits := once
+	limits.unheard = c.lanes != nil // see Manners
+	return c.onMaster(ctx, r.GetUserId(), limits, func(ctx context.Context, chat chatv1.ChatServiceClient) error {
 		_, err := chat.AckLog(ctx, r)
 		return err
 	})

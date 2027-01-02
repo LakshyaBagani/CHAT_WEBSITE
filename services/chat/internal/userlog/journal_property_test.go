@@ -201,7 +201,7 @@ func (w *world) claim(epoch int64) userlog.Claimed {
 }
 
 // read returns the replica that answers a read. What a read finds on the first one
-// only, Cassandra copies to the other one before it answers. So whoever reads the same
+// only, the store copies to the other one before it answers. So whoever reads the same
 // again finds it too. part returns what the read has looked at.
 func (w *world) read(part func(userlog.PlainWrite) userlog.PlainWrite) *storetest.Memory {
 	if w.rnd.IntN(2) == 1 {

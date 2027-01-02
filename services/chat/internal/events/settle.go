@@ -24,28 +24,12 @@ type Settler interface {
 // left. After an error nobody knows. patience is as in once.
 func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, patience time.Duration) (left []string, err error) {
 	users := []string{t.Message.SenderId} // a direct chat: for the sender's other devices
-	item, ready := &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}, true
 	if group := t.GetGroup(); group.GetGroupId() != "" {
 		acl, err := m.AllMembers(ctx, group.GroupId, group.Version)
 		if err != nil && !errors.Is(err, access.ErrNotFound) { // a deleted group has no members
 			return nil, err
 		}
 		users = acl.Receivers(t.Message.SenderId, group.Version, t.Message.SavedAtMs)
-		if f.groups != nil && err == nil {
-			var place *chatv1.LogPlace
-			if place, ready, err = f.toGroup(ctx, t); err != nil {
-				return nil, err
-			}
-			if f.shared && ready {
-				if place == nil {
-					return nil, nil // it has expired
-				}
-				item = sharedItem(t, place)
-			}
-			if f.shared { // his log counts the messages of the group too
-				users = append(users, t.Message.SenderId)
-			}
-		}
 	}
 	if len(t.OnlyUserIds) > 0 {
 		only := make(map[string]bool, len(t.OnlyUserIds))
@@ -54,11 +38,7 @@ func (f *fanout) tryCopy(ctx context.Context, m Members, t *chatv1.CopyTask, pat
 		}
 		users = slices.DeleteFunc(users, func(u string) bool { return !only[u] })
 	}
-	if !ready { // the group does not have the one before it yet, so nobody gets this one
-		slices.Sort(users)
-		return users, nil
-	}
-	return f.try(ctx, item, users, patience)
+	return f.try(ctx, &chatv1.AppendItem{Entry: copyEntry(t), AfterMessageId: t.AfterMessageId}, users, patience)
 }
 
 // tryTicks gives ticks for one user once, as one entry.

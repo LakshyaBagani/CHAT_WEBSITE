@@ -43,13 +43,17 @@ type Deps struct {
 	Tasks   TaskSender
 	Users   DeviceLister
 	Slaves  Publisher
-	Groups  *SharedGroups // used only with Limits.Shared
 	Metrics *metrics.Metrics
 	Logger  *slog.Logger
 	// Acks decides for all shards of this server together when acks are saved, and
 	// needs Metrics.Acks. It works only with Split.Journal. nil: each actor waits
 	// for its own FlushDelay.
 	Acks *ackbatch.Scheduler
+	// Proves says that Plain takes a write only from the newest master, and that the
+	// next one reads all that was saved before it took over. Then a plain write that
+	// was saved shows that this server was still the master, and nobody has to ask
+	// ZooKeeper. BookKeeper does that: a new master first closes the ledgers.
+	Proves bool
 }
 
 // Budget limits the memory of all cached logs of one server, in all shards.

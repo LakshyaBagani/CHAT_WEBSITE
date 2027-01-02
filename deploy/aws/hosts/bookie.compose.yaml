@@ -1,0 +1,23 @@
+# One bookie of BookKeeper, which keeps the messages. Every entry has a copy on 3
+# bookies, and 2 of them must have it on their disk before anybody is told so. It starts
+# like a local one (deploy/bookkeeper/run.sh); only the memory is larger.
+name: load-test
+
+services:
+  bookie:
+    container_name: bookie
+    image: load-test/bookkeeper:${SERVICES_TAG:?}
+    network_mode: host
+    # A bookie that was away for longer than its ZooKeeper session ends itself with
+    # code 0, so it must always be started again.
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
+    # No mem_limit on purpose: files in the page cache count against it. With too
+    # little of it, old messages come back very slowly.
+    command: [bookie]
+    environment: { HEAP: 1g, DIRECT: 1g }
+    volumes:
+      - /opt/load-test/rendered/bookie.conf:/conf/bookie.conf:ro
+      - /journal:/journal # a disk of its own: every write waits for it
+      - /ledgers:/ledgers

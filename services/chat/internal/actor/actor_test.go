@@ -51,11 +51,6 @@ type world struct {
 	memory  int64                                        // for all actors of a master; 0: enough
 	newest  int64                                        // the number that a master took last
 	confirm func(ctx context.Context, epoch int64) error // instead of ZooKeeper's answer
-	stays   func() ([]userlog.Stay, error)               // of the owner, in any group
-}
-
-func (w *world) Stays(context.Context, string, userlog.UserID, int64, int64) ([]userlog.Stay, error) {
-	return w.stays()
 }
 
 func (w *world) Push(_ context.Context, to actor.Route, _ userlog.DeviceID, entries []*chatv1.LogEntry) (actor.PushOutcome, error) {
@@ -230,7 +225,6 @@ func (w *world) serve(term actor.Mastership) *actor.Registry {
 	r := actor.NewRegistry(w.config, actor.Deps{
 		Log: w.store, Plain: w.store, Hints: w.store, Devices: w, Routes: w, Tasks: w, Users: w, Slaves: w, Metrics: m,
 		Logger: slog.New(slog.NewJSONHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Groups: &actor.SharedGroups{Rows: storetest.Groups{Memory: w.store}, Stays: w, Hints: w.store},
 	}, term, actor.NewBudget(cmp.Or(w.memory, 64<<20), m))
 	w.set(func() { w.masters = append(w.masters, r) })
 	return r
@@ -399,6 +393,77 @@ func TestDelivery(t *testing.T) {
 		time.Sleep(time.Minute)
 		if got := w.received("c1"); len(got) != 4 {
 			t.Errorf("sent again after the ack: %v", got)
+		}
+	})
+}
+
+// In a lane nobody hears that an ack was lost. A later ack also confirms what the lost
+// one did, so under load nothing is sent twice. If the lost one was the last, its entries
+// come once more after 30 seconds, with their old numbers, by which the app knows them.
+func TestLostAcksUnderLoad(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		w.connect("c1")
+		w.attach("c1")
+		s := newSender()
+		newest := func() int64 {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.got["c1"][len(w.got["c1"])-1].Seq
+		}
+		const messages = 300 // in 75 seconds
+		for i := range messages {
+			w.send(s)
+			synctest.Wait()
+			if i%5 == 0 { // the others are lost
+				w.must(actor.Ack{Device: w.phone, Seq: newest()})
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		count := func() (all, seen int) { // seen: what the app shows
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			byID, saved := map[string]int64{}, int64(0)
+			for _, e := range w.got["c1"] {
+				if old, twice := byID[e.EntryId]; twice && old != e.Seq {
+					t.Errorf("entry %s has the numbers %d and %d", e.EntryId, old, e.Seq)
+				}
+				byID[e.EntryId] = e.Seq
+				if e.Seq > saved {
+					saved, seen = e.Seq, seen+1
+				}
+			}
+			return len(w.got["c1"]), seen
+		}
+		if all, seen := count(); all != messages || seen != messages {
+			t.Errorf("under load: %d entries sent, %d shown, want %d of both", all, seen, messages)
+		}
+		time.Sleep(31 * time.Second) // only the last four are open
+		synctest.Wait()
+		if all, seen := count(); all != messages+4 || seen != messages {
+			t.Errorf("after the repeat: %d entries sent, %d shown, want %d and %d", all, seen, messages+4, messages)
+		}
+		w.must(actor.Ack{Device: w.phone, Seq: newest()})
+		time.Sleep(5 * time.Minute)
+		if all, _ := count(); all != messages+4 {
+			t.Errorf("%d entries sent after the last ack, want no more", all-messages-4)
+		}
+	})
+}
+
+// A device whose acks are all lost gets the same entries every 30 seconds, and no more
+// than fit into the window.
+func TestNoAckEverArrives(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		w.connect("c1")
+		w.attach("c1")
+		s := newSender()
+		for range 10 {
+			w.send(s)
+		}
+		time.Sleep(4*time.Minute + 15*time.Second)
+		synctest.Wait()
+		if n := len(w.received("c1")); n != 90 { // at once, and 8 times more
+			t.Errorf("%d entries sent, want 90", n)
 		}
 	})
 }

@@ -45,7 +45,7 @@ func folders(t *testing.T) (run, watched string) {
 		{Name: "users_100", Level: level(100, 10), From: 0, To: 30, Verdict: control.Met},
 		{Name: "users_200", Index: 1, Level: level(200, 20), From: 30, To: 60, Verdict: control.Missed, Why: "single tick p99 is 900 ms, want at most 250"},
 	}
-	write(t, run, control.ManifestFile, control.Manifest{RunID: "r1", Profile: "small", StorageMode: "journal", Start: start})
+	write(t, run, control.ManifestFile, control.Manifest{RunID: "r1", Profile: "small", KeepHistory: true, Start: start})
 	write(t, run, control.ResultFile, control.Result{
 		RunID: "r1", Verdict: audit.Fail, Why: []string{"users_200: single tick"}, Best: &stages[0], Stages: stages, Seconds: 60,
 		Audit: &audit.Report{Verdict: audit.Pass, Planned: 900, Expected: 1000, Arrived: 1000, Stages: map[int]*audit.Stage{0: {Planned: 300}, 1: {Planned: 600, Missing: 7}}},
@@ -97,11 +97,11 @@ func folders(t *testing.T) (run, watched string) {
 		Silent: map[string]time.Time{"app-2": start.Add(20 * time.Second), "app-3": {}}, Broken: 3,
 	})
 	write(t, watched, monitor.ReadingsFile, monitor.Reading{Time: start.Add(40 * time.Second), Values: map[string]map[string]monitor.Value{
-		"cassandra_requests": {`{scope="CASWrite"}`: 22, `{scope="Write"}`: 60, `{scope="Read"}`: 5},
-		"kafka_oldest":       {`{topic="chat.fanout"}`: 1.5},
-		"host_cpu":           {`{cluster="app",host="app-1"}`: 0.4, `{cluster="app",host="app-2"}`: 0.6, `{cluster="cassandra",host="cassandra-1"}`: 0.3},
-		"host_memory":        {`{cluster="app",host="app-1"}`: 0.5},
-		"host_network_in":    {`{cluster="app",host="app-1"}`: 2e6},
+		"store_work":      {`{kind="entries"}`: 22, `{kind="changes"}`: 60, `{kind="bytes"}`: 24000},
+		"kafka_oldest":    {`{topic="chat.fanout"}`: 1.5},
+		"host_cpu":        {`{cluster="app",host="app-1"}`: 0.4, `{cluster="app",host="app-2"}`: 0.6, `{cluster="bookie",host="bookie-1"}`: 0.3},
+		"host_memory":     {`{cluster="app",host="app-1"}`: 0.5},
+		"host_network_in": {`{cluster="app",host="app-1"}`: 2e6},
 	}})
 	return run, watched
 }
@@ -121,9 +121,9 @@ func TestReport(t *testing.T) {
 	}
 	text := r.Markdown()
 	for _, want := range []string{
-		"# Load test r1: FAIL", "Storage mode of Chat: `journal`.", "100 users online and 10 messages/s (`users_100`)", "| users_200 | missed | 200 | 20 | 60 |", "- `users_200`: single tick p99 is 900 ms",
+		"# Load test r1: FAIL", "The messages were in BookKeeper. They stay for 30 days: true.", "100 users online and 10 messages/s (`users_100`)", "| users_200 | missed | 200 | 20 | 60 |", "- `users_200`: single tick p99 is 900 ms",
 		"| **Missing copies** | 0 |", "- after 35s, until the end: a machine is busy (worst value 0.97)", `| chat | error | 7 | 40s | 1 | append \| failed |`, "100 lines were collected from 1 programs, 7 of them are errors",
-		"| users_200 | 20 | 20 | – / – / – | – / – / – | 3", " | 7 | 0 | 0 |", "| users_200 | 1.10 | 3.00 | 0.25 | 1.5 s | 60%, 50%, –, 2/– | 30%, –, –, –/– |",
+		"| users_200 | 20 | 20 | – / – / – | – / – / – | 3", " | 7 | 0 | 0 |", "| users_200 | 1.10 | 3.00 | 1200 | 1.5 s | 60%, 50%, –, 2/– | 30%, –, –, –/– |",
 		"- after 41s: a disk is full", "- after 50s (the load tool, not the backend): worker a is too busy",
 		"- ✓ messages refused is 0, want at most 0", "- ✕ pair_audio calls that were good is 0, want at least 1", "3 lines could not be read", "app-2 (after 20s), app-3 (all of them)",
 	} {

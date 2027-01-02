@@ -7,29 +7,23 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/status"
 )
 
 // ServerOptions add traces and rpc_server_duration_seconds to a gRPC server.
 func (t *Telemetry) ServerOptions() []grpc.ServerOption {
-	observe := func(ctx context.Context, method string, start time.Time, err error, stream bool) {
-		code, took := status.Code(err), time.Since(start)
-		t.metrics.rpcServer.WithLabelValues(method, code.String()).Observe(took.Seconds())
-		t.problems.call(ctx, method, code, took, stream)
-	}
 	return []grpc.ServerOption{
 		grpc.StatsHandler(otelgrpc.NewServerHandler(
 			otelgrpc.WithTracerProvider(t.traces), otelgrpc.WithPropagators(t.propagator))),
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 			start := time.Now()
 			resp, err := next(ctx, req)
-			observe(ctx, info.FullMethod, start, err, false)
+			t.served(ctx, info.FullMethod, start, err, false)
 			return resp, err
 		}),
 		grpc.ChainStreamInterceptor(func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
 			start := time.Now()
 			err := next(srv, stream)
-			observe(stream.Context(), info.FullMethod, start, err, true)
+			t.served(stream.Context(), info.FullMethod, start, err, true)
 			return err
 		}),
 	}

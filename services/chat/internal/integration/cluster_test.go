@@ -1,7 +1,7 @@
 //go:build integration
 
 // Package integration runs the real program, several servers of it, against real
-// Cassandra, Kafka, Redis and ZooKeeper. Connection, User and Group are
+// BookKeeper, Kafka, Redis and ZooKeeper. Connection, User and Group are
 // stand-ins in the test.
 package integration
 
@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -26,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	gocql "github.com/apache/cassandra-gocql-driver/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -36,79 +34,62 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"log/slog"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
-	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/bkstore"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
 
-const (
-	servers  = 3
-	keyspace = "chat"
-)
+const servers = 3
+
+// cleanUp is how long a row may stay that nobody needs any more. It goes when the
+// user is at rest, after two waits of 30 s.
+const cleanUp = 2 * time.Minute
+
+// endsWithin is the time that a server has to end. Docker gives it 30 s.
+const endsWithin = 40 * time.Second
 
 // installation says how Chat is installed for a test.
 type installation struct {
 	settings []string // besides the usual ones
-	copies   int      // of all data in Cassandra and Kafka, each on its own node; 0: one node
-	quick    bool     // build without the race detector, to measure times
-}
-
-// plainWrites turns on all tables of plain writes.
-var plainWrites = []string{"CHAT_SPLIT_READ=true", "CHAT_SPLIT_RECEIPTS=true", "CHAT_SPLIT_TASKS=true", "CHAT_SPLIT_PROGRESS=true",
-	"CHAT_ACTOR_IDLE=10s"} // what devices confirm is saved when an actor stops, at the latest
-
-// withJournal is all that somebody has to set to use the journal.
-var withJournal = []string{"CHAT_JOURNAL=true"}
-
-// withGroupLogs is the journal, with a log for each group instead of copies.
-var withGroupLogs = []string{withJournal[0], "CHAT_GROUP_LOG=full"}
-
-// journal reports whether only messages are saved with a condition.
-func (in installation) journal() bool { return slices.Contains(in.settings, withJournal[0]) }
-
-// groupLogs reports whether the members of a group have no copies of its messages.
-func (in installation) groupLogs() bool { return slices.Contains(in.settings, withGroupLogs[1]) }
-
-// cleanUp is how long a row may stay that nobody needs any more. The journal
-// deletes it when the user is at rest, after two waits of 30 s.
-func (in installation) cleanUp() time.Duration {
-	if in.journal() {
-		return 2 * time.Minute
-	}
-	return soon
+	copies   int      // of all data in Kafka, each on its own broker; 0: one broker
+	index    bool     // the rows are on the disk, as in production, and not in memory
 }
 
 // cluster is the whole installation.
 type cluster struct {
 	installation
-	cassandra     []testkit.Node // with more than one copy
-	kafkas        []testkit.Node
-	t             *testing.T
-	binary        string
-	env           []string
-	brokers       string
-	zooKeeper     string
-	cassandraAddr string
-	kafka         *kgo.Client
-	tries         map[string]float64 // of calls; guarded by mu
-	redis         *redis.Client
-	db            *gocql.Session
-	watcher       *shardroute.Watcher
-	servers       []*server
-	people        *directory
-	devices       *devices
+	t          *testing.T
+	binary     string // the program of the servers
+	deployed   string // the same program as it is deployed, without the race detector
+	env        []string
+	bookKeeper testkit.BookKeeper
+	namespace  string            // in BookKeeper
+	bridges    []*bkstore.Bridge // connections of the test itself
+	kafkas     []testkit.Node
+	brokers    string
+	kafka      *kgo.Client
+	tries      map[string]float64 // of calls; guarded by mu
+	redis      *redis.Client
+	watcher    *shardroute.Watcher
+	servers    []*server
+	people     *directory
+	devices    *devices
+
+	arrived sync.Map // user and message, for each message that a device has
 
 	mu    sync.Mutex
-	conns map[string]*grpc.ClientConn
+	conns map[string]*grpc.ClientConn // by the stand-in of Connection and the Chat server
+	lanes map[string]*lane.Client     // the same, with TEST_LANES
 }
 
 // server is one Chat process.
 type server struct {
+	t                 *testing.T
 	name, addr, admin string
 	log               *os.File
 
@@ -143,40 +124,37 @@ func check(t testing.TB, err error) {
 }
 
 func startCluster(t *testing.T, in installation) *cluster {
-	c := &cluster{t: t, installation: in, conns: map[string]*grpc.ClientConn{}}
+	c := &cluster{t: t, installation: in, conns: map[string]*grpc.ClientConn{}, lanes: map[string]*lane.Client{}}
+	t.Cleanup(c.closeLanes)
 	dir := t.TempDir()
-	var cassandraAddr, redisAddr, zooAddr string
+	var redisAddr string
 	var wg sync.WaitGroup // testkit's Fatal ends only its goroutine; the check below notices
-	wg.Go(func() {
-		if c.copies == 0 {
-			cassandraAddr = testkit.Cassandra(t)
-			return
-		}
-		c.cassandra = testkit.CassandraNodes(t, c.copies)
-		cassandraAddr = c.cassandra[0].Addr // it passes everything on to the others
-	})
+	wg.Go(func() { c.bookKeeper = testkit.BookKeeperNodes(t, servers) })
 	wg.Go(func() { redisAddr = testkit.Redis(t) })
 	wg.Go(func() {
-		if c.copies == 0 {
-			c.brokers = testkit.Kafka(t)
-			return
-		}
-		c.kafkas = testkit.KafkaNodes(t, c.copies)
+		c.kafkas = testkit.KafkaNodes(t, max(1, c.copies))
 		var addrs []string
 		for _, n := range c.kafkas {
 			addrs = append(addrs, n.Addr)
 		}
 		c.brokers = strings.Join(addrs, ",")
 	})
-	wg.Go(func() { zooAddr = testkit.ZooKeeper(t) })
 	wg.Go(func() {
 		c.binary = filepath.Join(dir, "chat")
 		build := []string{"build", "-race", "-o", c.binary, "../../cmd/chat"}
-		if c.quick {
+		if os.Getenv("CHAT_TEST_NO_RACE") != "" { // the detector makes a server many times slower
 			build = slices.Delete(build, 1, 2)
 		}
 		if out, err := exec.Command("go", build...).CombinedOutput(); err != nil {
 			t.Errorf("build: %v\n%s", err, out)
+		}
+	})
+	wg.Go(func() { // with the settings of deploy/image/Dockerfile
+		c.deployed = filepath.Join(dir, "chat-deployed")
+		cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", c.deployed, "../../cmd/chat")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("build as deployed: %v\n%s", err, out)
 		}
 	})
 	wg.Wait()
@@ -189,27 +167,36 @@ func startCluster(t *testing.T, in installation) *cluster {
 	c.kafka = must[*kgo.Client](t)(kgo.NewClient(kgo.SeedBrokers(strings.Split(c.brokers, ",")...)))
 	t.Cleanup(c.kafka.Close)
 	c.createTopics()
-	c.cassandraAddr, c.zooKeeper = cassandraAddr, zooAddr
-	c.connectCassandra()
-	c.createKeyspace()
+	for _, node := range c.bookKeeper.Bridges {
+		bridge := must[*bkstore.Bridge](t)(bkstore.Dial(node.Addr))
+		t.Cleanup(func() { _ = bridge.Close() })
+		c.bridges = append(c.bridges, bridge)
+	}
+	c.waitForBookies()
+	c.namespace = "test-" + uuid.NewString()[:8]
 	c.people = newDirectory(t, c.redis)
 	c.devices = newDevices(t, c)
 
 	c.env = []string{
 		"APP_ENV=dev", "SERVICE_NAME=chat", "LOG_LEVEL=info", "PATH=" + os.Getenv("PATH"),
-		"CASSANDRA_HOSTS=" + cassandraAddr, "CASSANDRA_KEYSPACE=" + keyspace, "ZOOKEEPER_SERVERS=" + zooAddr,
+		"BK_BRIDGE=" + c.bookKeeper.Bridges[0].Addr, "BK_NAMESPACE=" + c.namespace, "ZOOKEEPER_SERVERS=" + c.bookKeeper.ZooKeeper.Addr,
 		"REDIS_ADDR=" + redisAddr, "KAFKA_BROKERS=" + c.brokers,
 		"USER_ADDR=" + c.people.addr, "GROUP_ADDR=" + c.people.addr,
 		"ZK_SESSION_TIMEOUT=3s", "CHAT_SWEEP_EVERY=5s", "CHAT_PUSH_WAIT=2s",
 		"CHAT_BALANCE_AFTER=2s", // so that shards also move while masters are killed and paused
+		// Not the settings of deploy, which are 256 MB: so small, there are checkpoints in these
+		// tests, and ledgers go. It also makes a shard move quickly. With 256 MB a move takes
+		// longer than the 2 s that testHandover allows: that is a known limit, not solved here.
+		"BK_ROTATE_BYTES=8388608", "BK_CHECKPOINT_BYTES=16777216",
 	}
 	c.env = append(c.env, c.settings...)
-	c.run("migrate")
-	c.run("migrate") // it can be repeated
+	if c.index {
+		c.env = append(c.env, "BK_INDEX_DIR="+filepath.Join(dir, "index"))
+	}
 	c.run("ring", "init", "s0", "s1")
-	c.run("ring", "init", "s0", "s1")
+	c.run("ring", "init", "s1", "s0") // it can be repeated, and the order means nothing
 
-	session := must[*shardroute.Session](t)(shardroute.Dial([]string{zooAddr}, 5*time.Second, slog.New(slog.DiscardHandler)))
+	session := must[*shardroute.Session](t)(shardroute.Dial([]string{c.bookKeeper.ZooKeeper.Addr}, 5*time.Second, slog.New(slog.DiscardHandler)))
 	c.watcher = shardroute.NewWatcher(session, slog.New(slog.DiscardHandler))
 	ctx, stop := context.WithCancel(context.Background())
 	watched := make(chan struct{})
@@ -217,25 +204,30 @@ func startCluster(t *testing.T, in installation) *cluster {
 	t.Cleanup(func() { stop(); <-watched; session.Close() })
 
 	if keep := os.Getenv("CHAT_TEST_LOGS"); keep != "" { // to read them after the test
-		check(t, os.MkdirAll(keep, 0o755))
-		dir = keep
-		t.Cleanup(func() { // before the container goes
-			out, _ := exec.Command("docker", "logs", containerID(t, cassandraAddr)).CombinedOutput()
-			check(t, os.WriteFile(filepath.Join(keep, "cassandra.log"), out, 0o600))
-		})
+		dir = filepath.Join(keep, t.Name())
+		check(t, os.MkdirAll(dir, 0o755))
 	}
 	for i := range servers {
-		s := &server{name: fmt.Sprintf("chat-%d", i+1), addr: freeAddr(t), admin: freeAddr(t)}
+		s := &server{t: t, name: fmt.Sprintf("chat-%d", i+1), addr: freeAddr(t), admin: freeAddr(t)}
 		s.log = must[*os.File](t)(os.Create(filepath.Join(dir, s.name+".log")))
 		c.servers = append(c.servers, s)
 		c.start(s)
 	}
-	t.Cleanup(func() {
+	killAll := func() {
 		for _, s := range c.servers {
 			s.signal(syscall.SIGKILL)
-			s.wait()
+		}
+	}
+	t.Cleanup(func() {
+		killAll()
+		for _, s := range c.servers {
+			_ = s.wait() // "killed"
 		}
 	})
+	if end, ok := t.Deadline(); ok { // then the test program ends without any Cleanup
+		last := time.AfterFunc(time.Until(end)-5*time.Second, killAll)
+		t.Cleanup(func() { last.Stop() })
+	}
 	c.waitForMasters()
 	return c
 }
@@ -244,6 +236,11 @@ func (c *cluster) createTopics() {
 	list := must[*os.File](c.t)(os.Open("../../../../deploy/kafka/topics.txt"))
 	defer func() { _ = list.Close() }()
 	admin := kadm.NewClient(c.kafka)
+	// Docker opens the port before Kafka does.
+	testkit.Eventually(c.t, time.Minute, "all Kafka brokers", func() bool {
+		brokers, err := admin.ListBrokers(c.t.Context())
+		return err == nil && len(brokers) == len(c.kafkas)
+	})
 	for lines := bufio.NewScanner(list); lines.Scan(); {
 		fields := strings.Fields(lines.Text())
 		if len(fields) != 3 || strings.HasPrefix(fields[0], "#") {
@@ -255,150 +252,13 @@ func (c *cluster) createTopics() {
 	}
 }
 
-// connectCassandra opens the test's own connection. With one fixed address the
-// driver can lose it for good while the node is away, so a test that stops
-// Cassandra calls this again. The servers connect in another way.
-func (c *cluster) connectCassandra() {
-	host, port, err := net.SplitHostPort(c.cassandraAddr)
-	check(c.t, err)
-	config := gocql.NewCluster(host)
-	config.Port = must[int](c.t)(strconv.Atoi(port))
-	config.DisableInitialHostLookup = true
-	config.Timeout, config.ConnectTimeout = 30*time.Second, 30*time.Second
-	config.Logger = gocql.NewLogger(gocql.LogLevelNone)
-	config.Consistency = gocql.LocalQuorum
-	c.db = must[*gocql.Session](c.t)(config.CreateSession())
-	c.t.Cleanup(c.db.Close)
-}
-
-// awake returns a session that works. After a very high load the driver can have
-// lost its only connection for good.
-func (c *cluster) awake(ctx context.Context) *gocql.Session {
-	if !works(ctx, c.db) {
-		c.connectCassandra()
-	}
-	return c.db
-}
-
-func works(ctx context.Context, db *gocql.Session) bool {
-	for range 3 {
-		if db.Query("SELECT release_version FROM system.local").ExecContext(ctx) == nil {
-			return true
-		}
-		time.Sleep(time.Second)
-	}
-	return false
-}
-
-func (c *cluster) createKeyspace() {
-	check(c.t, c.db.Query(fmt.Sprintf(`CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': %d}`,
-		keyspace, max(1, c.copies))).ExecContext(c.t.Context()))
-}
-
-// rows counts the rows of a user.
-func (c *cluster) rows(user, kind string) (n int) {
-	id := gocql.UUID(uuid.MustParse(user))
-	err := c.db.Query(`SELECT COUNT(sort_key) FROM `+keyspace+`.user_log WHERE user_id = ? AND kind = ?`, id, kind).ScanContext(c.t.Context(), &n)
-	if err != nil {
-		c.t.Error(err)
-	}
-	return n
-}
-
-// left is what waits in the tables of a user.
-type left struct {
-	messages, ticks, tasks int // that a new master would give to a device or to Kafka; with the journal, ticks also are copies
-	late                   int // rows that every device has: the next write of the user or their TTL removes them
-}
-
-func (l left) waiting() int { return l.messages + l.ticks + l.tasks }
-
-func (c *cluster) left(user string) (l left) {
-	id := gocql.UUID(uuid.MustParse(user))
-	var err error
-	each := func(query string, args []any, scan func(*gocql.Iter) bool) {
-		rows := c.db.Query(strings.ReplaceAll(query, "KS", keyspace), args...).IterContext(c.t.Context())
-		for scan(rows) {
-		}
-		err = errors.Join(err, rows.Close())
-	}
-	var name, key string
-	var body []byte
-	var number int64
-
-	confirmed := map[string]int64{}
-	each(`SELECT device_id, up_to FROM KS.receipt_progress WHERE user_id = ?`, []any{id}, func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&name, &number)
-		if ok {
-			confirmed[name] = number
-		}
-		return ok
+// waitForBookies waits until all bookies take entries.
+func (c *cluster) waitForBookies() {
+	c.t.Helper()
+	testkit.Eventually(c.t, time.Minute, "all bookies", func() bool {
+		writable, _, err := c.bridges[0].Bookies(c.t.Context())
+		return err == nil && len(writable) == len(c.bookKeeper.Bookies)
 	})
-	lowest := int64(math.MaxInt64)
-	each(`SELECT sort_key, body FROM KS.user_log WHERE user_id = ? AND kind = 'dev'`, []any{id}, func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&key, &body)
-		if ok {
-			row := &chatv1.DeviceRow{}
-			err = errors.Join(err, proto.Unmarshal(body, row))
-			if row.State != chatv1.DeviceRowState_DEVICE_ROW_STATE_REMOVED {
-				lowest = min(lowest, max(row.AckedSeq, confirmed[key]))
-			}
-		}
-		return ok
-	})
-	tick := func(seq int64) {
-		if seq <= lowest {
-			l.late++
-		} else {
-			l.ticks++
-		}
-	}
-	each(`SELECT body FROM KS.user_log WHERE user_id = ? AND kind = 'msg'`, []any{id}, func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&body)
-		if ok {
-			row := &chatv1.LogEntry{}
-			err = errors.Join(err, proto.Unmarshal(body, row))
-			if row.GetReceipts() != nil || c.journal() && row.Seq <= lowest {
-				tick(row.Seq)
-			} else {
-				l.messages++
-			}
-		}
-		return ok
-	})
-	each(`SELECT seq FROM KS.user_entries WHERE user_id = ?`, []any{id}, func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&number)
-		if ok {
-			tick(number)
-		}
-		return ok
-	})
-	finished := map[string]string{}
-	each(`SELECT work, up_to FROM KS.finished_tasks WHERE user_id = ?`, []any{id}, func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&name, &number)
-		if ok {
-			finished[name] = userlog.SeqKey(number)
-		}
-		return ok
-	})
-	task := func(rows *gocql.Iter) bool {
-		ok := rows.Scan(&key, &body)
-		if ok {
-			row := &chatv1.TaskRow{}
-			err = errors.Join(err, proto.Unmarshal(body, row))
-			field := row.ProtoReflect().WhichOneof(row.ProtoReflect().Descriptor().Oneofs().ByName("work"))
-			if field == nil || key[:16] > finished[string(field.Name())] {
-				l.tasks++
-			}
-		}
-		return ok
-	}
-	each(`SELECT sort_key, body FROM KS.user_log WHERE user_id = ? AND kind = 'task'`, []any{id}, task)
-	each(`SELECT task_key, body FROM KS.plain_tasks WHERE user_id = ?`, []any{id}, task)
-	if err != nil {
-		c.t.Error(err)
-	}
-	return l
 }
 
 // run runs a subcommand of the program.
@@ -411,14 +271,54 @@ func (c *cluster) run(args ...string) {
 	}
 }
 
+// refuses runs the program, which must end with an error, and returns what it said.
+func (c *cluster) refuses(env []string, args ...string) string {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(c.t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.binary, args...)
+	cmd.Env = slices.Concat(c.env, env) // the last one counts
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil || err == nil {
+		c.t.Errorf("%v %v did not end with an error: %v\n%s", env, args, err, out)
+	}
+	return string(out)
+}
+
+// asDeployed runs f while all servers run the program as it is deployed.
+func (c *cluster) asDeployed(f func()) {
+	usual := c.binary
+	c.replace(c.deployed)
+	defer c.replace(usual)
+	f()
+}
+
+// replace ends all servers, as Docker does, and starts them with another program.
+func (c *cluster) replace(binary string) {
+	var stops sync.WaitGroup
+	for _, s := range c.servers {
+		stops.Go(func() {
+			s.signal(syscall.SIGTERM)
+			if err := s.wait(); err != nil {
+				c.t.Errorf("%s: %v", s.name, err)
+			}
+		})
+	}
+	stops.Wait()
+	c.binary = binary
+	for _, s := range c.servers {
+		c.start(s)
+	}
+	c.waitForMasters()
+}
+
 func (c *cluster) start(s *server) {
 	cmd := exec.Command(c.binary)
-	cmd.Env = append([]string{"INSTANCE_ID=" + s.name, "ADVERTISE_ADDR=" + s.addr, "GRPC_ADDR=" + s.addr, "ADMIN_ADDR=" + s.admin}, c.env...)
-	if c.quick && len(c.cassandra) > 0 && os.Getenv("BENCHMARK") != "slow" {
-		// In production the driver uses all nodes. Here it can only reach the one
-		// that it is given, so each server gets another one.
-		node := c.cassandra[slices.Index(c.servers, s)%len(c.cassandra)]
-		cmd.Env = append(cmd.Env, "CASSANDRA_HOSTS="+node.Addr) // the last one counts
+	// Each server has a bridge of its own, as in production. The last value counts.
+	bridge := c.bridgeOf(s)
+	cmd.Env = append(slices.Clone(c.env), "INSTANCE_ID="+s.name, "ADVERTISE_ADDR="+s.addr, "GRPC_ADDR="+s.addr, "ADMIN_ADDR="+s.admin, "BK_BRIDGE="+bridge.Addr)
+	if push, _, on := lanesOn(); on {
+		cmd.Env = append(cmd.Env, "CHAT_LANES=true", "CHAT_LANES_WAIT="+push.String())
 	}
 	cmd.Stdout, cmd.Stderr = s.log, s.log
 	if err := cmd.Start(); err != nil {
@@ -438,14 +338,29 @@ func (s *server) signal(sig syscall.Signal) {
 	}
 }
 
-// wait returns how the process ended.
+// wait returns how the process ended. One that does not end writes into its log what
+// all its goroutines do, is killed, and the test fails.
 func (s *server) wait() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cmd == nil {
 		return nil
 	}
-	err := s.cmd.Wait()
+	ended := make(chan error, 1)
+	go func() { ended <- s.cmd.Wait() }()
+	var err error
+	select {
+	case err = <-ended:
+	case <-time.After(endsWithin):
+		s.t.Errorf("%s (process %d) HANGS: it has not ended in %v; see its goroutines at the end of %s", s.name, s.cmd.Process.Pid, endsWithin, s.log.Name())
+		_ = s.cmd.Process.Signal(syscall.SIGQUIT)
+		select {
+		case err = <-ended:
+		case <-time.After(5 * time.Second):
+			_ = s.cmd.Process.Kill()
+			err = <-ended
+		}
+	}
 	s.cmd = nil
 	return err
 }
@@ -461,6 +376,47 @@ func (c *cluster) waitForMasters() {
 		}
 		return true
 	})
+}
+
+// on says whether CHAT_RELAY or CHAT_PLAIN_PROVES is on, as they are without a setting.
+func (c *cluster) on(name string) bool {
+	for _, setting := range slices.Backward(c.env) { // the last one counts
+		if value, ok := strings.CutPrefix(setting, name+"="); ok {
+			return value == "true"
+		}
+	}
+	return true
+}
+
+// bridgeOf returns the bridge that only this server uses.
+func (c *cluster) bridgeOf(s *server) testkit.Node {
+	return c.bookKeeper.Bridges[slices.Index(c.servers, s)%len(c.bookKeeper.Bridges)]
+}
+
+// waitUntilEven waits until each shard is on a server of its own. After that no shard
+// moves by itself, as it can in the first seconds of a cluster.
+func (c *cluster) waitUntilEven(t *testing.T) {
+	t.Helper()
+	testkit.Eventually(t, time.Minute, "masters on two servers", func() bool {
+		one, ok1 := c.watcher.Table().Master("s0")
+		two, ok2 := c.watcher.Table().Master("s1")
+		return ok1 && ok2 && one.Addr != two.Addr
+	})
+	c.waitForMasters()
+}
+
+// apart returns two people whose masters are different servers, with a bridge each.
+func (c *cluster) apart(t *testing.T) (alice, bob *device) {
+	t.Helper()
+	c.waitUntilEven(t)
+	alice = c.user(t)
+	testkit.Eventually(t, time.Minute, "somebody with another master", func() bool {
+		bob = c.user(t)
+		his, _ := c.masterOf(bob.user)
+		hers, _ := c.masterOf(alice.user)
+		return his != nil && hers != nil && his != hers
+	})
+	return alice, bob
 }
 
 func (c *cluster) at(addr string) *server {
@@ -502,19 +458,59 @@ func (c *cluster) metric(s *server, name, label string) (sum float64) {
 	return sum
 }
 
-func (c *cluster) conn(addr string) *grpc.ClientConn {
+// lanesOn reads TEST_LANES=PUSH,ACK, for example 5ms,20ms: Chat and the stand-ins for
+// Connection use lanes, and pushes and acks wait so long for others.
+func lanesOn() (push, ack time.Duration, on bool) {
+	first, second, on := strings.Cut(os.Getenv("TEST_LANES"), ",")
+	if !on {
+		return 0, 0, false
+	}
+	push, err := time.ParseDuration(first)
+	ack, err2 := time.ParseDuration(second)
+	if err := errors.Join(err, err2); err != nil {
+		panic(err)
+	}
+	return push, ack, true
+}
+
+func (c *cluster) closeLanes() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.conns[addr] == nil {
+	for _, l := range c.lanes {
+		l.Close()
+	}
+}
+
+// api is the way from the user's stand-in for Connection to a Chat server. Like
+// Connection itself it does not hear what became of an ack in a lane.
+func (c *cluster) api(user, addr string) chatv1.ChatServiceClient {
+	from := c.devices.of(user)
+	conn := c.conn(from, addr)
+	_, ack, on := lanesOn()
+	if !on {
+		return chatv1.NewChatServiceClient(conn)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lanes[from+addr] == nil {
+		c.lanes[from+addr] = lane.NewClient(conn, map[string]lane.Manners{chatv1.ChatService_AckLog_FullMethodName: {Wait: ack, OneWay: true}}, nil)
+	}
+	return chatv1.NewChatServiceClient(c.lanes[from+addr])
+}
+
+func (c *cluster) conn(from, addr string) *grpc.ClientConn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conns[from+addr] == nil {
 		conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(),
 			grpc.WithConnectParams(grpc.ConnectParams{MinConnectTimeout: time.Second,
 				Backoff: backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.5, MaxDelay: 500 * time.Millisecond}}))
 		if err != nil {
 			panic(err)
 		}
-		c.conns[addr] = conn
+		c.conns[from+addr] = conn
 	}
-	return c.conns[addr]
+	return c.conns[from+addr]
 }
 
 var errGaveUp = errors.New("no answer for two minutes")
@@ -539,7 +535,7 @@ func call[Resp any](c *cluster, user string, f func(chatv1.ChatServiceClient, co
 			target = master
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resp, err := f(chatv1.NewChatServiceClient(c.conn(target.addr)), ctx)
+		resp, err := f(c.api(user, target.addr), ctx)
 		cancel()
 		c.tried(fmt.Sprintf("%T", resp), status.Code(err))
 		switch status.Code(err) {
@@ -565,16 +561,34 @@ func (c *cluster) logs() string {
 	return all.String()
 }
 
-// container runs a docker command on the test's container behind an address.
-func container(t *testing.T, action, addr string) {
+// container runs a docker command on one container of the test.
+func container(t *testing.T, action string, n testkit.Node) {
 	t.Helper()
-	_, port, err := net.SplitHostPort(addr)
-	check(t, err)
-	id := strings.TrimSpace(string(must[[]byte](t)(exec.Command("docker", "ps", "--quiet", "--filter", "publish="+port).Output())))
-	if id == "" || strings.Contains(id, "\n") {
-		t.Fatalf("containers at port %s: %q", port, id)
+	if err := docker(action, n); err != nil {
+		t.Fatal(err)
 	}
-	if out, err := exec.Command("docker", action, id).CombinedOutput(); err != nil {
-		t.Fatalf("docker %s: %v\n%s", action, err, out)
+}
+
+// pause stops containers until resume is called, or the test ends.
+func pause(t *testing.T, nodes ...testkit.Node) (resume func()) {
+	t.Helper()
+	resume = sync.OnceFunc(func() {
+		for _, n := range nodes {
+			if err := docker("unpause", n); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	t.Cleanup(resume)
+	for _, n := range nodes {
+		container(t, "pause", n)
 	}
+	return resume
+}
+
+func docker(action string, n testkit.Node) error {
+	if out, err := exec.Command("docker", action, n.Container.GetContainerID()).CombinedOutput(); err != nil {
+		return fmt.Errorf("docker %s: %w\n%s", action, err, out)
+	}
+	return nil
 }

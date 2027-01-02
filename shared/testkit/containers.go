@@ -2,9 +2,15 @@ package testkit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,16 +22,16 @@ import (
 
 // The images are the ones in deploy/compose.yaml; a test compares them.
 const (
-	postgresImage  = "postgres:18.7"
-	redisImage     = "redis:8.12.2"
-	kafkaImage     = "apache/kafka:4.4.0"
-	cassandraImage = "cassandra:5.0.9"
-	zookeeperImage = "zookeeper:3.9.7"
-	storageImage   = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372"
+	postgresImage   = "postgres:18.7"
+	redisImage      = "redis:8.12.2"
+	kafkaImage      = "apache/kafka:4.4.0"
+	bookKeeperImage = "chatapp/bookkeeper" // our own: make bookkeeper-image
+	zookeeperImage  = "zookeeper:3.9.7"
+	storageImage    = "pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372"
 )
 
-// startWithin is for each container; Cassandra needs about one minute. The wait
-// strategies need it too: without their own limit they give up after a minute.
+// startWithin is for each container. The wait strategies need it too: without their
+// own limit they give up after a minute.
 const startWithin = 3 * time.Minute
 
 // Postgres starts PostgreSQL and returns the address of an empty database.
@@ -41,26 +47,22 @@ func Postgres(t testing.TB) (dsn string) {
 	return "postgres://postgres:test@" + addr + "/test?sslmode=disable"
 }
 
-// Cassandra starts one Cassandra node and returns host:port. It has no
-// keyspaces. Its data centre is datacenter1.
-func Cassandra(t testing.TB) (addr string) {
-	t.Helper()
-	return start(t, cassandraImage, "9042/tcp",
-		testcontainers.WithEnv(map[string]string{"MAX_HEAP_SIZE": "512M", "HEAP_NEWSIZE": "128M"}),
-		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("Starting listening for CQL clients").WithStartupTimeout(startWithin)),
-	)
-}
-
 // ZooKeeper starts one server and returns host:port. It allows session timeouts
 // from 1 second, so that tests of a lost session are quick.
 func ZooKeeper(t testing.TB) (addr string) {
 	t.Helper()
-	return start(t, zookeeperImage, "2181/tcp",
+	return zooKeeper(t).Addr
+}
+
+func zooKeeper(t testing.TB, more ...testcontainers.ContainerCustomizer) Node {
+	t.Helper()
+	c := run(t, zookeeperImage, []string{"2181/tcp"}, append(more,
 		testcontainers.WithEnv(map[string]string{"ZOO_TICK_TIME": "500", "JVMFLAGS": "-Xmx128m"}),
 		// Its last line at the start. Between "binding to port" and this one it
 		// still refuses clients.
 		testcontainers.WithWaitStrategyAndDeadline(startWithin, wait.ForLog("ZooKeeper audit is").WithStartupTimeout(startWithin)),
-	)
+	)...)
+	return Node{Addr: address(t, c, "2181/tcp"), Container: c}
 }
 
 // Storage is S3-compatible file storage without buckets.
@@ -132,6 +134,7 @@ func run(t testing.TB, image string, ports []string, opts ...testcontainers.Cont
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), startWithin+time.Minute) // plus the download
 	defer cancel()
+	dir := dataFolder(t, image)
 	// Only on 127.0.0.1: on all addresses, the random port is often one that a
 	// connection of a browser already uses, and then Docker gives up.
 	local := func(c *container.HostConfig) {
@@ -139,8 +142,16 @@ func run(t testing.TB, image string, ports []string, opts ...testcontainers.Cont
 		for _, port := range ports {
 			c.PortBindings[network.MustParsePort(port)] = []network.PortBinding{{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}
 		}
+		c.CpusetCpus = os.Getenv("TESTKIT_CPUS") // empty: all
+		if dir != "" {
+			c.LogConfig = container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "20m", "max-file": "2"}}
+			for i, inside := range dataOf[image] {
+				c.Binds = append(c.Binds, filepath.Join(dir, strconv.Itoa(i))+":"+inside)
+			}
+		}
 	}
-	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(ports...), testcontainers.WithHostConfigModifier(local)}, opts...)
+	opts = append([]testcontainers.ContainerCustomizer{testcontainers.WithExposedPorts(ports...), testcontainers.WithHostConfigModifier(local),
+		testcontainers.WithLabels(labels())}, opts...)
 	c, err := testcontainers.Run(ctx, image, opts...)
 	testcontainers.CleanupContainer(t, c) // before the check: a failed start can leave a container
 	if err != nil {
@@ -149,12 +160,56 @@ func run(t testing.TB, image string, ports []string, opts ...testcontainers.Cont
 	return c
 }
 
+// dataOf are the folders in which the images save.
+var dataOf = map[string][]string{
+	bookKeeperImage: {"/journal", "/ledgers"},
+	kafkaImage:      {"/tmp/kraft-combined-logs"},
+	zookeeperImage:  {"/data", "/datalog"},
+}
+
+// dataFolder makes a folder for the data of one container below TESTKIT_DATA_DIR,
+// for a machine where Docker's own disk is small or slow. Empty without the variable.
+func dataFolder(t testing.TB, image string) string {
+	t.Helper()
+	root := os.Getenv("TESTKIT_DATA_DIR")
+	if root == "" || len(dataOf[image]) == 0 {
+		return ""
+	}
+	name, _, _ := strings.Cut(filepath.Base(image), ":")
+	dir, err := os.MkdirTemp(root, name+"-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range dataOf[image] {
+		if err := os.Mkdir(filepath.Join(dir, strconv.Itoa(i)), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { // after the container is gone; its files belong to other users
+		out, err := exec.Command("docker", "run", "--rm", "--network", "none", "-v", dir+":/old", "--entrypoint", "sh", redisImage, "-c", "rm -rf /old/*").CombinedOutput()
+		if err = errors.Join(err, os.RemoveAll(dir)); err != nil {
+			t.Logf("%s stays: %v %s", dir, err, out)
+		}
+	})
+	return dir
+}
+
+// labels are NAME=VALUE in TESTKIT_LABEL, so that whoever started a test finds what it left.
+func labels() map[string]string {
+	name, value, ok := strings.Cut(os.Getenv("TESTKIT_LABEL"), "=")
+	if !ok {
+		return nil
+	}
+	return map[string]string{name: value}
+}
+
 // address returns the host address of a port of a container.
 func address(t testing.TB, c testcontainers.Container, port string) string {
 	t.Helper()
 	addr, err := hostPort(t.Context(), c, port)
 	if err != nil {
-		t.Fatal(err)
+		state, stateErr := c.State(t.Context())
+		t.Fatalf("%v; the container is %+v, %v", err, state, stateErr)
 	}
 	return addr
 }

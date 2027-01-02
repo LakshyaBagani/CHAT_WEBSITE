@@ -421,6 +421,23 @@ func TestCommandsAtTheWrongMoment(t *testing.T) {
 	}
 }
 
+// Each worker works out the whole plan by itself. On another kind of processor it would find
+// other messages than the rest, and some would be written twice and others by nobody.
+func TestAPlanOfAnotherProcessorIsRefused(t *testing.T) {
+	w := New(t.TempDir(), slog.New(slog.DiscardHandler))
+	defer w.Close()
+	setup := Setup{Run: 9, Shape: fleet.Shape{Users: 4, Chats: 1}, Gateways: []string{"x"}, Codes: []string{"x"}, PerSecond: 1}
+	for _, arch := range []string{"pdp11", ""} {
+		if setup.Arch = arch; w.Prepare(setup) == nil {
+			t.Errorf("a plan made on %q was accepted", arch)
+		}
+	}
+	err := w.Prepare(setup)
+	if err == nil || !strings.Contains(err.Error(), "would not have the same messages") {
+		t.Error(err)
+	}
+}
+
 // Some users are only connected, and those who are away come online in turns.
 func TestARunWithTurns(t *testing.T) {
 	if testing.Short() {

@@ -9,7 +9,7 @@ import "chat/v1/events.proto";
 import "chat/v1/log.proto";
 import "notification/v1/events.proto";
 
-// Bodies of the rows in Cassandra table user_log. Private to Chat.
+// Bodies of the rows of a user in the ledgers of Chat. Private to Chat.
 // kind 'msg' holds a LogEntry (log.proto).
 
 // IdRow is the body of kind 'id': the record that stops duplicates and lets

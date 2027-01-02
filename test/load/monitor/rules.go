@@ -47,6 +47,16 @@ func quantile(q, metric, by string) string {
 	return "histogram_quantile(" + q + ", sum by (" + labels + ") (rate(" + metric + "_bucket[30s])))"
 }
 
+// index is the disk on which a Chat server finds its messages again.
+const index = "/var/lib/chat-index"
+
+// stores is an expression for all disks that grow with the messages: those of
+// the bookies, and the index of Chat. What is before and after the labels is the same
+// for both.
+func stores(before, after string) string {
+	return "(" + before + `{cluster="bookie"}` + after + " or " + before + `{path="` + index + `"}` + after + ")"
+}
+
 func rate(metric, by string) string { return "sum by (" + by + ") (rate(" + metric + "[30s]))" }
 
 // grows finds counters that have become higher. The second part is for those that
@@ -56,10 +66,16 @@ func grows(metric, by, within string) string {
 	return sum + "(increase(" + metric + "[" + within + "])) > 0 or " + sum + "(" + metric + " unless " + metric + " offset " + within + ") > 0"
 }
 
+// storeWork is how much Chat sends to BookKeeper in a second.
+func storeWork(kind string) string {
+	return `label_replace(sum(rate(chat_bk_` + kind + `_total[30s])), "kind", "` + kind + `", "", "")`
+}
+
 // Signals are asked every ten seconds.
 var Signals = []Signal{
 	// Machines.
 	{"host_cpu", hosts},
+	{"host_cpus", `max by (host, cluster) (host_cpus)`},
 	{"host_memory", `1 - sum by (host, cluster) (host_memory_bytes{kind="MemAvailable"}) / sum by (host, cluster) (host_memory_bytes{kind="MemTotal"})`},
 	{"host_disk", `max by (host, cluster, path) ` + disks},
 	{"host_disk_busy", `max by (host, cluster, device) (rate(host_disk_busy_seconds_total[30s]))`},
@@ -106,8 +122,14 @@ var Signals = []Signal{
 	{"chat_fenced", `sum(rate(chat_fenced_total[30s]))`},
 	{"chat_actors", `sum(chat_actors)`},
 	{"chat_cache_bytes", `max(chat_cache_bytes)`},
-	{"chat_cassandra_wait_p99", quantile("0.99", "chat_cassandra_wait_seconds", "")},
-	{"chat_cassandra_slots_used", `max(chat_cassandra_calls / chat_cassandra_calls_limit)`},
+	{"store_append_p50", quantile("0.50", "chat_bk_append_seconds", "")},
+	{"store_append_p99", quantile("0.99", "chat_bk_append_seconds", "")},
+	{"store_append_p99_worst", `max(` + quantile("0.99", "chat_bk_append_seconds", "shard") + `)`},
+	{"store_waiting", `sum(chat_bk_waiting_changes)`},
+	{"store_pause_p99", quantile("0.99", "chat_bk_pause_seconds", "")},
+	{"store_failures", `sum(rate(chat_bk_failures_total[30s]))`},
+	{"store_work", storeWork("entries") + " or " + storeWork("changes") + " or " + storeWork("bytes")},
+	{"store_live_bytes", `sum(chat_bk_live_bytes)`},
 	{"chat_fanout_wait_p99", quantile("0.99", "chat_fanout_wait_seconds", "topic")},
 	{"conn_open", `sum(conn_open)`},
 	{"conn_open_most", `max(sum by (instance) (conn_open))`},
@@ -136,14 +158,12 @@ var Signals = []Signal{
 	{"gateway_connections", `sum(envoy_http_downstream_cx_active)`},
 	{"gateway_overflow", `sum by (envoy_cluster_name) (rate(envoy_cluster_upstream_cx_overflow[30s])) + sum by (envoy_cluster_name) (rate(envoy_cluster_upstream_rq_pending_overflow[30s]))`},
 
-	// The databases themselves. Times of Cassandra come in microseconds.
-	{"cassandra_p99", `max by (scope) (cassandra_clientrequest_latency_99thpercentile{scope=~"Read|Write|CASRead|CASWrite"}) / 1e6`},
-	{"cassandra_requests", `sum by (scope) (rate(cassandra_clientrequest_latency_count{scope=~"Read|Write|CASRead|CASWrite"}[30s]))`},
-	{"cassandra_contention", `max by (scope) (cassandra_clientrequest_contentionhistogram_99thpercentile)`},
-	{"cassandra_timeouts", `sum by (scope) (rate(cassandra_clientrequest_timeouts_count[30s]))`},
-	{"cassandra_waiting", `sum by (pool) (cassandra_threadpools_pendingtasks{pool=~"MutationStage|ReadStage|Native-Transport-Requests|CompactionExecutor"})`},
-	{"cassandra_commit_wait_p99", `max(cassandra_commitlog_waitingoncommit_99thpercentile) / 1e6`},
-	{"cassandra_dropped", `sum by (scope) (rate(cassandra_droppedmessage_dropped_count[30s]))`},
+	// The stores themselves. Times of a bookie come in milliseconds.
+	{"bookie_add_p99", `max by (host) (bookkeeper_server_ADD_ENTRY_REQUEST{success="true",quantile="0.99"}) / 1e3`},
+	{"bookie_adds", `sum by (host) (rate(bookkeeper_server_ADD_ENTRY_REQUEST_count{success="true"}[30s]))`},
+	{"bookie_add_failed", `sum by (host) (rate(bookkeeper_server_ADD_ENTRY_REQUEST_count{success="false"}[30s]))`},
+	{"bookie_sync_p99", `max by (host) (bookie_journal_JOURNAL_SYNC{success="true",quantile="0.99"}) / 1e3`},
+	{"bookie_journal_waiting", `sum by (host) (bookie_journal_JOURNAL_QUEUE_SIZE)`},
 	{"kafka_produce_p99", `max(kafka_network_requestmetrics_totaltimems_99thpercentile{request="Produce"}) / 1e3`},
 	{"kafka_idle", `min(kafka_server_kafkarequesthandlerpool_requesthandleravgidlepercent_oneminuterate)`},
 	{"redis_operations", `sum(rate(redis_commands_processed_total[30s]))`},
@@ -159,12 +179,13 @@ var Signals = []Signal{
 // Rules are looked at every ten seconds. The first one that was broken is the
 // best hint for the bottleneck.
 var Rules = []Rule{
-	{"app_cpu", "an app server uses more than 90% of its processors", hosts + ` > 0.9 and on (cluster) group by (cluster) (host_cpus{cluster="app"})`, 2 * time.Minute, true, search.Goal},
-	{"cassandra_disk", "a disk of Cassandra is 80% full", `host_disk_used_bytes{cluster="cassandra"} / host_disk_size_bytes >= 0.8`, 0, true, search.Safety},
+	{"app_cpu", "an app server uses more than 90% of its processors", hosts + ` > 0.9 and on (cluster) group by (cluster) (host_cpus{cluster=~"app|connection|chat|shared"})`, 2 * time.Minute, true, search.Goal},
+	// From 95% on a bookie takes no more entries, and with too few of them nobody can write.
+	{"bookkeeper_disk", "a disk of a bookie, or of the index of Chat, is 80% full", `host_disk_used_bytes{cluster="bookie"} / host_disk_size_bytes >= 0.8 or host_disk_used_bytes{path="` + index + `"} / host_disk_size_bytes >= 0.8`, 0, true, search.Safety},
 	{"disk", "a disk is 90% full", `max by (host, cluster, path) ` + disks + ` >= 0.9`, 0, true, search.Safety},
 	{"restart", "a program has started again", `changes(container_start_time_seconds[2m]) > 0`, 0, true, search.Down},
 	{"out_of_memory", "the system has killed a program because there was no memory", `increase(host_oom_kills_total[2m]) > 0 or container_oom_killed > 0 unless container_oom_killed offset 3m > 0`, 0, true, search.Down},
-	{"silent", "a service or a machine does not answer", `up{job=~"services|gateway|agents|cassandra|kafka"} == 0`, time.Minute, true, search.Down},
+	{"silent", "a service or a machine does not answer", `up{job=~"services|gateway|agents|bookie|kafka"} == 0`, time.Minute, true, search.Down},
 	{"no_master", "a shard has no master", masters + ` == 0`, 30 * time.Second, true, search.Down},
 	{"two_masters", "a shard has two masters", masters + ` > 1`, time.Minute, true, search.Safety},
 	{"kafka_backlog", "a consumer of Kafka falls more and more behind", behind + ` > 30 and ` + behind + ` > max by (topic) (kafka_consumer_oldest_seconds offset 1m)`, 5 * time.Minute, true, search.Goal},
@@ -186,10 +207,11 @@ var Rules = []Rule{
 	{"attach_failed", "devices cannot reach Chat", `sum(rate(conn_attach_failed_total[30s])) > 1`, 20 * time.Second, false, ""},
 	{"late_copies", "copies or ticks are more than 5 seconds late", behind + ` > 5`, 20 * time.Second, false, ""},
 	{"given_up", "a record of Kafka could not be handled", grows("kafka_consumer_failed_total", "service, topic", "2m"), 0, false, ""},
-	{"cassandra_slots", "Chat waits for a free place in its own limit of calls to Cassandra", quantile("0.99", "chat_cassandra_wait_seconds", "instance") + ` > 0.05`, 20 * time.Second, false, ""},
+	{"store_slow", "a shard waits more than 50 ms until its entries are on the disks of a quorum", quantile("0.99", "chat_bk_append_seconds", "shard") + ` > 0.05`, 20 * time.Second, false, ""},
+	{"store_opened_again", "a shard had to open its entries in BookKeeper again", grows("chat_bk_failures_total", "shard", "1m"), 0, false, ""},
 	{"fanout_slots", "Chat waits for a free place in its own limit of calls that give entries to other users", quantile("0.99", "chat_fanout_wait_seconds", "instance, topic") + ` > 0.05`, 20 * time.Second, false, ""},
-	{"cassandra_waiting", "requests wait inside Cassandra", `sum by (host, pool) (cassandra_threadpools_pendingtasks{pool=~"MutationStage|ReadStage|Native-Transport-Requests"}) > 100`, 20 * time.Second, false, ""},
-	{"cassandra_dropped", "Cassandra has dropped requests", `sum by (scope) (increase(cassandra_droppedmessage_dropped_count[1m])) > 0`, 0, false, ""},
+	{"bookie_waiting", "entries wait inside a bookie for its journal", `sum by (host) (bookie_journal_JOURNAL_QUEUE_SIZE) > 1000`, 20 * time.Second, false, ""},
+	{"bookie_failed", "a bookie has refused entries", `sum by (host) (increase(bookkeeper_server_ADD_ENTRY_REQUEST_count{success="false"}[1m])) > 0`, 0, false, ""},
 	{"redis_busy", "Redis uses more than 80% of its processor", `sum by (instance) (rate(redis_cpu_main_seconds_total[30s])) > 0.8`, 30 * time.Second, false, ""},
 	{"redis_evicts", "Redis has removed keys because it is full", `sum(increase(redis_evicted_keys_total[1m])) > 0`, 0, false, ""},
 	{"postgres_locks", "statements of PostgreSQL wait for locks", `sum(postgres_waiting{kind="Lock"}) > 5`, 20 * time.Second, false, ""},
@@ -204,10 +226,13 @@ var facts = []Signal{
 	{oldestFact, `max({__name__=~"chat_oldest_task_seconds|kafka_consumer_oldest_seconds|outbox_oldest_seconds"})`},
 	// With few connections, one more or less looks like a lot.
 	{spreadFact, `max(sum by (instance) (conn_open)) / avg(sum by (instance) (conn_open)) and avg(sum by (instance) (conn_open)) >= 500`},
-	// The commit log always grows to a quarter of its disk, and is then written
-	// again from the beginning. That is no danger.
-	{diskFact, `min((0.8 * host_disk_size_bytes{cluster="cassandra"} - host_disk_used_bytes{cluster="cassandra"}) / (deriv(host_disk_used_bytes{cluster="cassandra"}[10m]) > 0)` +
-		` unless host_disk_used_bytes{cluster="cassandra",path=~".*commitlog.*"} / host_disk_size_bytes < 0.4)`},
+	// Every connection that Connection has now. It knows nothing of who it is: the
+	// workers count the people.
+	{connectedFact, `sum(conn_open)`},
+	// The journal of a bookie keeps some old files and deletes the others, so its disk
+	// does not go on filling.
+	{diskFact, `min((0.8 * ` + stores("host_disk_size_bytes", "") + ` - ` + stores("host_disk_used_bytes", "") + `) / ((` + stores("deriv(host_disk_used_bytes", "[10m])") + `) > 0)` +
+		` unless host_disk_used_bytes{cluster="bookie",path="/journal"} / host_disk_size_bytes < 0.4)`},
 }
 
 const (
@@ -215,6 +240,8 @@ const (
 	oldestFact  = "oldest"
 	spreadFact  = "spread"
 	diskFact    = "disk_left"
+
+	connectedFact = "connected"
 )
 
 // Incident is a time in which a rule was broken.

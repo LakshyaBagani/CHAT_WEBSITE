@@ -51,8 +51,8 @@ func runPlan(ctx context.Context, args []string) error {
 			})
 			f.BoolVar(&unwatched, "unwatched", false, "without a monitor; for a laptop")
 			f.StringVar(&pause, "pause-command", "", "shell command that pauses the master of a Chat shard for a while")
-			f.StringVar(&mend, "repair-command", "", "axes_small: shell command that starts a program again; it gets diagnose or restart, the program and a token")
-			f.DurationVar(&extra, "extra", extra, "axes250 and axes_small: how much longer than the plan the load may last, for small steps, repairs and long holds; negative: all that was approved, or in proportion to 2h for axes250")
+			f.StringVar(&mend, "repair-command", "", "on a laptop: shell command that starts a program again; it gets diagnose or restart, the program and a token")
+			f.DurationVar(&extra, "extra", extra, "a plan that looks for limits: how much longer than the plan the load may last, for small steps, repairs and long holds; negative: all that was approved, or what is usual for the plan")
 			f.StringVar(&folder, "resume", "", "go on with the run in this `folder`, whose controller has crashed; its plan and its end stay as they were")
 			f.Uint64Var(&o.Seed, "traffic-seed", o.Seed, "who writes to whom; default: random")
 			f.Float64Var(&s.AccountsPerSecond, "accounts", s.AccountsPerSecond, "how many accounts are made in a second")
@@ -69,6 +69,7 @@ func runPlan(ctx context.Context, args []string) error {
 	if err := read(s); err != nil {
 		return err
 	}
+	findSteps(s.Profile, &s.Options)
 	if o.Token, err = token(); err != nil {
 		return err
 	}
@@ -116,6 +117,9 @@ func runPlan(ctx context.Context, args []string) error {
 	for _, why := range r.Why {
 		fmt.Println("-", why)
 	}
+	if g := r.Goal; g != nil {
+		fmt.Printf("goal: %s %s\n", g.Verdict, g.Why)
+	}
 	if r.Verdict != audit.Pass {
 		return errVerdict
 	}
@@ -154,10 +158,12 @@ func extraFor(s *site.Site, prices *budget.Prices, asked time.Duration) (time.Du
 	return asked, nil
 }
 
-// onLaptop are the programs of deploy/compose.yaml that keep no data. The command
-// itself decides too.
+// onLaptop are the programs of deploy/compose.yaml that may be started again. There are
+// several bookies and bridges, so one of them can be away. The command itself decides
+// too.
 var onLaptop = []string{
 	"chat-1", "chat-2", "chat-3", "connection-1", "connection-2", "user", "group", "presence", "media", "call", "notification", "gateway",
+	"bookie-1", "bookie-2", "bookie-3", "bookie-4", "bridge-1", "bridge-2", "bridge-3",
 }
 
 // repairs says who starts programs of the backend again. Without the site and
@@ -169,6 +175,12 @@ func repairs(ctx context.Context, o *control.Options, s *site.Site, command stri
 		return errors.New("-repair-command is for a laptop, and the config file has its own way to repair")
 	case command != "":
 		o.Operator, o.OperatorName = repair.NewShell(command, onLaptop), "command"
+		o.Breakable = map[string]repair.Target{}
+		for _, program := range onLaptop {
+			if kind := monitor.Kind(program); o.Breakable[kind].Service == "" {
+				o.Breakable[kind] = repair.Target{Host: monitor.Laptop, Service: program}
+			}
+		}
 	case s.Repair != nil:
 		operator, err := repair.NewSSM(ctx, s)
 		if err != nil && (operator == nil || !goesOn) {
@@ -177,7 +189,14 @@ func repairs(ctx context.Context, o *control.Options, s *site.Site, command stri
 		if err != nil {
 			o.Log.Warn("not every program can be started again from here on", "why", err)
 		}
-		o.Operator, o.OperatorName = operator, "ssm"
+		o.Operator, o.OperatorName, o.Breakable = operator, "ssm", map[string]repair.Target{}
+		for _, a := range s.Agents {
+			for _, program := range s.Repair.Services[a.Cluster] {
+				if o.Breakable[program].Service == "" { // the first machine that has it
+					o.Breakable[program] = repair.Target{Host: a.Host, Service: program}
+				}
+			}
+		}
 	}
 	return nil
 }

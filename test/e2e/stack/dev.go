@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,14 +18,30 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/e2e/app"
 )
 
-// Addresses on the host, see docs/LLD.md section 11.
-const (
-	Gateway = "http://localhost:18080"
-	Origin  = "http://localhost:3000" // of the website, the default of ALLOWED_ORIGINS
+// Origin is that of the website, the default of ALLOWED_ORIGINS.
+const Origin = "http://localhost:3000"
 
-	userAdmin         = "http://localhost:19106"
-	notificationAdmin = "http://localhost:19110"
+// Addresses on the host, see docs/LLD.md section 11. The servers of a load test are
+// somewhere else and there are many of each: then E2E_GATEWAYS and the others name all
+// of them, with commas.
+var (
+	Gateways = addresses("E2E_GATEWAYS", "http://localhost:18080")
+	Gateway  = Gateways[0]
+
+	userAdmin          = addresses("E2E_USER_ADMINS", "http://localhost:19106")[0] // they share the codes
+	notificationAdmins = addresses("E2E_NOTIFICATION_ADMINS", "http://localhost:19110")
 )
+
+// Local says whether the tests are on the computer with the containers and the keys.
+// Otherwise nothing may look for them there: those would be of another installation.
+func Local() bool { return os.Getenv("E2E_GATEWAYS") == "" }
+
+func addresses(setting, local string) []string {
+	if list := os.Getenv(setting); list != "" {
+		return strings.Split(list, ",")
+	}
+	return []string{local}
+}
 
 var chatAdmins = map[string]string{
 	"chat-1": "http://localhost:19101",
@@ -107,7 +124,9 @@ func (p *Pushes) Run(ctx context.Context) {
 	every := time.NewTicker(200 * time.Millisecond)
 	defer every.Stop()
 	for {
-		p.look(ctx) // the service can be down during a failure test
+		for _, admin := range notificationAdmins {
+			p.look(ctx, admin) // the service can be down during a failure test
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -116,8 +135,8 @@ func (p *Pushes) Run(ctx context.Context) {
 	}
 }
 
-func (p *Pushes) look(ctx context.Context) {
-	resp, err := get(ctx, notificationAdmin+"/dev/pushes")
+func (p *Pushes) look(ctx context.Context, admin string) {
+	resp, err := get(ctx, admin+"/dev/pushes")
 	if err != nil {
 		return
 	}

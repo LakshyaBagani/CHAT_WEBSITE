@@ -21,7 +21,7 @@ func newService(name, target string, setBreaker func(string, bool), opts []grpc.
 	if err != nil {
 		return service{}, err
 	}
-	return service{conn: conn, guard: newGuard(name, func(open bool) { setBreaker(name, open) })}, nil
+	return service{conn: conn, guard: newGuard(name, breakFor, func(open bool) { setBreaker(name, open) })}, nil
 }
 
 // Close closes the connections.

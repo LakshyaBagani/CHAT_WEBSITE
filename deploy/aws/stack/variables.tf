@@ -18,8 +18,17 @@ variable "zone" {
   default     = "ap-south-1a"
 }
 
+variable "zone_id" {
+  description = "The id of zone, like aps1-az0. It names the same place in every account. There is no default: AWS says it."
+  type        = string
+  validation {
+    condition     = can(regex("^[a-z]{3,4}[0-9]-az[0-9]$", var.zone_id))
+    error_message = "The id of a zone looks like aps1-az0. Its name, like ap-south-1a, is another thing."
+  }
+}
+
 variable "standby_zone" {
-  description = "Only for the second copies of PostgreSQL and Redis."
+  description = "Only for an empty subnet, which RDS asks for. Nothing runs there."
   type        = string
   default     = "ap-south-1b"
 }
@@ -68,18 +77,17 @@ variable "ssh_public_key" {
 # ---- The size of the fleet ----
 
 variable "profile" {
-  description = "Sets all sizes below: pilot, core, climb, break250, break250x or axes250. See fleet.tf."
+  description = "Which of the two fleets: bk300 or bk200. Their sizes are in fleet.tf, and nothing here can change them."
   type        = string
   validation {
-    condition     = contains(["pilot", "core", "climb", "break250", "break250x", "axes250"], var.profile)
-    error_message = "Use pilot, core, climb, break250, break250x or axes250."
+    condition     = contains(["bk300", "bk200"], var.profile)
+    error_message = "Use bk300 or bk200."
   }
 }
 
 variable "began" {
-  description = "When the first machine of this run was started, in UTC. up.sh says it. Only axes250 needs it, to count its money."
+  description = "When the first machine of this run was started, in UTC. up.sh says it. Without it nobody could count the money."
   type        = string
-  default     = null
 }
 
 variable "spent" {
@@ -98,90 +106,40 @@ variable "approval" {
     guaranteed_cleanup_reserve_seconds = number
     cleanup_cost_reserve_usd           = number
   })
-  default = null
+  nullable = false
 }
 
-variable "app_servers" {
-  description = "Replaces the number of the profile. Each server takes 30,000 connections."
+variable "caps" {
+  description = "What one Connection server and one worker take, as somebody has measured it. There is no default: a guess would end the run or make it worthless."
+  type = object({
+    server_users = number
+    worker_users = number
+    worker_sends = number
+    worker_calls = number
+  })
+  nullable = false
+}
+
+variable "keep_history" {
+  description = "Messages stay for 30 days for new devices, and not only until all devices have them."
+  type        = bool
+  default     = false
+}
+
+variable "chat_lanes" {
+  description = "Chat sends small calls to one Connection server together: its CHAT_LANES. It is on, as in everything that was measured."
+  type        = bool
+  default     = true
+}
+
+variable "chat_threads" {
+  description = "How many threads of Go run at the same time in each Chat server, its GOMAXPROCS. Null: one for each processor, as Go does it."
   type        = number
-  default     = null
-}
-
-variable "chat_shards" {
-  description = "Replaces the number of the profile. At most one for each app server, and at least one for every two."
-  type        = number
-  default     = null
-}
-
-variable "cassandra_nodes" {
-  description = "Replaces the number of the profile."
-  type        = number
-  default     = null
-}
-
-variable "media_servers" {
-  description = "Replaces the number of the profile."
-  type        = number
-  default     = null
-}
-
-variable "chat_workers" {
-  description = "Replaces the number of the profile. With break250 each worker holds 19,444 connections, with break250x 43,750; 16,700 were tried on one computer."
-  type        = number
-  default     = null
-}
-
-variable "media_workers" {
-  description = "Replaces the number of the profile."
-  type        = number
-  default     = null
-}
-
-variable "media_worker_type" {
-  description = "Replaces the machine type of the profile."
-  type        = string
-  default     = null
-}
-
-variable "generation" {
-  description = "Of all machines: 7g (Graviton3) or 8g (Graviton4). Null: 8g for break250x, 7g for the others. 7g is the way out if the zone has too few of the newer ones."
-  type        = string
   default     = null
   validation {
-    condition     = var.generation == null ? true : contains(["7g", "8g"], var.generation)
-    error_message = "Use 7g or 8g."
+    condition     = var.chat_threads == null ? true : contains([1, 2, 3, 4], var.chat_threads)
+    error_message = "Use 1 to 4, or nothing."
   }
-}
-
-variable "storage_mode" {
-  description = "How the Chat service writes to Cassandra, for the whole life of the cluster. today: each change is a conditional batch. split: ticks and finished tasks are plain writes. journal: only what a user sends is a conditional batch."
-  type        = string
-  default     = "journal"
-  validation {
-    condition     = contains(["today", "split", "journal"], var.storage_mode)
-    error_message = "Use today, split or journal."
-  }
-}
-
-# ---- Cassandra on an r7g.xlarge or r8g.xlarge: 4 processors, 32 GB. First guesses, which
-# only a run on such machines can confirm. ----
-
-variable "cassandra_concurrent_writes" {
-  description = "Threads that write, on each node. They do not work, they wait for the commit log: 32, the default of Cassandra, were all taken while processors and disk still had room."
-  type        = number
-  default     = 128
-}
-
-variable "cassandra_request_threads" {
-  description = "Requests that a node works on at the same time, its native_transport_max_threads. Each write keeps one until it is confirmed. Two Chat servers for each node, with up to 128 calls each, need 256; with break250x 86 are enough. The default is 128."
-  type        = number
-  default     = 256
-}
-
-variable "cassandra_heap_gb" {
-  description = "Memory of Java, of the 32 GB of a node. The rest is for the page cache and what is outside the heap."
-  type        = number
-  default     = 12
 }
 
 variable "postgres_version" {

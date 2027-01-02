@@ -135,11 +135,11 @@ func TestSearchedRunWithoutNumbers(t *testing.T) {
 		}, []string{"| Reference | best: 34,000 users, 1,360 messages/s, 170 calls | not measured |", "| Repeats and refusals | not measured |"},
 			[]string{"users", "calls", "offered_per_s", "tick_p99_ms", "refused", "repeats", "dropped_calls", "delivered_copies_per_s"}},
 		"no monitor": {func(*testing.T, string, string) string { return "" },
-			[]string{"| Work that waited | not measured |"}, []string{"heavy_writes_per_message", "waiting_tasks_highest", "oldest_waiting_work_s"}},
+			[]string{"| Work that waited | not measured |"}, []string{"entries_per_message", "waiting_tasks_highest", "oldest_waiting_work_s"}},
 		"no signals": {func(t *testing.T, _, watched string) string {
 			write(t, watched, monitor.ReadingsFile, monitor.Reading{Time: rowStart, Values: map[string]map[string]monitor.Value{"kafka_oldest": {"{}": monitor.Value(math.NaN())}}})
 			return watched
-		}, []string{"| Work that waited | not measured |"}, []string{"heavy_writes_per_message", "waiting_tasks_highest", "oldest_waiting_work_s"}},
+		}, []string{"| Work that waited | not measured |"}, []string{"entries_per_message", "waiting_tasks_highest", "oldest_waiting_work_s"}},
 		"no plan of the stages": {func(t *testing.T, run, watched string) string {
 			remove(t, run, control.StagesFile)
 			return watched

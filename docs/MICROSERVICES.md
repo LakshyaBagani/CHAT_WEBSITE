@@ -7,7 +7,7 @@ How the backend from the [high-level design](HLD.md) is split. Details are in th
 | Service | Job | Owns | Details |
 |---|---|---|---|
 | **Connection** | Holds the WebSockets, passes frames between devices and services | Redis: which server each device is on, message limits | [connection](lld/connection.md) |
-| **Chat** | Checks, saves, copies and delivers messages, ticks, edits and deletes | Cassandra `chat` | [chat](lld/chat.md) |
+| **Chat** | Checks, saves, copies and delivers messages, ticks, edits and deletes | BookKeeper | [chat](lld/chat.md) |
 | **User** | Login, tokens, devices, profiles, blocks, contact matching, account deletion | PostgreSQL `user_db`; Redis copy of blocks | [user](lld/user.md) |
 | **Group** | Groups, members, roles, permissions | PostgreSQL `group_db`; Redis copy of members | [group](lld/group.md) |
 | **Presence** | Online, last seen, typing | Redis | [presence](lld/presence.md) |
@@ -55,7 +55,7 @@ Everything else goes through Kafka, see the [event contract](contracts/events.md
 - A short time limit on every call. Up to 3 retries with a growing wait, only when a repeat is safe.
 - Stop calling a failing service for a few seconds, then try once. A separate limit for each dependency.
 - Full queues slow senders down and never drop messages. Typing is dropped first.
-- If Kafka is down, chat still saves, and ticks and tasks wait in Cassandra.
+- If Kafka is down, chat still saves, and ticks and tasks wait in the log.
 - Failing tasks go to a failed-tasks topic with an alert.
 
 **Data**

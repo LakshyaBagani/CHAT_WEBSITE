@@ -13,6 +13,9 @@ import (
 var (
 	// ErrNewerMaster means that a master with a higher number owns the user.
 	ErrNewerMaster = errors.New("a newer master owns the user")
+	// ErrOtherShards means that the users were divided among other shards when the
+	// saved data was made. Trying again does not help.
+	ErrOtherShards = errors.New("the data was made with another list of shards")
 	// ErrConflict means that the batch was refused and nothing was saved.
 	ErrConflict = errors.New("the log has changed")
 	// ErrUnknown means that the write may have happened, or may still happen.
@@ -22,7 +25,7 @@ var (
 	ErrExpired = errors.New("the time of the entry is over")
 )
 
-// LogStore is the table user_log.
+// LogStore has what conditional batches save: messages, devices, tasks and ids.
 type LogStore interface {
 	// Claim makes the master with this number the owner of the user and returns
 	// the static columns. ErrNewerMaster: someone else is, and nothing changed.
@@ -47,7 +50,7 @@ type ClaimOptions struct {
 	Reserve int64
 }
 
-// PlainStore has the tables that are written without a condition. A write that
+// PlainStore has the rows that are written without a condition. A write that
 // comes late or twice changes nothing newer there. Each delete also covers what
 // comes later: no seq and no key is used twice.
 type PlainStore interface {
@@ -57,8 +60,8 @@ type PlainStore interface {
 	// means that there are no more. Some can be left over from failed writes; see
 	// userlog.Judge.
 	Entries(ctx context.Context, u userlog.UserID, after, upTo int64, limit int) ([]*chatv1.LogEntry, error)
-	// IDs looks for entries with these ids in both tables that have them, entry_ids
-	// and user_log. An id without a row is not in the map.
+	// IDs looks for entries with these ids in both kinds of rows that have them,
+	// KindID and those of plain writes. An id without a row is not in the map.
 	IDs(ctx context.Context, u userlog.UserID, ids []string) (map[string]*chatv1.IdRow, error)
 	// WritePlain saves w as a whole. After an error it can still be saved, now or
 	// later. ErrExpired: it has an entry whose time is over, and nothing is saved.
@@ -67,42 +70,11 @@ type PlainStore interface {
 	DropPlain(ctx context.Context, u userlog.UserID) error
 }
 
-// HintStore is the table task_hints: users that may have unfinished tasks.
+// HintStore knows the users that may have unfinished tasks.
 type HintStore interface {
 	PutHint(ctx context.Context, u userlog.UserID, epoch int64) error
 	// DeleteHints removes the user's hints with this number or a lower one.
 	DeleteHints(ctx context.Context, u userlog.UserID, epoch int64) error
-}
-
-// SharedGroups is what the actors of users need with Limits.Shared.
-type SharedGroups struct {
-	Rows  GroupRows
-	Stays Memberships
-	Hints HintReader
-}
-
-// GroupRows reads the logs of groups. Only messages that count are in them.
-type GroupRows interface {
-	// MessagesAfter reads what comes after a seq, in order. more is false if that is
-	// all there is.
-	MessagesAfter(ctx context.Context, group string, after int64, limit int) (rows []userlog.GroupRow, more bool, err error)
-	// MessagesBefore reads what comes before a seq, the newest first, with the times
-	// when they were written. Fewer than limit means that there are no more. before 0:
-	// from the end.
-	MessagesBefore(ctx context.Context, group string, before int64, limit int) ([]userlog.GroupRow, error)
-}
-
-// Memberships knows when users were in groups.
-type Memberships interface {
-	// Stays returns the times in which a user was in a group. They are complete for
-	// messages with versions from lowest to highest; 0 and 0: for all of the last 30 days.
-	Stays(ctx context.Context, group string, u userlog.UserID, lowest, highest int64) ([]userlog.Stay, error)
-}
-
-// HintReader looks for hints of one user.
-type HintReader interface {
-	// HasHint reports whether there is a hint, of any number.
-	HasHint(ctx context.Context, u userlog.UserID) (bool, error)
 }
 
 // Route is where a device is connected.

@@ -29,16 +29,34 @@ of_role() { jq -r --arg role "$1" '.hosts[] | select(.role == $role) | "\(.name)
 
 wait_for PostgreSQL open "$(jq -r .postgres.host fleet.json)" 5432
 wait_for Redis open "$(jq -r .redis.host fleet.json)" 6379
-while read -r name ip; do wait_for "Cassandra on $name" open "$ip" 9042; done < <(of_role cassandra)
 while read -r name ip; do
   wait_for "Kafka on $name" open "$ip" 9092
   wait_for "ZooKeeper on $name" zookeeper "$ip"
 done < <(of_role kafka)
 
-# Each job is tried for some minutes: PostgreSQL may just be moving to the other
-# zone, see up.sh.
-for job in postgres-init cassandra-init kafka-init user-migrate group-migrate media-migrate \
-  notification-migrate chat-migrate chat-ring-init; do
+# A new cluster of BookKeeper, which keeps the messages. The bookies end and start again
+# until there is one.
+zookeeper_says() { stack run --rm -T zookeeper-cli "$@" </dev/null; }
+# Only an answer that is a list counts. Anything else ends this, and nothing is made.
+there=$(zookeeper_says ls / | grep '^\[' | tail -1) || true
+case $there in
+  "["*bookkeeper*"]") ;;
+  "["*"]") zookeeper_says create /bookkeeper "" >/dev/null ;;
+  *) echo "ZooKeeper gave no list of what it has: ${there:-nothing}" >&2 && exit 1 ;;
+esac
+there=$(zookeeper_says ls /bookkeeper | grep '^\[' | tail -1) || true
+case $there in
+  *ledgers*) echo "BookKeeper: its cluster is there already" ;;
+  "[]")
+    stack run --rm -T bookkeeper-shell initnewcluster </dev/null
+    echo "BookKeeper: made a new cluster"
+    ;;
+  *) echo "ZooKeeper has something else in /bookkeeper: ${there:-nothing}" >&2 && exit 1 ;;
+esac
+while read -r name ip; do wait_for "The bookie on $name" open "$ip" 3181; done < <(of_role bookie)
+
+# Each job is tried for some minutes: a database may not take it at once.
+for job in postgres-init kafka-init user-migrate group-migrate media-migrate notification-migrate chat-ring-init; do
   end=$((SECONDS + within))
   until stack up --no-log-prefix --force-recreate --exit-code-from "$job" "$job"; do
     if [ $SECONDS -ge $end ]; then

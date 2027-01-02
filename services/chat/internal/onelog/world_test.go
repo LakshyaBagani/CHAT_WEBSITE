@@ -50,6 +50,10 @@ type world struct {
 	dbMu  sync.Mutex
 	clock time.Time // of the call that the store carries out now; guarded by dbMu
 	store *storetest.Memory
+	// unheard has what the newest master knows of a device whose later ack a replaced
+	// server has saved: news for nobody until the device connects or the next load
+	// comes. Guarded by dbMu.
+	unheard map[string]int64
 
 	mu      sync.Mutex
 	rnd     *rand.Rand
@@ -80,7 +84,7 @@ func newWorld(t testing.TB, seed uint64, split userlog.Split) *world {
 		config: actor.Config{Inbox: 256, Idle: 5 * time.Minute, FlushDelay: 200 * time.Millisecond, Limits: userlog.Limits{
 			MaxTasks: 1000, PushWait: 5 * time.Second, Split: split,
 			Fixes: userlog.Fixes{TickIDs: true, LinkedWebsite: true, ConfirmSkips: true, CopyOrder: true}}},
-		down: map[string]time.Time{}, hooks: map[string]func(*server, func() error) error{}, n: map[string]int{},
+		unheard: map[string]int64{}, down: map[string]time.Time{}, hooks: map[string]func(*server, func() error) error{}, n: map[string]int{},
 		kafka: map[string]*topic{}, around: map[string]*neighbour{}, books: newBooks(), conns: map[string]*device{},
 	}
 	w.ctx, w.stop = context.WithCancel(context.Background())
@@ -471,7 +475,12 @@ func (s *server) LoadPlain(ctx context.Context, u userlog.UserID) (userlog.Plain
 		read := func(t table, keep func(rows userlog.PlainRows)) error {
 			rows, err := call(s, "load_"+string(t), func() (rows userlog.PlainRows, err error) {
 				s.w.look(t)
-				s.w.db(time.Now(), func(m *storetest.Memory) { rows, err = m.LoadPlain(ctx, u) })
+				newest := !s.replaced()
+				s.w.db(time.Now(), func(m *storetest.Memory) {
+					if rows, err = m.LoadPlain(ctx, u); err == nil && newest && t == tableProgress {
+						clear(s.w.unheard)
+					}
+				})
 				return rows, err
 			})
 			if err == nil {
@@ -534,10 +543,28 @@ func (s *server) WritePlain(_ context.Context, _ userlog.UserID, p userlog.Plain
 	}
 	_, err := call(s, "write_plain", func() (struct{}, error) {
 		w.say("%s write_plain: %s", s.name, partsOf(p))
+		w.hear(s.replaced(), p.Confirmed)
 		w.land(at, p)
 		return struct{}{}, nil
 	})
 	return err
+}
+
+// replaced reports whether there is a newer master.
+func (s *server) replaced() bool { s.w.mu.Lock(); defer s.w.mu.Unlock(); return s != s.w.newest }
+
+// hear is called just before acks are saved, by the newest master or by a replaced one.
+func (w *world) hear(replaced bool, acks map[string]int64) {
+	known := w.cursors()
+	w.db(time.Now(), func(*storetest.Memory) {
+		for device, seq := range acks {
+			if _, noted := w.unheard[device]; !replaced {
+				delete(w.unheard, device)
+			} else if !noted && seq > known[device] {
+				w.unheard[device] = known[device]
+			}
+		}
+	})
 }
 
 // land saves a plain write, or a part of it.
@@ -568,7 +595,7 @@ const (
 
 // loosePart is what a plain write without an answer has for one table. Only one
 // replica has it. Each read of the table can find it there or not. If one does, all
-// later ones do too, because Cassandra then repairs the others.
+// later ones do too, because the store then repairs the others.
 type loosePart struct {
 	table table
 	at    time.Time

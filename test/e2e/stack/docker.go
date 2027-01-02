@@ -27,6 +27,9 @@ type Docker struct {
 }
 
 func docker(ctx context.Context, args ...string) (string, error) {
+	if !Local() {
+		return "", errors.New("no containers: the servers are somewhere else")
+	}
 	ctx, cancel := context.WithTimeout(ctx, dockerWait)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
@@ -157,6 +160,9 @@ func (d *Docker) Restore(ctx context.Context) error {
 // Media service deletes such a file one hour later, which is too long for a
 // test. It reports whether the file has really lost its last link.
 func AgeUnlinkedFile(ctx context.Context, fileID string) (bool, error) {
+	if !Local() {
+		return false, errors.New("only for the local installation")
+	}
 	if strings.Trim(fileID, "0123456789abcdef-") != "" {
 		return false, errors.New("not a file id")
 	}

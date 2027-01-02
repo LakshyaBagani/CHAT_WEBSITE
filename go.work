@@ -14,3 +14,7 @@ use (
 	./test/e2e
 	./test/load
 )
+
+// Pebble, which Chat uses, asks for a version of genproto from before its packages were divided into modules of
+// their own. In the workspace both would have the same packages.
+replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20261202194610-22e8acf14972

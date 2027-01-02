@@ -286,7 +286,7 @@ func TestPeerMethods(t *testing.T) {
 	for _, m := range peerService.Methods {
 		names = append(names, fullMethod(m.MethodName))
 	}
-	if got := strings.Join(names, " "); got != "/chat.internal.PeerService/ApplyUserEvent /chat.internal.PeerService/Settle /chat.internal.PeerService/AppendToGroup" {
+	if got := strings.Join(names, " "); got != "/chat.internal.PeerService/ApplyUserEvent /chat.internal.PeerService/Settle" {
 		t.Errorf("methods %s", got)
 	}
 }

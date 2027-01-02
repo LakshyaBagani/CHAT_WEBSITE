@@ -6,11 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"net"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +31,7 @@ import (
 	connectionv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/connection/v1"
 	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 )
 
 const (
@@ -233,28 +238,84 @@ func (d *directory) GetStays(_ context.Context, r *groupv1.GetStaysRequest) (*gr
 // devices stands in for the Connection service.
 type devices struct {
 	connectionv1.UnimplementedConnectionServiceServer
-	c    *cluster
-	addr string
+	c      *cluster
+	addrs  []string // one for each server; they share the connections
+	stops  []func() // ends a server at once, as a crash does
+	pushes atomic.Int64
 
 	mu     sync.Mutex
 	byConn map[string]*device
+	lost   int    // the server that is down, or -1
+	old    string // a connection that nobody has any more
+	late   int    // entries that came for it
 }
 
 func newDevices(t *testing.T, c *cluster) *devices {
-	d := &devices{c: c, byConn: map[string]*device{}}
-	d.addr = serve(t, func(s *grpc.Server) { connectionv1.RegisterConnectionServiceServer(s, d) })
+	d := &devices{c: c, byConn: map[string]*device{}, lost: -1}
+	servers := 2 // the fewest with which one can get lost
+	if n, err := strconv.Atoi(os.Getenv("TEST_CONNECTION_SERVERS")); err == nil {
+		servers = max(1, n)
+	}
+	for range servers {
+		addr, stop := d.start(t, "127.0.0.1:0")
+		d.addrs, d.stops = append(d.addrs, addr), append(d.stops, stop)
+	}
+	t.Cleanup(func() {
+		for _, stop := range d.stops {
+			stop()
+		}
+	})
 	return d
 }
 
+func (d *devices) start(t *testing.T, at string) (addr string, stop func()) {
+	l := must[net.Listener](t)(net.Listen("tcp", at))
+	s := grpc.NewServer()
+	lanes := lane.NewServer(s)
+	connectionv1.RegisterConnectionServiceServer(lanes, d)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = s.Serve(l) }()
+	return l.Addr().String(), sync.OnceFunc(func() { lanes.Stop(); s.Stop(); <-done })
+}
+
+// of returns the server that has the connections of a user.
+func (d *devices) of(user string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(user))
+	home := int(h.Sum32() % uint32(len(d.addrs)))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if home == d.lost {
+		home = (home + 1) % len(d.addrs)
+	}
+	return d.addrs[home]
+}
+
 func (d *devices) Push(_ context.Context, r *connectionv1.PushRequest) (*connectionv1.PushResponse, error) {
+	d.pushes.Add(1)
 	d.mu.Lock()
 	to := d.byConn[r.ConnId]
+	if r.ConnId == d.old {
+		d.late += len(r.Event.GetLogBatch().GetEntries())
+	}
 	d.mu.Unlock()
 	if to == nil || to.id != r.DeviceId {
 		return &connectionv1.PushResponse{Result: connectionv1.PushResult_PUSH_RESULT_NOT_CONNECTED}, nil
 	}
 	to.receive(r.Event.GetLogBatch().GetEntries())
 	return &connectionv1.PushResponse{Result: connectionv1.PushResult_PUSH_RESULT_QUEUED}, nil
+}
+
+// watch counts from now on what comes for a connection, and returns how much that was.
+func (d *devices) watch(conn string) (late func() int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.old, d.late = conn, 0
+	return func() int {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.late
+	}
 }
 
 func (d *devices) CloseDevice(_ context.Context, r *connectionv1.CloseDeviceRequest) (*connectionv1.CloseDeviceResponse, error) {
@@ -281,7 +342,7 @@ type device struct {
 	saved    int64 // the highest seq that it has
 	log      []*chatv1.LogEntry
 	seqs     map[string]int64
-	again    int // messages of groups that came once more, with another number
+	early    int // ticks for messages that had not arrived
 	problems []string
 	silent   bool
 	wakeAck  chan struct{}
@@ -333,31 +394,15 @@ func (c *cluster) device(t *testing.T, user string, kind commonv1.DeviceKind) *d
 	return d
 }
 
-// renumbered reports whether an entry has another number each time that it is
-// sent: a message of somebody else from the log of a group.
-func (d *device) renumbered(e *chatv1.LogEntry) bool {
-	m := e.GetMessage()
-	return d.c.groupLogs() && m.GetChat().GetKind() == commonv1.ChatKind_CHAT_KIND_GROUP && m.SenderId != d.user
-}
-
 // receive is what the app does with entries.
 func (d *device) receive(entries []*chatv1.LogEntry) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, e := range entries {
-		if e.Seq <= d.saved && !d.renumbered(e) {
+		if e.Seq <= d.saved {
 			continue // it has this one
 		}
 		first, twice := d.seqs[e.EntryId]
-		if twice && d.renumbered(e) {
-			// The app knows it by its id.
-			d.saved = max(d.saved, e.Seq)
-			d.again++
-			if d.seen != nil {
-				d.seen(e)
-			}
-			continue
-		}
 		if twice && e.GetReceipts() == nil {
 			d.problems = append(d.problems, fmt.Sprintf("entry %s has the seqs %d and %d", e.EntryId, first, e.Seq))
 		}
@@ -365,6 +410,14 @@ func (d *device) receive(entries []*chatv1.LogEntry) {
 		if !d.forget {
 			d.seqs[e.EntryId] = e.Seq
 			d.log = append(d.log, e)
+			if e.GetMessage() != nil {
+				d.c.arrived.Store(d.user+e.EntryId, true)
+			}
+			for _, r := range e.GetReceipts().GetReceipts() {
+				if _, ok := d.c.arrived.Load(r.FromUserId + r.UpTo.GetMessageId()); !ok {
+					d.early++ // a tick for a message that no device of that person has
+				}
+			}
 		}
 		if d.seen != nil {
 			d.seen(e)
@@ -405,7 +458,7 @@ func (d *device) problem(text string) {
 }
 
 func (d *device) saveRoute(conn string) error {
-	value := fmt.Sprintf("%s|%s|phone|%d", d.c.devices.addr, conn, time.Now().Add(90*time.Second).UnixMilli())
+	value := fmt.Sprintf("%s|%s|phone|%d", d.c.devices.of(d.user), conn, time.Now().Add(90*time.Second).UnixMilli())
 	return d.c.redis.HSet(context.Background(), "conn:user:"+d.user, d.id, value).Err()
 }
 
@@ -445,7 +498,7 @@ func (d *device) attach(conn string) bool {
 	saved := d.saved
 	d.mu.Unlock()
 	_, err := call(d.c, d.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.AttachResponse, error) {
-		return chat.Attach(ctx, &chatv1.AttachRequest{UserId: d.user, DeviceId: d.id, SavedSeq: saved, Route: &chatv1.Route{Server: d.c.devices.addr, ConnId: conn}})
+		return chat.Attach(ctx, &chatv1.AttachRequest{UserId: d.user, DeviceId: d.id, SavedSeq: saved, Route: &chatv1.Route{Server: d.c.devices.of(d.user), ConnId: conn}})
 	})
 	return err == nil || status.Code(err) == codes.PermissionDenied
 }

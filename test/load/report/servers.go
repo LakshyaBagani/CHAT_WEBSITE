@@ -19,12 +19,11 @@ import (
 // Servers is what the backend had to do in a stage.
 type Servers struct {
 	Stage string `json:"stage"`
-	// Requests to Cassandra for each confirmed message. Heavy writes are those with
-	// a condition, which take several rounds between the replicas. In each of them
-	// Cassandra reads once itself, and counts that as a read too.
-	Heavy stats.Number `json:"heavy_writes_per_message"`
-	Plain stats.Number `json:"plain_writes_per_message"`
-	Reads stats.Number `json:"reads_per_message"`
+	// What Chat sends to BookKeeper for each confirmed message. An entry has many
+	// changes, and waits once for the disks. Bytes are those of one copy.
+	Entries stats.Number `json:"entries_per_message"`
+	Changes stats.Number `json:"changes_per_message"`
+	Bytes   stats.Number `json:"bytes_per_message"`
 
 	Kafka  stats.Number     `json:"kafka_oldest_s"` // the highest value: how old the oldest record was that waited
 	Groups map[string]Group `json:"machines"`       // by their cluster
@@ -32,7 +31,8 @@ type Servers struct {
 	Tasks  stats.Number `json:"waiting_tasks"`    // the most tasks of Chat that waited at one time
 	Oldest stats.Number `json:"oldest_waiting_s"` // the highest age of any work that waited
 
-	row int // number of the stage in the report; names can come twice
+	row   int // number of the stage in the report; names can come twice
+	pools []Pool
 }
 
 // wait is how old the oldest work was that waited at one moment.
@@ -92,7 +92,7 @@ func servers(path string, start time.Time, rows []Row) ([]Servers, []wait, error
 		if seen[i] == nil {
 			seen[i] = map[string]map[string]values{}
 		}
-		for _, signal := range []string{"host_cpu", "host_memory", "host_disk", "host_network_in", "host_network_out", "kafka_oldest", "chat_oldest_task", "outbox_oldest", "chat_tasks_waiting", "cassandra_requests"} {
+		for _, signal := range []string{"host_cpu", "host_cpus", "host_memory", "host_disk", "host_network_in", "host_network_out", "kafka_oldest", "chat_oldest_task", "outbox_oldest", "chat_tasks_waiting", "store_work"} {
 			if seen[i][signal] == nil {
 				seen[i][signal] = map[string]values{}
 			}
@@ -117,14 +117,20 @@ func servers(path string, start time.Time, rows []Row) ([]Servers, []wait, error
 	return all, waited, err
 }
 
+// clusterOf is the kind of machine that the labels of a signal name, or "".
+func clusterOf(labels string) string {
+	_, rest, _ := strings.Cut(labels, `cluster="`)
+	cluster, _, _ := strings.Cut(rest, `"`)
+	return cluster
+}
+
 func summary(x Row, seen map[string]map[string]values) Servers {
-	s := Servers{Stage: x.Stage, Kafka: nothing, Tasks: nothing, Oldest: nothing, Groups: map[string]Group{}}
-	perMessage := func(scope string) stats.Number {
-		v := seen["cassandra_requests"][`{scope="`+scope+`"}`]
+	s := Servers{Stage: x.Stage, Kafka: nothing, Tasks: nothing, Oldest: nothing, Groups: map[string]Group{}, pools: pools(seen, int(enough*(x.To-x.From)/stats.Width.Seconds()))}
+	perMessage := func(kind string) stats.Number {
+		v := seen["store_work"][`{kind="`+kind+`"}`]
 		return stats.Number(v.sum / float64(v.n) / x.Confirmed) // not a number if one is missing
 	}
-	s.Heavy, s.Plain = perMessage("CASWrite"), perMessage("Write")
-	s.Reads = perMessage("Read")
+	s.Entries, s.Changes, s.Bytes = perMessage("entries"), perMessage("changes"), perMessage("bytes")
 	for _, v := range seen["kafka_oldest"] {
 		raise(&s.Kafka, v.highest)
 	}
@@ -138,8 +144,7 @@ func summary(x Row, seen map[string]map[string]values) Servers {
 	}
 	worst := func(signal string, set func(g *Group, v values)) {
 		for labels, v := range seen[signal] {
-			_, rest, _ := strings.Cut(labels, `cluster="`)
-			cluster, _, _ := strings.Cut(rest, `"`)
+			cluster := clusterOf(labels)
 			g, ok := s.Groups[cluster]
 			if !ok {
 				g = Group{nothing, nothing, nothing, nothing, nothing}
@@ -190,7 +195,7 @@ func (r *Report) machines(line func(string, ...any)) {
 	percent := func(n stats.Number) string { return show("%.0f%%", n, 100) }
 	mega := func(n stats.Number) string { return show("%.0f", n, 1e-6) }
 	line("\n## What the servers did, stage by stage\n")
-	line("Requests to Cassandra are for each confirmed message; *heavy* writes have a condition, and the reads include the one that Cassandra does itself for each of them. The machines are the worst of their group: processors (average), memory and disk (highest), network in and out in MB/s (average).\n")
+	line("Entries, changes and bytes are what Chat sends to BookKeeper for each confirmed message. An entry holds many changes and waits once for the disks, and the bytes are those of one copy. The machines are the worst of their group: processors (average), memory and disk (highest), network in and out in MB/s (average).\n")
 	groups := map[string]bool{}
 	for _, s := range r.Servers {
 		for name := range s.Groups {
@@ -198,7 +203,7 @@ func (r *Report) machines(line func(string, ...any)) {
 		}
 	}
 	names := slices.Sorted(maps.Keys(groups))
-	line("| Stage | Heavy writes | Plain writes | Reads | Kafka: oldest that waits | %s |", strings.Join(names, " | "))
+	line("| Stage | Entries | Changes | Bytes | Kafka: oldest that waits | %s |", strings.Join(names, " | "))
 	line("|---|---:|---:|---:|---:|%s", strings.Repeat("---|", len(names)))
 	for _, s := range r.Servers {
 		cells := make([]string, 0, len(names))
@@ -210,6 +215,6 @@ func (r *Report) machines(line func(string, ...any)) {
 			}
 			cells = append(cells, fmt.Sprintf("%s, %s, %s, %s/%s", percent(g.CPU), percent(g.Memory), percent(g.Disk), mega(g.In), mega(g.Out)))
 		}
-		line("| %s | %s | %s | %s | %s | %s |", s.Stage, perMessage(s.Heavy), perMessage(s.Plain), perMessage(s.Reads), show("%.1f s", s.Kafka, 1), strings.Join(cells, " | "))
+		line("| %s | %s | %s | %s | %s | %s |", s.Stage, perMessage(s.Entries), perMessage(s.Changes), show("%.0f", s.Bytes, 1), show("%.1f s", s.Kafka, 1), strings.Join(cells, " | "))
 	}
 }

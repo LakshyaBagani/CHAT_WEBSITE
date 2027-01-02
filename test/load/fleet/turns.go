@@ -6,7 +6,7 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/plan"
 )
 
-// In a run with phases, those who are away do not all wait for the end. They come
+// In a run that imitates a day, those who are away do not all wait for the end. They come
 // online in turns: a twentieth of them at a time gets what has waited, and leaves
 // again. One arrives after the other, so that there is never a crowd at the door.
 const (
@@ -21,12 +21,10 @@ const (
 
 // turnFor is how long a turn is in a timeline, or 0 if there are none.
 func turnFor(t plan.Timeline) time.Duration {
-	for _, s := range t {
-		if s.Phase != plan.NoPhase {
-			return min(max(t.Length()/(turns*visits), shortestTurn), longestTurn)
-		}
+	if !t.Daily() {
+		return 0
 	}
-	return 0
+	return min(max(t.Length()/(turns*visits), shortestTurn), longestTurn)
 }
 
 // Rota says who of those who are away is online for a while, and when. It depends

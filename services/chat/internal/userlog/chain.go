@@ -42,7 +42,7 @@ func Judge(rows []*chatv1.LogEntry) (real []*chatv1.LogEntry, gaps []Gap) {
 	return real, gaps
 }
 
-// MustLoad reports whether a load must read a row of user_entries, however many it
+// MustLoad reports whether a load must read a plain entry, however many it
 // has already. finishedIDs is the saved number of WorkIDs, or 0. There can be rows
 // of failed writes above it. Without that number all rows of the journal are
 // needed; the ones from before it, which have no prev_seq, all count.
@@ -50,7 +50,7 @@ func MustLoad(e *chatv1.LogEntry, finishedIDs int64) bool {
 	return e.Seq > finishedIDs && (finishedIDs > 0 || e.PrevSeq != nil)
 }
 
-// EntryTTL is how long an entry lives in the table user_entries. A message that
+// EntryTTL is how long a plain entry lives. A message that
 // comes late has only what is left since it was sent. 0 or less: it is not saved
 // at all.
 func EntryTTL(e *chatv1.LogEntry, now time.Time) time.Duration {
@@ -58,5 +58,5 @@ func EntryTTL(e *chatv1.LogEntry, now time.Time) time.Duration {
 	if ms := e.GetMessage().GetSavedAtMs(); ms > 0 {
 		ttl = min(ttl, time.UnixMilli(ms).Add(messageTTL).Sub(now))
 	}
-	return ttl.Truncate(time.Second) // Cassandra takes whole seconds, and 0 means for ever
+	return ttl.Truncate(time.Second) // the store takes whole seconds, and 0 means for ever
 }

@@ -8,10 +8,10 @@
 | `service-base.yaml`, `services/*.yaml` | Our own services: what they share, and one file for each |
 | `image/` | One Dockerfile for all services, and the health check inside the image |
 | `envoy/envoy.yaml` | The gateway. All routes are there already |
-| `postgres/`, `cassandra/`, `kafka/`, `minio/` | Databases, logins, keyspace, topics and buckets, checked at each `make up` |
+| `postgres/`, `bookkeeper/`, `kafka/`, `minio/` | Databases, logins, settings of the bookies, topics and buckets, checked at each `make up` |
 | `.env`, `keys/` | Random secrets and the signing key. Made by `make up`, ignored by git |
 
-If `.env` is lost while the data is still there, the passwords no longer fit: run `make reset`, which deletes all local data. Do not delete the volumes of ZooKeeper or Cassandra alone, because the numbers of the masters in both belong together.
+If `.env` is lost while the data is still there, the passwords no longer fit: run `make reset`, which deletes all local data. Do not delete the volumes of ZooKeeper or of the bookies alone: ZooKeeper says which logs belong to which shard.
 
 ## Login codes and pushes
 
@@ -29,7 +29,7 @@ Every part writes what failed and what was slow to its log: `make logs`, or `mak
 | `gateway` | Answers with status 400 or more, answers that broke off, and requests of 1 second or more. A WebSocket only if it was refused |
 | Our services | [Failed and slow requests](../docs/LLD.md#8-observability), and calls to other systems. `LOG_SLOW_MS=200 make up` changes what counts as slow |
 | `postgres` | Statements of 500 ms or more, and waits of 1 second or more for a lock |
-| `cassandra` | Reads of 500 ms or more, every 5 seconds (`MonitoringTask`), and pauses of 200 ms or more for garbage collection (`GCInspector`) |
+| `bookie-1` to `bookie-4`, `bridge-1` to `bridge-3` | Lost connections, bookies that were replaced, and logs that were closed for a new master. Chat itself writes a line when it opens the log of a shard, and when it had to stop it |
 
 No line has the values: ids in a path become `*`, and those in a statement `$1` or `?`. The lines of the gateway are JSON:
 

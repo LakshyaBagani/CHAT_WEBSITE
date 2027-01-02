@@ -4,11 +4,11 @@
 # this computer is off.
 #
 #   arm.sh --hours <1 to 6, also 2.5>
-#   arm.sh --approved                    for axes250: after the approved time,
-#                                        which can be more than 6 hours
+#   arm.sh --approved                    after the approved time, which can be more
 #
-# It refuses without the approval of the owner in settings.env. The time cannot be moved later, because the machines know it too. The bucket
-# for images stays the same when this is called again for the next run.
+# It refuses without the approval of the owner in settings.env. The time cannot be moved
+# later, because the machines know it too. The bucket for images stays the same when
+# this is called again for the next run.
 . "$(dirname "$0")/session.sh"
 
 if [ "${1:-}" = --approved ] && [ $# = 1 ]; then

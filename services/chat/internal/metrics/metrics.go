@@ -11,7 +11,6 @@ type Metrics struct {
 	BatchRequests   prometheus.Histogram
 	BatchResults    *prometheus.CounterVec
 	PlainWrites     *prometheus.CounterVec
-	Rows            *prometheus.CounterVec // by operation and change
 	Actors          prometheus.Gauge
 	CacheBytes      prometheus.Gauge
 	Cache           *prometheus.CounterVec
@@ -20,28 +19,26 @@ type Metrics struct {
 	TakeoverSeconds prometheus.Histogram
 	Fenced          prometheus.Counter
 
-	// These tell a full limit of our own from a slow Cassandra.
-	CassandraWait  *prometheus.HistogramVec // by result: SlotFree or SlotNone
-	CassandraCalls prometheus.Gauge
-	CassandraLimit prometheus.Gauge
-
 	// FanoutWait shows whether CHAT_FANOUT_CALLS is too low.
 	FanoutWait *prometheus.HistogramVec // by topic
 
-	Reports *prometheus.CounterVec // of the journal, by result: ReportTaken and others
+	// EntriesTaken falls again when the giver gets its answer, so it shows what is lost if
+	// this server dies now: the giver must try again.
+	EntriesTaken *prometheus.GaugeVec // by kind: EntryTicks or EntryOther
+
+	Reports *prometheus.CounterVec // by result: ReportTaken and others
 
 	// Acks is nil while CHAT_ACK_BATCH is off.
 	Acks *Acks
 
-	// Only with the journal.
-	SettleSeconds *prometheus.HistogramVec // of copies and ticks; no labels, so it is not there without the journal
+	SettleSeconds *prometheus.HistogramVec // of copies and ticks; no labels, so it is not there before the first one
 	DirectTasks   *prometheus.CounterVec   // by reason
 }
 
-// Results of waiting for one of the slots for calls to Cassandra.
+// Kinds of entries that another server gives to this one.
 const (
-	SlotFree = "ok"
-	SlotNone = "gave_up"
+	EntryTicks = "ticks"
+	EntryOther = "other"
 )
 
 // Results of telling a master what became of its task. Each server counts for
@@ -68,9 +65,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		BatchResults: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "chat_batch_result_total", Help: "Batches by result."}, []string{"result"}),
 		PlainWrites: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_plain_write_total", Help: "Writes without a condition by result; only with CHAT_SPLIT_*."}, []string{"result"}),
-		Rows: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_cassandra_rows_total", Help: "Rows in batches for Cassandra, by change: put or delete."}, []string{"operation", "change"}),
+			Name: "chat_plain_write_total", Help: "Writes without a condition, by result."}, []string{"result"}),
 		Actors:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "chat_actors", Help: "Active users."}),
 		CacheBytes: prometheus.NewGauge(prometheus.GaugeOpts{Name: "chat_cache_bytes", Help: "Memory of cached logs, roughly."}),
 		Cache: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -83,29 +78,23 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "chat_takeover_seconds", Help: "From becoming master until all hints are read.", Buckets: append(fast, 30, 60)}),
 		Fenced: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "chat_fenced_total", Help: "Users that this server lost to a newer master."}),
-		CassandraWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "chat_cassandra_wait_seconds",
-			Help:    "Time that a call to Cassandra waited until it could start, or gave up.",
-			Buckets: fast}, []string{"result"}),
-		CassandraCalls: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "chat_cassandra_calls", Help: "Calls to Cassandra that are running."}),
-		CassandraLimit: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "chat_cassandra_calls_limit", Help: "Calls to Cassandra that can run at the same time."}),
 		FanoutWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "chat_fanout_wait_seconds",
 			Help:    "Time that a call for the entries of other users waited until it could start.",
 			Buckets: fast}, []string{"topic"}),
+		EntriesTaken: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "chat_entries_taken", Help: "Entries that other servers gave to this one and that are not answered yet, by kind."}, []string{"kind"}),
 		Reports: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_settle_reports_total", Help: "Reports about copies and ticks to the masters that have them as tasks; only with CHAT_JOURNAL."}, []string{"result"}),
+			Name: "chat_settle_reports_total", Help: "Reports about copies and ticks to the masters that have them as tasks."}, []string{"result"}),
 		SettleSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name: "chat_settle_seconds", Help: "From a copy or tick to the moment when every log has it; only with CHAT_JOURNAL.",
+			Name: "chat_settle_seconds", Help: "From a copy or tick to the moment when every log has it.",
 			Buckets: append(fast, 30, 60, 300)}, nil),
 		DirectTasks: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_direct_tasks_total", Help: "Copies and ticks that this server brings to the logs without Kafka, by reason; only with CHAT_JOURNAL."}, []string{"reason"}),
+			Name: "chat_direct_tasks_total", Help: "Copies and ticks that this server brings to the logs without Kafka, by reason."}, []string{"reason"}),
 	}
-	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.PlainWrites, m.Rows, m.Actors,
+	reg.MustRegister(m.Sends, m.SendSeconds, m.DeliverySeconds, m.BatchRequests, m.BatchResults, m.PlainWrites, m.Actors,
 		m.CacheBytes, m.Cache, m.Master, m.Epoch, m.TakeoverSeconds, m.Fenced,
-		m.CassandraWait, m.CassandraCalls, m.CassandraLimit, m.FanoutWait, m.Reports, m.SettleSeconds, m.DirectTasks)
+		m.FanoutWait, m.EntriesTaken, m.Reports, m.SettleSeconds, m.DirectTasks)
 	return m
 }
 

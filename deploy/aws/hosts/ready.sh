@@ -36,7 +36,7 @@ check_all() {
         # 401 means that the gateway has User's public keys and checks tokens.
         check gateway answers 401 "http://$ip:8080/v1/me"
         ;;
-      cassandra) check cassandra open "$ip" 9042 && check metrics answers 200 "http://$ip:7072/metrics" ;;
+      bookie) check bookie open "$ip" 3181 && check metrics answers 200 "http://$ip:8000/metrics" ;;
       kafka) check kafka open "$ip" 9092 && check zookeeper zookeeper "$ip" && check metrics answers 200 "http://$ip:7072/metrics" ;;
       media) check livekit answers 200 "http://$ip:7880/" && check coturn answers 200 "http://$ip:9641/metrics" ;;
       worker) check worker open "$ip" 7070 ;;
@@ -49,7 +49,7 @@ check_all() {
   wait
 }
 
-masters() { # one line for each app server: name, shards of which it is the master
+masters() { # one line for each server of Chat: name, shards of which it is the master
   local name ip
   while read -r name ip; do
     echo "$name $(curl --silent --max-time 4 "http://$ip:9101/metrics" |

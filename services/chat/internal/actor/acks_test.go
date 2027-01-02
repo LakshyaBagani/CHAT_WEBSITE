@@ -316,7 +316,7 @@ func TestScenario33AcksDuringAWrite(t *testing.T) {
 	}
 }
 
-// Cassandra stands still, and the memory fills up: at 70% nobody waits for the timer
+// The store stands still, and the memory fills up: at 70% nobody waits for the timer
 // any more, at 90% new messages are refused, and at 100% acks are. Afterwards the
 // refused devices name their numbers again, and nothing is missing.
 func TestQ03Scenarios34To36TheMemoryFillsUp(t *testing.T) {
@@ -489,9 +489,9 @@ func TestQ06ProducersTimersAndStops(t *testing.T) {
 	}
 }
 
-// Cassandra fails for 20 seconds. The tries are limited, also all together, a user
+// The store fails for 20 seconds. The tries are limited, also all together, a user
 // has one place at most, and afterwards nobody waits for long.
-func TestQ07CassandraIsAway(t *testing.T) {
+func TestQ07TheStoreIsAway(t *testing.T) {
 	t.Parallel()
 	c := production
 	c.Writes = 8

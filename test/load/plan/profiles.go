@@ -15,6 +15,11 @@ type Options struct {
 	Pause     bool `json:"pause"`     // an operator pauses a Chat master
 	Break     bool `json:"break"`     // sudden waves that grow until something fails
 	Seed      int  `json:"seed"`      // of the waves: the same seed gives the same waves
+	// Faults adds the phase in which things are broken on purpose. Only the plans
+	// with a fixed crowd have it.
+	Faults bool `json:"faults,omitempty"`
+	// Steps is the file with the stages of P0. All other plans have theirs here.
+	Steps string `json:"steps,omitempty"`
 }
 
 // Names of the profiles. deploy/aws has machines for those that need them, with
@@ -32,10 +37,38 @@ const (
 	// search. AxesSmall is the same for a laptop.
 	Axes250   = "axes250"
 	AxesSmall = "axes_small"
+
+	// Fixed200 looks for the most messages a second of 200,000 users, whose number
+	// does not change. There are no machines for it. FixedSmall is the same for a
+	// laptop.
+	Fixed200   = "fixed200k"
+	FixedSmall = "fixed_small"
+
+	// BK300 is the P0 plan: 200,000 users who stay, and 10,000 messages a second of
+	// them for an hour, on 300 vCPUs. BK200 is the same on 200 vCPUs, and BKSmall on
+	// one computer.
+	BK300   = "bk300"
+	BK200   = "bk200"
+	BKSmall = "bk_small"
 )
 
 // Profiles are all names.
-var Profiles = []string{Pair, Small, Pilot, Core, Climb, Break250, Axes250, AxesSmall}
+var Profiles = []string{Pair, Small, Pilot, Core, Climb, Break250, Axes250, AxesSmall, Fixed200, FixedSmall, BK300, BK200, BKSmall, P0}
+
+// Agreed says whether a profile is for the machines of its FleetOf and no others.
+func Agreed(name string) bool { _, ok := fleets[name]; return ok }
+
+// ForGoal says whether a profile asks for the rate of the goal, and in which size:
+// 1, or the part of it that one computer gets.
+func ForGoal(name string) (part float64, ok bool) {
+	switch name {
+	case BK300, BK200:
+		return 1, true
+	case BKSmall:
+		return 1.0 / laptop.sends, true
+	}
+	return 0, false
+}
 
 const minute = time.Minute
 
@@ -63,7 +96,42 @@ func last() Stage {
 
 // New builds a profile.
 func New(name string, o Options) (Timeline, error) {
+	if name == P0 {
+		if o != (Options{Seed: o.Seed, Steps: o.Steps}) {
+			return nil, fmt.Errorf("the profile %s has no optional parts", name)
+		}
+		t, err := steps(o.Steps)
+		if err != nil {
+			return nil, err
+		}
+		return t, t.Check()
+	}
+	if o.Steps != "" {
+		return nil, fmt.Errorf("the profile %s has its own stages, and takes none from a file", name)
+	}
 	big := name == Core || name == Climb
+	if name == Fixed200 || name == FixedSmall {
+		if o != (Options{Seed: o.Seed, Faults: o.Faults}) {
+			return nil, fmt.Errorf("the profile %s has no optional parts but the faults", name)
+		}
+		size := asAgreed
+		if name == FixedSmall {
+			size = forLaptop
+		}
+		t := fixed(size, o.Faults)
+		return t, t.Check()
+	}
+	if part, ok := ForGoal(name); ok {
+		if o != (Options{Seed: o.Seed}) {
+			return nil, fmt.Errorf("the profile %s has no optional parts", name)
+		}
+		size := asAgreed
+		if part < 1 {
+			size = forLaptop
+		}
+		t := goal(size)
+		return t, t.Check()
+	}
 	if (name == Axes250 || name == AxesSmall) && o != (Options{Seed: o.Seed}) {
 		return nil, fmt.Errorf("the profile %s has no optional parts", name)
 	}

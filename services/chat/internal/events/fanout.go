@@ -48,12 +48,6 @@ type FanoutDeps struct {
 	Calls   int // calls to Chat servers at the same time, for each topic
 	Fixes   userlog.Fixes
 	Settler Settler // gets the reports of records that want one
-	// Groups: each group has a log of its own, which gets a message before the members
-	// do. nil: only the members have it.
-	Groups GroupLogs
-	// SharedGroups: the members read messages in the log of the group, and get only the
-	// news that one is there.
-	SharedGroups bool
 	// TicksTogether is only for ticks with a report: a call to a Chat server has those
 	// of many users, not of one.
 	TicksTogether bool
@@ -63,16 +57,14 @@ type FanoutDeps struct {
 
 // fanout gives the same entry to many users.
 type fanout struct {
-	logs   Logs
-	groups GroupLogs // may be nil
-	shared bool
-	calls  chan struct{} // one place for each call that is running
-	wait   prometheus.Observer
-	log    *slog.Logger
+	logs  Logs
+	calls chan struct{} // one place for each call that is running
+	wait  prometheus.Observer
+	log   *slog.Logger
 }
 
 func newFanout(d FanoutDeps, topic string) *fanout {
-	return &fanout{logs: d.Logs, groups: d.Groups, shared: d.SharedGroups, calls: make(chan struct{}, d.Calls), wait: d.Metrics.FanoutWait.WithLabelValues(topic), log: d.Log}
+	return &fanout{logs: d.Logs, calls: make(chan struct{}, d.Calls), wait: d.Metrics.FanoutWait.WithLabelValues(topic), log: d.Log}
 }
 
 // give adds the entry to the logs of the users that targets returns, until all
@@ -151,8 +143,7 @@ func (f *fanout) once(ctx context.Context, item *chatv1.AppendItem, users []stri
 			wg.Go(func() {
 				items := make([]*chatv1.AppendItem, len(part))
 				for i, u := range part {
-					items[i] = &chatv1.AppendItem{UserId: u, Entry: item.Entry, AfterMessageId: item.AfterMessageId,
-						Place: item.Place, Shared: item.Shared}
+					items[i] = &chatv1.AppendItem{UserId: u, Entry: item.Entry, AfterMessageId: item.AfterMessageId}
 				}
 				results := f.call(ctx, items)
 				mu.Lock()

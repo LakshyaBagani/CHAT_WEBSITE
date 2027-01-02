@@ -20,7 +20,7 @@ type Kind string
 const (
 	Overload    Kind = "overload"    // slow, full or busy: only less load helps
 	Stopped     Kind = "stopped"     // a program that keeps no data
-	Member      Kind = "member"      // one server of Cassandra, Kafka or ZooKeeper
+	Member      Kind = "member"      // one server of BookKeeper, Kafka or ZooKeeper
 	Managed     Kind = "managed"     // nothing that may be started again here, such as a database that AWS looks after
 	Unreachable Kind = "unreachable" // a machine that says nothing
 	Danger      Kind = "danger"      // wrong data, a full disk, two masters, an unknown state
@@ -44,10 +44,11 @@ type Case struct {
 
 // members are the clusters in which only one server may be away. The number is
 // their place in the order: others need the first one.
-var members = map[string]int{"zookeeper": 1, "kafka": 2, "cassandra": 3}
+var members = map[string]int{"zookeeper": 1, "kafka": 2, "bookie": 3}
 
-// stateless are the programs that keep no data.
-var stateless = []string{"gateway", "connection", "chat", "user", "group", "presence", "media", "notification", "call", "livekit", "coturn"}
+// stateless are the programs that keep no data. The bridge stands between Chat and the
+// bookies.
+var stateless = []string{"gateway", "connection", "chat", "user", "group", "presence", "media", "notification", "call", "livekit", "coturn", "bridge"}
 
 // Classify makes a case of what the monitor says. It is false for what is only a
 // hint.

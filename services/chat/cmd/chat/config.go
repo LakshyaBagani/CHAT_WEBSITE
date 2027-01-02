@@ -3,9 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/ackbatch"
@@ -16,9 +16,27 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 )
 
-type cassandraSettings struct {
-	Hosts    []string `env:"CASSANDRA_HOSTS"`
-	Keyspace string   `env:"CASSANDRA_KEYSPACE" default:"chat"`
+// bookKeeperSettings are for the logs of the shards, see package bkstore.
+type bookKeeperSettings struct {
+	Bridge    string `env:"BK_BRIDGE"`    // host:port of the program in services/chat/bridge
+	Namespace string `env:"BK_NAMESPACE"` // the first part of all paths and labels; another one means other data
+	Single    bool   `env:"BK_SINGLE_CHANGES" default:"false"`
+
+	RotateBytes     int64         `env:"BK_ROTATE_BYTES" default:"268435456"`
+	RotateEvery     time.Duration `env:"BK_ROTATE_EVERY" default:"1h"`
+	CheckpointBytes int64         `env:"BK_CHECKPOINT_BYTES" default:"268435456"`
+	CheckpointEvery time.Duration `env:"BK_CHECKPOINT_EVERY" default:"6h"`
+	CheckpointRatio float64       `env:"BK_CHECKPOINT_RATIO" default:"0"` // see bkstore.Options
+	CopyRate        int64         `env:"BK_COPY_RATE" default:"0"`        // bytes a second
+	CopyFollow      float64       `env:"BK_COPY_FOLLOW" default:"0"`      // times the growth of the log; 0: always BK_COPY_RATE
+	CheckRate       int64         `env:"BK_CHECK_RATE" default:"16000000"`
+	CacheBytes      int64         `env:"BK_CACHE_BYTES" default:"67108864"`
+	// IndexDir is a folder in which each server has one with the name of its instance. With it the rows of all shards are on
+	// this disk and not in memory. It is a copy that is built again at each start.
+	IndexDir        string `env:"BK_INDEX_DIR" default:""`
+	IndexCacheBytes int64  `env:"BK_INDEX_CACHE_BYTES" default:"67108864"` // of all shards together
+	IndexTableBytes int64  `env:"BK_INDEX_TABLE_BYTES" default:"33554432"` // up to four of them
+	InFlight        int    `env:"BK_IN_FLIGHT" default:"32"`               // entries of a range without an answer; fewer make bigger entries
 }
 
 type zooKeeperSettings struct {
@@ -26,8 +44,7 @@ type zooKeeperSettings struct {
 	Timeout time.Duration `env:"ZK_SESSION_TIMEOUT" default:"10s"`
 }
 
-// ackBatchSettings are for the acks of all shards of this process together. They
-// work only with the journal, which saves acks by plain writes.
+// ackBatchSettings are for the acks of all shards of this process together.
 type ackBatchSettings struct {
 	On     bool          `env:"CHAT_ACK_BATCH" default:"false"`
 	Count  int           `env:"CHAT_ACK_BATCH_COUNT" default:"512"`
@@ -36,11 +53,24 @@ type ackBatchSettings struct {
 	Writes int           `env:"CHAT_ACK_BATCH_WRITES" default:"64"`
 }
 
+// laneSettings are for the calls to other servers, see package lane.
+type laneSettings struct {
+	On bool `env:"CHAT_LANES" default:"false"`
+	// Wait is how long a push, a copy or a tick waits for others to the same server.
+	Wait time.Duration `env:"CHAT_LANES_WAIT" default:"5ms"`
+}
+
+// namespace is what a name can be that is a part of paths in ZooKeeper and of labels.
+var namespace = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// maxLanesWait is far below the time that a call has.
+const maxLanesWait = 100 * time.Millisecond
+
 type settings struct {
 	config.Common
-	RedisTLS  config.RedisTLS
-	Cassandra cassandraSettings
-	ZooKeeper zooKeeperSettings
+	RedisTLS   config.RedisTLS
+	BookKeeper bookKeeperSettings
+	ZooKeeper  zooKeeperSettings
 
 	Advertise     string         `env:"ADVERTISE_ADDR"`
 	RedisAddr     string         `env:"REDIS_ADDR"`
@@ -49,9 +79,8 @@ type settings struct {
 	UserAddr      string         `env:"USER_ADDR" default:"dns:///user:9090"`
 	GroupAddr     string         `env:"GROUP_ADDR" default:"dns:///group:9090"`
 
-	CassandraCalls int `env:"CHAT_CASSANDRA_CALLS" default:"128"`
-	FanoutCalls    int `env:"CHAT_FANOUT_CALLS" default:"16"`
-	EventLanes     int `env:"CHAT_EVENT_LANES" default:"64"`
+	FanoutCalls int `env:"CHAT_FANOUT_CALLS" default:"256"` // they wait more than they work
+	EventLanes  int `env:"CHAT_EVENT_LANES" default:"64"`
 
 	Shards     []string      `env:"CHAT_SHARDS" default:"s0,s1"`
 	Inbox      int           `env:"CHAT_ACTOR_INBOX" default:"256"`
@@ -64,87 +93,31 @@ type settings struct {
 
 	BalanceAfter time.Duration `env:"CHAT_BALANCE_AFTER" default:"30s"`
 
-	Split    splitSettings
-	AckBatch ackBatchSettings
-	Fixes    fixSettings
+	// PlainProves: a plain write in BookKeeper shows that this server is still the
+	// master, so nobody asks ZooKeeper, see actor.Deps.Proves.
+	PlainProves bool `env:"CHAT_PLAIN_PROVES" default:"true"`
+	// Relay: this server gives copies and ticks to the other logs itself. Kafka gets
+	// them only when there are too many.
+	Relay bool `env:"CHAT_RELAY" default:"true"`
 
-	GroupLog groupLog `env:"CHAT_GROUP_LOG" default:"off"`
+	AckBatch ackBatchSettings
+	Lanes    laneSettings
+
 	// KeepHistory: messages stay for 30 days, also after all devices have them.
 	KeepHistory bool `env:"CHAT_KEEP_HISTORY" default:"false"`
 }
 
-// groupLog says what the logs of groups are used for. It works only with the journal,
-// and all Chat servers must have the same value.
-type groupLog string
-
-const (
-	groupLogOff    groupLog = "off"
-	groupLogShadow groupLog = "shadow" // they are written, but the members still get copies
-	// groupLogFull: the members read them and get no copies. There is no way back for a
-	// database that was used with it.
-	groupLogFull groupLog = "full"
+// What the actors can do in more than one way is done in only one here: everything but
+// what a user sends is saved by plain writes, and all rules for correct ticks are on.
+var (
+	split = userlog.Split{Read: true, Receipts: true, Tasks: true, Progress: true, Journal: true}
+	fixes = userlog.Fixes{TickIDs: true, LinkedWebsite: true, CopyOrder: true, ConfirmSkips: true, BlockedTicks: true, ExpiredTicks: true}
 )
 
-// fixSettings turn on rules that correct wrong ticks. docs/lld/chat.md says which
-// of them need a new version of Connection and of all Chat servers first.
-type fixSettings struct {
-	TickIDs       bool `env:"CHAT_FIX_TICK_IDS" default:"false"`
-	LinkedWebsite bool `env:"CHAT_FIX_LINKED_WEBSITE" default:"false"`
-	CopyOrder     bool `env:"CHAT_FIX_COPY_ORDER" default:"false"`
-	ConfirmSkips  bool `env:"CHAT_FIX_CONFIRM_SKIPS" default:"false"`
-	BlockedTicks  bool `env:"CHAT_FIX_BLOCKED_TICKS" default:"false"`
-	ExpiredTicks  bool `env:"CHAT_FIX_EXPIRED_TICKS" default:"false"`
-}
-
-// splitSettings say what is saved by plain writes. See
-// docs/contracts/storage.md, section 1.3, before changing them.
-type splitSettings struct {
-	Read     bool `env:"CHAT_SPLIT_READ" default:"false"`
-	Receipts bool `env:"CHAT_SPLIT_RECEIPTS" default:"false"`
-	Tasks    bool `env:"CHAT_SPLIT_TASKS" default:"false"`
-	Progress bool `env:"CHAT_SPLIT_PROGRESS" default:"false"`
-	// Journal saves everything but what a user sends with plain writes. It turns
-	// on what it needs, see loadSettings.
-	Journal bool `env:"CHAT_JOURNAL" default:"false"`
-}
-
-// journalNeeds are the settings without which the journal would be wrong.
-var journalNeeds = []struct {
-	name string
-	on   func(*settings) bool
-}{
-	{"CHAT_SPLIT_READ", func(s *settings) bool { return s.Split.Read }},
-	{"CHAT_SPLIT_RECEIPTS", func(s *settings) bool { return s.Split.Receipts }},
-	{"CHAT_SPLIT_TASKS", func(s *settings) bool { return s.Split.Tasks }},
-	{"CHAT_SPLIT_PROGRESS", func(s *settings) bool { return s.Split.Progress }},
-	{"CHAT_FIX_TICK_IDS", func(s *settings) bool { return s.Fixes.TickIDs }},
-	{"CHAT_FIX_LINKED_WEBSITE", func(s *settings) bool { return s.Fixes.LinkedWebsite }},
-	{"CHAT_FIX_CONFIRM_SKIPS", func(s *settings) bool { return s.Fixes.ConfirmSkips }},
-	{"CHAT_FIX_COPY_ORDER", func(s *settings) bool { return s.Fixes.CopyOrder }},
-}
-
-// loadSettings reads and checks the settings. With the journal, what it needs is
-// on unless it is set to false, which check refuses.
+// loadSettings reads and checks the settings.
 func loadSettings(lookup func(string) (string, bool)) (settings, error) {
-	defaults := map[string]string{}
-	text, _ := lookup("CHAT_JOURNAL")
-	if on, err := strconv.ParseBool(text); err == nil && on {
-		defaults["CHAT_FANOUT_CALLS"] = "256"       // most copies are plain writes, which wait more than they work
-		defaults["CHAT_FIX_BLOCKED_TICKS"] = "true" // not needed, but no tick is false with both
-		defaults["CHAT_FIX_EXPIRED_TICKS"] = "true"
-		for _, need := range journalNeeds {
-			defaults[need.name] = "true"
-		}
-	}
 	var s settings
-	err := config.LoadFrom(func(name string) (string, bool) {
-		if text, ok := lookup(name); text != "" {
-			return text, ok
-		}
-		text, ok := defaults[name]
-		return text, ok
-	}, &s)
-	if err != nil {
+	if err := config.LoadFrom(lookup, &s); err != nil {
 		return settings{}, err
 	}
 	if err := s.check(); err != nil {
@@ -153,17 +126,25 @@ func loadSettings(lookup func(string) (string, bool)) (settings, error) {
 	return s, nil
 }
 
-func (s splitSettings) actors() userlog.Split {
-	return userlog.Split{Read: s.Read, Receipts: s.Receipts, Tasks: s.Tasks, Progress: s.Progress, Journal: s.Journal}
-}
-
 func (s *settings) check() error {
 	var problems []error
 	for _, c := range []struct {
 		name string
 		ok   bool
 	}{
-		{"CHAT_CASSANDRA_CALLS", s.CassandraCalls > 0},
+		{"BK_ROTATE_BYTES", s.BookKeeper.RotateBytes > 0},
+		{"BK_IN_FLIGHT", s.BookKeeper.InFlight > 0},
+		{"BK_CHECKPOINT_RATIO", s.BookKeeper.CheckpointRatio >= 0},
+		{"BK_COPY_RATE", s.BookKeeper.CopyRate >= 0},
+		// Below 1 the log grows faster than the checkpoint that should replace it.
+		{"BK_COPY_FOLLOW", s.BookKeeper.CopyFollow == 0 || s.BookKeeper.CopyFollow >= 1},
+		{"BK_CHECK_RATE", s.BookKeeper.CheckRate >= 0},
+		{"BK_ROTATE_EVERY", s.BookKeeper.RotateEvery > 0},
+		{"BK_CHECKPOINT_BYTES", s.BookKeeper.CheckpointBytes > 0},
+		{"BK_CHECKPOINT_EVERY", s.BookKeeper.CheckpointEvery > 0},
+		{"BK_CACHE_BYTES", s.BookKeeper.CacheBytes > 0},
+		{"BK_INDEX_CACHE_BYTES", s.BookKeeper.IndexCacheBytes > 0},
+		{"BK_INDEX_TABLE_BYTES", s.BookKeeper.IndexTableBytes > 0},
 		{"CHAT_FANOUT_CALLS", s.FanoutCalls > 0},
 		{"CHAT_EVENT_LANES", s.EventLanes > 0},
 		{"CHAT_ACTOR_INBOX", s.Inbox > 0},
@@ -183,52 +164,31 @@ func (s *settings) check() error {
 			problems = append(problems, fmt.Errorf("%s: must be more than 0", c.name))
 		}
 	}
+	if s.BookKeeper.IndexDir != "" && !filepath.IsLocal(s.Instance) {
+		problems = append(problems, errors.New("BK_INDEX_DIR: the name of the instance is not the name of a folder"))
+	}
+	if s.Lanes.Wait < 0 || s.Lanes.Wait > maxLanesWait {
+		problems = append(problems, fmt.Errorf("CHAT_LANES_WAIT: must be from 0 to %v", maxLanesWait))
+	}
 	if s.BalanceAfter < 0 {
 		problems = append(problems, errors.New("CHAT_BALANCE_AFTER: must not be negative"))
 	}
-	if s.Split != (splitSettings{}) && !s.Split.Read {
-		problems = append(problems, errors.New("CHAT_SPLIT_READ: must be on with any other CHAT_SPLIT setting"))
+	if s.AckBatch.On && (s.AckBatch.Bytes < ackbatch.MinBytes || s.AckBatch.Bytes > ackbatch.MaxBytes) {
+		problems = append(problems, fmt.Errorf("CHAT_ACK_BATCH_BYTES: must be from %d to %d", ackbatch.MinBytes, ackbatch.MaxBytes))
 	}
-	if s.Split.Journal {
-		var off []string
-		for _, need := range journalNeeds {
-			if !need.on(s) {
-				off = append(off, need.name)
-			}
-		}
-		if len(off) > 0 {
-			problems = append(problems, fmt.Errorf("CHAT_JOURNAL: needs %s, which must not be false", strings.Join(off, ", ")))
-		}
-	}
-	if s.AckBatch.On {
-		if !s.Split.Journal {
-			problems = append(problems, errors.New("CHAT_ACK_BATCH: works only with CHAT_JOURNAL"))
-		}
-		if s.AckBatch.Bytes < ackbatch.MinBytes || s.AckBatch.Bytes > ackbatch.MaxBytes {
-			problems = append(problems, fmt.Errorf("CHAT_ACK_BATCH_BYTES: must be from %d to %d", ackbatch.MinBytes, ackbatch.MaxBytes))
-		}
-		// Messages and reads need calls too, also while many acks are saved.
-		if s.AckBatch.Writes >= s.CassandraCalls {
-			problems = append(problems, errors.New("CHAT_ACK_BATCH_WRITES: must be less than CHAT_CASSANDRA_CALLS"))
-		}
-	}
-	switch s.GroupLog {
-	case groupLogOff:
-	case groupLogShadow, groupLogFull:
-		if !s.Split.Journal {
-			problems = append(problems, errors.New("CHAT_GROUP_LOG: works only with CHAT_JOURNAL"))
-		}
-	default:
-		problems = append(problems, fmt.Errorf("CHAT_GROUP_LOG: must be off, shadow or full, not %q", s.GroupLog))
-	}
-	if s.KeepHistory && !s.Split.Journal {
-		problems = append(problems, errors.New("CHAT_KEEP_HISTORY: works only with CHAT_JOURNAL"))
-	}
+	problems = append(problems, checkNamespace(s.BookKeeper.Namespace))
 	sorted := slices.Sorted(slices.Values(s.Shards))
 	if len(slices.Compact(sorted)) != len(s.Shards) || slices.Contains(s.Shards, "") {
 		problems = append(problems, errors.New("CHAT_SHARDS: a name is empty or there twice"))
 	}
 	return errors.Join(problems...)
+}
+
+func checkNamespace(name string) error {
+	if !namespace.MatchString(name) {
+		return errors.New("BK_NAMESPACE: must have only small letters, digits and -, at most 64")
+	}
+	return nil
 }
 
 func (s *settings) shards() []shardroute.ShardID { return shardIDs(s.Shards) }
@@ -247,13 +207,5 @@ func (s *ackBatchSettings) config() ackbatch.Config {
 
 func (s *settings) actors() actor.Config {
 	return actor.Config{Inbox: s.Inbox, Idle: s.Idle, FlushDelay: s.FlushDelay,
-		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: s.Split.actors(),
-			Fixes: userlog.Fixes(s.Fixes), Shared: s.GroupLog == groupLogFull, KeepHistory: s.KeepHistory}}
-}
-
-// groupActors are the settings of the actors for the logs of groups.
-func (s *settings) groupActors() actor.Config {
-	c := s.actors()
-	c.Limits.Group, c.Limits.Shared, c.Limits.KeepHistory = true, false, false // they always stay
-	return c
+		Limits: userlog.Limits{MaxTasks: s.MaxTasks, PushWait: s.PushWait, Split: split, Fixes: fixes, KeepHistory: s.KeepHistory}}
 }

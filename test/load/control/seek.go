@@ -35,25 +35,27 @@ type quest struct {
 	told map[int]told
 
 	// All others need the mu of the run.
-	marks   map[int][]mark // by the number of the stage
-	fresh   int            // the first window after the last stage that has ended early
-	state   monitor.State  // the last one
-	seen    time.Time      // when it came, or zero
-	waiting []gate.Waiting
-	oldest  []gate.Waiting // the same with the age of the oldest work
-	used    budget.Used
-	fetched float64       // copies that people have got who had been away
-	poor    string        // why no more load may be paid for
-	over    string        // that the run costs more than was hoped, which is only noted
-	ending  bool          // a stage was ended because of no money
-	held    string        // what was being repaired at the last question to the search
-	hold    string        // what is being repaired now
-	broken  search.Span   // when something was broken for the last time; its end counts if there is no hold
-	lame    string        // why something will not get well
-	idle    bool          // the load has ended
-	failed  bool          // and that is no order to stop
-	answer  repair.Result // the last one of the operator
-	mending mender
+	marks     map[int][]mark // by the number of the stage
+	fresh     int            // the first window after the last stage that has ended early
+	state     monitor.State  // the last one
+	seen      time.Time      // when it came, or zero
+	waiting   []gate.Waiting
+	oldest    []gate.Waiting // the same with the age of the oldest work
+	connected []gate.Waiting // the connections of all Connection servers
+	used      budget.Used
+	fetched   float64       // copies that people have got who had been away
+	poor      string        // why no more load may be paid for
+	over      string        // that the run costs more than was hoped, which is only noted
+	ending    bool          // a stage was ended because of no money
+	held      string        // what was being repaired at the last question to the search
+	hold      string        // what is being repaired now
+	broken    search.Span   // when something was broken for the last time; its end counts if there is no hold
+	lame      string        // why something will not get well
+	idle      bool          // the load has ended
+	failed    bool          // and that is no order to stop
+	answer    repair.Result // the last one of the operator
+	strikes   []strike      // what was broken on purpose
+	mending   mender
 }
 
 // told is an outcome that the search knows. The final one was made with all
@@ -94,7 +96,11 @@ func looks(t plan.Timeline) bool {
 // overloads reports whether a stage can have more load than the backend must
 // bear: it belongs to the search for a limit.
 func overloads(s plan.Stage) bool {
-	return s.Phase == plan.Throughput || s.Phase == plan.Connections || s.Phase == plan.Combined
+	switch s.Phase {
+	case plan.Throughput, plan.Connections, plan.Combined, plan.Confirmed, plan.Faults:
+		return true
+	}
+	return false
 }
 
 // sought reports whether a failed stage is what the run has looked for: the first
@@ -512,6 +518,12 @@ func (r *run) observe(ctx context.Context) {
 // heed takes over what is bad now.
 func (r *run) heed(open []monitor.Incident) {
 	for _, i := range open {
+		r.mu.Lock()
+		ours := r.ours(i)
+		r.mu.Unlock()
+		if ours {
+			continue
+		}
 		switch at := r.elapsed(); i.Ceiling {
 		case search.Safety:
 			r.critical(at, i.Ceiling, i.String())
@@ -539,7 +551,10 @@ func (r *run) ask(ctx context.Context) []monitor.Incident {
 	if s.Oldest != nil {
 		l.Oldest = new(float64(*s.Oldest))
 	}
-	if l.Backlog != nil || l.Oldest != nil {
+	if s.Connected != nil {
+		l.Connected = new(float64(*s.Connected))
+	}
+	if l.Backlog != nil || l.Oldest != nil || l.Connected != nil {
 		r.jot(entry{Looked: &l})
 	}
 	r.mu.Lock()
@@ -556,6 +571,9 @@ func (q *quest) look(l looked) {
 	}
 	if l.Oldest != nil {
 		q.oldest = append(q.oldest, gate.Waiting{At: l.At, N: *l.Oldest})
+	}
+	if l.Connected != nil {
+		q.connected = append(q.connected, gate.Waiting{At: l.At, N: *l.Connected})
 	}
 }
 

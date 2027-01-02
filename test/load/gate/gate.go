@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/LakshyaBagani/CHAT_WEBSITE/test/load/calls"
@@ -66,7 +67,15 @@ func (c Check) String() string {
 	if c.Most {
 		sign = "at most"
 	}
-	return fmt.Sprintf("%s is %.4g%s, want %s %.4g", c.Name, float64(c.Value), c.Unit, sign, float64(c.Limit))
+	return fmt.Sprintf("%s is %s%s, want %s %s", c.Name, digits(float64(c.Value)), c.Unit, sign, digits(float64(c.Limit)))
+}
+
+// digits writes a large number out: 199,000 of 200,000 users must not both be 2e+05.
+func digits(v float64) string {
+	if math.Abs(v) < 1000 || math.IsInf(v, 0) || math.IsNaN(v) {
+		return fmt.Sprintf("%.4g", v)
+	}
+	return strconv.FormatFloat(math.Round(v*10)/10, 'f', -1, 64)
 }
 
 // Failed lists what is not good.

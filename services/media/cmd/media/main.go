@@ -90,7 +90,7 @@ func serve(ctx context.Context) (err error) {
 		return fmt.Errorf("config:\n%w", err)
 	}
 	logOptions := logging.Options{Service: s.Service, Instance: s.Instance, Level: s.LogLevel}
-	t, err := telemetry.New(ctx, telemetry.Options{Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint},
+	t, err := telemetry.New(ctx, telemetry.Options{Service: s.Service, Instance: s.Instance, Endpoint: s.OTLPEndpoint, Profiles: s.Profiles},
 		logging.New(os.Stdout, logOptions))
 	if err != nil {
 		return err

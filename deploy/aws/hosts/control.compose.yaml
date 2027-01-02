@@ -67,13 +67,27 @@ services:
       - /opt/load-test/hosts/control/monitor.sql:/monitor.sql:ro
     tmpfs: [/var/lib/postgresql]
 
-  cassandra-init:
+  # jobs.sh makes the cluster of BookKeeper in ZooKeeper with these two, once.
+  zookeeper-cli:
     <<: *job
-    container_name: cassandra-init
-    image: ${CASSANDRA_IMAGE:?}
-    entrypoint: [cqlsh, "${CASSANDRA_FIRST:?}", --request-timeout=30, -f, /keyspace.cql]
-    volumes: [/opt/load-test/rendered/keyspace.cql:/keyspace.cql:ro]
-    tmpfs: [/var/lib/cassandra]
+    image: ${ZOOKEEPER_IMAGE:?}
+    entrypoint: [zkCli.sh, -server, "${ZOOKEEPER_FIRST:?}"]
+    tmpfs: [/data, /datalog, /logs]
+
+  bookkeeper-shell:
+    <<: *job
+    image: load-test/bookkeeper:${SERVICES_TAG:?}
+    entrypoint:
+      - java
+      - -Xmx256m
+      - --add-opens=java.base/java.nio=ALL-UNNAMED
+      - -Dlog4j.configurationFile=/conf/log4j2.xml
+      - -cp
+      - /lib/bk/*
+      - org.apache.bookkeeper.bookie.BookieShell
+      - -conf
+      - /conf/bookie.conf
+    volumes: [/opt/load-test/rendered/bookie.conf:/conf/bookie.conf:ro]
 
   kafka-init:
     <<: *job
@@ -119,15 +133,6 @@ services:
     environment:
       POSTGRES_DSN: postgres://notification_service:${NOTIFICATION_DB_PASSWORD:?}@${POSTGRES_ADDR:?}/notification_db?sslmode=require
 
-  chat-migrate:
-    <<: *job
-    container_name: chat-migrate
-    image: load-test/chat:${SERVICES_TAG:?}
-    command: [migrate]
-    environment:
-      CASSANDRA_HOSTS: ${CASSANDRA_HOSTS:?}
-      CASSANDRA_KEYSPACE: chat
-
   chat-ring-init:
     <<: *job
     container_name: chat-ring-init
@@ -135,3 +140,25 @@ services:
     command: ring init ${RING:?}
     environment:
       ZOOKEEPER_SERVERS: ${ZOOKEEPER_SERVERS:?}
+      BK_BRIDGE: 127.0.0.1:9500
+      BK_NAMESPACE: ${BK_NAMESPACE:?}
+    depends_on:
+      bridge: { condition: service_healthy }
+
+  # Only for the job above, which writes the list of shards into BookKeeper too. It ends
+  # with the job.
+  bridge:
+    <<: *job
+    container_name: bridge
+    image: load-test/bookkeeper:${SERVICES_TAG:?}
+    command: [bridge]
+    environment:
+      BK_METADATA_URI: ${BK_METADATA_URI:?}
+      ZK_SERVERS: ${ZOOKEEPER_SERVERS:?}
+      HEAP: 192m
+      DIRECT: 96m
+    healthcheck:
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9500"]
+      interval: 3s
+      timeout: 3s
+      retries: 40

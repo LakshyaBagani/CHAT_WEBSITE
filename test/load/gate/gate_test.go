@@ -282,4 +282,13 @@ func TestCheckIsReadable(t *testing.T) {
 	if c := slow("x", stats.Dist{}, 0.99, time.Second); c.OK || !math.IsNaN(float64(c.Value)) {
 		t.Error("no values are not good values")
 	}
+	for want, c := range map[string]Check{
+		"users is 199990, want at least 200000":     least("users", 199_990, 200_000, ""),
+		"seconds is +Inf ms, want at least 1200.5":  least("seconds", math.Inf(1), 1200.5, " ms"),
+		"nobody counted is NaN, want at least 1000": least("nobody counted", math.NaN(), 1000, ""),
+	} {
+		if got := c.String(); got != want {
+			t.Errorf("%q and not %q", got, want)
+		}
+	}
 }

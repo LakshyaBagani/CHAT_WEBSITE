@@ -31,11 +31,45 @@ const (
 	mostDecisions = 80
 )
 
-// parts are the rows of the summary, in the order in which they run.
-var parts = []struct {
+// part is a row of the summary.
+type part struct {
 	phase plan.Phase
 	name  string
-}{
+}
+
+// fixedParts are those of a search with a fixed crowd, in the order in which they
+// run.
+var fixedParts = []part{
+	{plan.Rising, "Waves"},
+	{plan.Reference, "Reference"},
+	{plan.Throughput, "Messages, short looks"},
+	{plan.Confirmed, "Messages, held for long"},
+	{plan.Bursts, "Bursts"},
+	{plan.Faults, "Broken on purpose"},
+}
+
+// classes says what each of them means.
+var classes = map[search.Class]string{
+	search.ServerLimit:    "with these users, the backend has reached its limit",
+	search.LowerBound:     "everything that was tried was healthy, so the limit of the backend is higher and not known",
+	search.GeneratorLimit: "the load tool did not write what it should. This says nothing about the limit of the backend",
+	search.BudgetStop:     "the money or the time was over before a limit was found",
+	search.SafetyStop:     "the run did not go on for safety. This is no limit of the messages",
+	search.CriticalAbort:  "the run was ended at once, because of wrong data or a danger",
+	search.NoCrowd:        "no rate was healthy with all users online, so there is no result. A smaller crowd is never given as one",
+}
+
+func (r *Report) fixedCrowd() bool { return r.Manifest.Timeline.Fixed() }
+
+// parts are the rows of the summary, in the order in which they run.
+func (r *Report) parts() []part {
+	if r.fixedCrowd() {
+		return fixedParts
+	}
+	return allParts
+}
+
+var allParts = []part{
 	{plan.Rising, "Waves"},
 	{plan.Reference, "Reference"},
 	{plan.Throughput, "Messages alone"},
@@ -113,7 +147,7 @@ func cell(s string) string {
 // load names the parts of a level that the phase has changed.
 func load(phase plan.Phase, l plan.Level) string {
 	switch phase {
-	case plan.Throughput:
+	case plan.Throughput, plan.Confirmed, plan.Bursts, plan.Faults:
 		return some(l.Sends) + " messages/s"
 	case plan.Connections:
 		return whole(float64(l.Users)) + " users"
@@ -130,7 +164,7 @@ func fixed(a search.Axis) string {
 	l := a.Fixed
 	var text string
 	switch a.Phase {
-	case plan.Throughput:
+	case plan.Throughput, plan.Confirmed, plan.Bursts, plan.Faults:
 		text = fmt.Sprintf("%s users, %s calls", whole(float64(l.Users)), whole(float64(l.PairCalls)))
 	case plan.Connections:
 		text = fmt.Sprintf("%s messages/s, written and read by %s users; %s calls", some(l.Sends), whole(float64(l.Crowd())), whole(float64(l.PairCalls)))
@@ -217,11 +251,14 @@ func (r *Report) axes(line func(string, ...any)) {
 	if r.Result.Verdict == audit.Invalid {
 		line("**The run is INVALID: the load tool did not do all of its part. Read these results as hints.**\n")
 	}
+	if a := r.axis(plan.Throughput); a != nil && a.Class != "" {
+		line("**%s**: %s.\n", a.Class, cmp.Or(classes[a.Class], "not explained"))
+	}
 	r.headline(line)
 	line("The loads in this table are steps of the search. What was measured in them is in the next table. A load that was healthy for less than %.0f minutes is called a *screen*: it is not shown that the backend can take it for long.\n", longEnough.Minutes())
 	line("| Part | Fixed (planned) | Best healthy load (planned) | Healthy for the longest time | Burst (planned) | Lowest failed load (planned) | What ended the growth |")
 	line("|---|---|---|---|---|---|---|")
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		a := r.axis(p.phase)
 		if !ran(a) {
 			if p.phase != plan.Rising || a != nil { // the waves can be told together with the reference
@@ -256,6 +293,7 @@ func (r *Report) axes(line func(string, ...any)) {
 	}
 	r.measuredPoints(line)
 	r.ways(line)
+	r.faults(line)
 	r.recovery(line)
 	r.cost(line)
 	r.unrun(line)
@@ -273,7 +311,7 @@ func (r *Report) measuredPoints(line func(string, ...any)) {
 	line("| Part | Load | Measured for | Users | Offered/s | Sent/s | Confirmed/s | Delivered/s | Single tick | Direct | Group | Two ticks |")
 	line("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 	shown := map[string]bool{} // the waves and the reference can end at the same load
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		a := r.axis(p.phase)
 		if a == nil {
 			continue
@@ -442,7 +480,7 @@ func (m moment) text(waited []wait) string {
 
 // moments are the ends of all bursts and failed loads.
 func (r *Report) moments() (list []moment) {
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		a := r.axis(p.phase)
 		if a == nil {
 			continue

@@ -44,7 +44,7 @@ The route is written before `Attach`, so Chat can find the device either way.
 
 **`msg.send`:** check the shape and size, then the message limit, then call `Chat.Send` on the master for the receiver (direct) or the sender (group). Up to 3 tries, waiting for a new master in between. Answer `msg.ack`, `msg.reject` or `error unavailable`.
 
-**`log.ack`:** forward the highest number, at most every 200 ms. No answer to the app. If the call fails, it is dropped: Chat sends the entries again after 30 seconds and the app confirms again.
+**`log.ack`:** forward the highest number, at most every 200 ms. No answer to the app. If the call fails, it is dropped: Chat sends the entries again after 30 seconds and the app confirms again. The end of the connection does not stop the call, and an ack that still waits then goes out before `Detach`. Otherwise the senders would see no second tick until the app comes back.
 
 **An event from another service:** `Push` finds the connection by id and puts the frame into `out` without waiting. If `out` is full: presence and typing are dropped; for anything else the connection is closed with 4429, and Chat sends the rest after the reconnect.
 
@@ -74,7 +74,7 @@ A blocked lane never stops the reader, so pongs are always read.
 
 | What | Effect |
 |---|---|
-| Chat down | `error unavailable`; calls and typing go on. The breaker is per shard |
+| Chat down | `error unavailable`; calls and typing go on. Each shard has two breakers: one for `Send`, one for all other calls |
 | Presence or Call down | Only those frames fail |
 | Redis down | New connections work; `Attach` carries the route. `Send` cannot find devices until it is back |
 | This server dies | Devices reconnect elsewhere; routes end after 90 seconds, or when replaced |

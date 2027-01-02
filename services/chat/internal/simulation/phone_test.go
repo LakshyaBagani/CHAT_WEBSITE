@@ -6,7 +6,6 @@ import (
 	"time"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
-	commonv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/common/v1"
 )
 
 // How a phone confirms, and how a frame gets lost.
@@ -55,8 +54,6 @@ func (w *world) says(d *device, seq int64) {
 	for lost, e := range d.lost {
 		if d.known[e.EntryId] {
 			delete(d.lost, lost) // it came with another number: a plain write that seemed to have failed
-		} else if w.renumbers(d, e) {
-			continue // it comes again, with a higher number than this: see check
 		} else if lost <= seq {
 			w.n["confirmed a number that never came"]++
 			w.noted(event{what: "a device", fault: fmt.Sprintf("confirms %d without %d: entry %s, a tick: %t", seq, lost, short(e.EntryId), isTick(e)), user: d.user})
@@ -64,14 +61,6 @@ func (w *world) says(d *device, seq int64) {
 			delete(d.lost, lost)
 		}
 	}
-}
-
-// renumbers reports whether an entry gets another number each time that it is sent: a
-// message from the log of a group. A master forgets the numbers when a device connects
-// again, so a higher one does not confirm what was lost before. w.mu is held.
-func (w *world) renumbers(d *device, e *chatv1.LogEntry) bool {
-	m := e.GetMessage()
-	return w.setting.shared && m.GetChat().GetKind() == commonv1.ChatKind_CHAT_KIND_GROUP && m.SenderId != d.user
 }
 
 // confirmAgain repeats a confirmation that nobody has answered, after the device

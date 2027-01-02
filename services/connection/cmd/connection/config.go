@@ -31,10 +31,21 @@ type settings struct {
 	PongWait          time.Duration `env:"CONN_PONG_WAIT" default:"10s"`
 	WriteTimeout      time.Duration `env:"CONN_WRITE_TIMEOUT" default:"5s"`
 	MessagesPerMinute int           `env:"MESSAGES_PER_MINUTE" default:"60"`
+
+	// Lanes: the calls to one Chat server travel together, see package lane. An ack
+	// waits up to LanesAckWait for others.
+	Lanes        bool          `env:"CONN_LANES" default:"false"`
+	LanesAckWait time.Duration `env:"CONN_LANES_ACK_WAIT" default:"20ms"`
 }
+
+// maxAckWait is far below the time that a call has.
+const maxAckWait = 100 * time.Millisecond
 
 func (s settings) check() error {
 	var problems []error
+	if s.LanesAckWait < 0 || s.LanesAckWait > maxAckWait {
+		problems = append(problems, fmt.Errorf("CONN_LANES_ACK_WAIT: must be from 0 to %v", maxAckWait))
+	}
 	for name, ok := range map[string]bool{
 		"CONN_MAX":            s.MaxConns > 0,
 		"CONN_SEND_QUEUE":     s.SendQueue > 0,

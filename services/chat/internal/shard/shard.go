@@ -4,8 +4,10 @@ package shard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,7 +44,6 @@ type Peers interface {
 type Deps struct {
 	Actors     actor.Config
 	ActorDeps  actor.Deps
-	Groups     *GroupLogs // nil: groups have no logs
 	Budget     *actor.Budget
 	Hints      Hints
 	Peers      Peers
@@ -52,8 +53,11 @@ type Deps struct {
 	// changed for BalanceAfter (0: never) and Ready returns nil.
 	BalanceAfter time.Duration
 	Ready        func(context.Context) error
-	Metrics      *metrics.Metrics
-	Log          *slog.Logger
+	// SameShards says whether the saved data was made with this ring. The shard works
+	// only with a ring for which it returns nil. actor.ErrOtherShards ends Run.
+	SameShards func(ctx context.Context, ring *shardroute.Ring) error
+	Metrics    *metrics.Metrics
+	Log        *slog.Logger
 }
 
 // Shard is this server's part in one shard.
@@ -69,23 +73,32 @@ type Shard struct {
 	stopFollowing context.CancelFunc
 }
 
-// GroupLogs is what the actors for the logs of groups need.
-type GroupLogs struct {
-	Actors actor.Config
-	Deps   actor.Deps
-}
-
 type leadership struct {
-	term   *shardroute.Term
+	term   *checkedTerm
 	actors *actor.Registry
-	groups *actor.Registry // nil without Deps.Groups
 	hub    *Hub
 }
 
 // term is what the actors need of a *shardroute.Term.
 type term interface {
 	Current() (shardroute.Grant, bool)
+	Changes() <-chan struct{}
 	Confirm(ctx context.Context, epoch int64) error
+}
+
+// checkedTerm is a term for the actors: one that gives no rights for a ring before
+// SameShards has accepted it.
+type checkedTerm struct {
+	term
+	ring atomic.Pointer[shardroute.Ring] // nil: none yet
+}
+
+func (t *checkedTerm) Current() (shardroute.Grant, bool) {
+	grant, ok := t.term.Current()
+	if grant.Ring != t.ring.Load() {
+		return shardroute.Grant{}, false
+	}
+	return grant, ok
 }
 
 // mastership is what the actors of a shard know about a term.
@@ -120,32 +133,14 @@ func (s *Shard) ID() shardroute.ShardID { return s.id }
 // Actors returns the actors for a user. It is false if this server is not the
 // master for the user, or must not accept work now.
 func (s *Shard) Actors(u userlog.UserID) (*actor.Registry, bool) {
-	l := s.leads(u)
+	l := s.leader.Load()
 	if l == nil {
+		return nil, false
+	}
+	if grant, ok := l.term.Current(); !ok || shardOf(grant.Ring, u) != s.id {
 		return nil, false
 	}
 	return l.actors, true
-}
-
-// Groups is Actors for the log of a group. It is also false without Deps.Groups.
-func (s *Shard) Groups(group userlog.UserID) (*actor.Registry, bool) {
-	l := s.leads(group)
-	if l == nil || l.groups == nil {
-		return nil, false
-	}
-	return l.groups, true
-}
-
-// leads returns this server's leadership if it may work for the owner of a log now.
-func (s *Shard) leads(owner userlog.UserID) *leadership {
-	l := s.leader.Load()
-	if l == nil {
-		return nil
-	}
-	if grant, ok := l.term.Current(); !ok || shardOf(grant.Ring, owner) != s.id {
-		return nil
-	}
-	return l
 }
 
 // Join adds a slave that follows this master. It is false if this server is not
@@ -182,63 +177,65 @@ func (s *Shard) Run(ctx context.Context, session *shardroute.Session) error {
 	candidate.Balance(s.deps.Watcher, s.deps.BalanceAfter, s.deps.Ready)
 	return candidate.Run(ctx, func(leadCtx context.Context, term *shardroute.Term) error {
 		s.unfollow()
-		s.lead(leadCtx, term)
+		err := s.lead(leadCtx, term)
 		s.follow(ctx)
-		return nil
+		return err
 	})
 }
 
-// lead works as master until ctx ends, and then waits for all actors.
-func (s *Shard) lead(ctx context.Context, term *shardroute.Term) {
+// lead works as master until ctx ends, and then waits for all actors. An error means
+// that this server can never lead the shard.
+func (s *Shard) lead(ctx context.Context, granted term) error {
 	start := time.Now()
 	hub := NewHub(s.log)
 	deps := s.deps.ActorDeps
 	deps.Slaves = hub
-	l := &leadership{term: term, hub: hub}
-	l.actors = actor.NewRegistry(s.deps.Actors, deps, mastership(s.id, term, s.copies.take), s.deps.Budget)
-	if g := s.deps.Groups; g != nil {
-		cold := func(userlog.UserID) *userlog.State { return nil } // the slaves have no copies
-		l.groups = actor.NewRegistry(g.Actors, g.Deps, mastership(s.id, term, cold), s.deps.Budget)
-	}
+	l := &leadership{term: &checkedTerm{term: granted}, hub: hub}
+	l.actors = actor.NewRegistry(s.deps.Actors, deps, mastership(s.id, l.term, s.copies.take), s.deps.Budget)
 	s.leader.Store(l)
 	master := s.deps.Metrics.Master.WithLabelValues(string(s.id))
 	master.Set(1)
 
-	s.work(ctx, l, start)
+	err := s.work(ctx, l, start)
 
 	master.Set(0)
 	s.leader.Store(nil)
 	hub.Close()
 	l.actors.Close()
-	if l.groups != nil {
-		l.groups.Close()
-	}
 	s.copies.clear()
+	return err
 }
 
 // work keeps up with changes of the ring and looks for unfinished work.
-func (s *Shard) work(ctx context.Context, l *leadership, start time.Time) {
+func (s *Shard) work(ctx context.Context, l *leadership, start time.Time) error {
 	sweep := time.NewTimer(0)
 	defer sweep.Stop()
 	epoch := s.deps.Metrics.Epoch.WithLabelValues(string(s.id))
 	first := true
 	var ring *shardroute.Ring
 	for {
-		if grant, ok := l.term.Current(); ok {
+		if grant, ok := l.term.term.Current(); ok {
 			epoch.Set(float64(grant.Epoch))
-			if ring != nil && grant.Ring != ring {
-				moved := func(u userlog.UserID) bool { return shardOf(grant.Ring, u) != s.id }
-				l.actors.Drop(moved)
-				if l.groups != nil {
-					l.groups.Drop(moved)
+			if grant.Ring != ring {
+				err := s.accept(ctx, grant.Ring)
+				if errors.Is(err, actor.ErrOtherShards) {
+					return err
 				}
-				sweep.Reset(0) // for the slots that this shard has gained
+				if err == nil {
+					l.term.ring.Store(grant.Ring)
+					if ring != nil {
+						l.actors.Drop(func(u userlog.UserID) bool { return shardOf(grant.Ring, u) != s.id })
+					}
+					ring = grant.Ring
+					sweep.Reset(0) // for the slots that this shard has gained
+				} else if ctx.Err() == nil { // the next sweep comes here again
+					s.log.Warn("cannot check the list of shards, trying again", "err", err)
+				}
 			}
-			ring = grant.Ring
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-l.term.Changes():
 		case <-sweep.C:
 			next := s.deps.SweepEvery
@@ -256,6 +253,14 @@ func (s *Shard) work(ctx context.Context, l *leadership, start time.Time) {
 			sweep.Reset(next)
 		}
 	}
+}
+
+// accept returns nil if this shard can work with a ring.
+func (s *Shard) accept(ctx context.Context, ring *shardroute.Ring) error {
+	if !slices.Contains(ring.Shards(), s.id) {
+		return fmt.Errorf("%w: %s is not in %s", actor.ErrOtherShards, s.id, ring)
+	}
+	return s.deps.SameShards(ctx, ring)
 }
 
 // sweep starts the actors of all users of this shard that may have unfinished

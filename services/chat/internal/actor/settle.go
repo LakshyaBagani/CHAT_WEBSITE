@@ -181,7 +181,7 @@ func (a *Actor) takeSteps(now time.Time) {
 
 // noteTasks looks for new tasks. After the log was loaded again, it keeps what is
 // known about those that are still open: it does not depend on the state, and
-// Kafka need not get them once more just because Cassandra was slow.
+// Kafka need not get them once more just because the store was slow.
 func (a *Actor) noteTasks(now time.Time) {
 	d := &a.delivery
 	again := d.state != a.state

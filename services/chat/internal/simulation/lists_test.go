@@ -15,7 +15,6 @@ import (
 	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/access"
-	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
 
 // lists are the blocks and the members of groups, as they were until a moment.
@@ -69,20 +68,23 @@ func (w *world) member(group, user string, in bool) {
 	w.everywhere(done)
 }
 
+// membership is one time that somebody was in a group.
+type membership struct{ JoinedVersion, JoinedMs, LeftVersion int64 }
+
 // stay notes that somebody joins or leaves now. w.mu is held.
 func (w *world) stay(group, user string, in bool) {
 	if w.stays[group] == nil {
-		w.stays[group] = map[string][]userlog.Stay{}
+		w.stays[group] = map[string][]membership{}
 	}
 	list, version, now := w.stays[group][user], 1+w.versions[group], time.Now().UnixMilli()
 	if n := len(list); n > 0 && list[n-1].LeftVersion == 0 {
 		if !in {
-			list[n-1].LeftVersion, list[n-1].LeftMs = version, now
+			list[n-1].LeftVersion = version
 		}
 		return
 	}
 	if in {
-		w.stays[group][user] = append(list, userlog.Stay{JoinedVersion: version, JoinedMs: now})
+		w.stays[group][user] = append(list, membership{JoinedVersion: version, JoinedMs: now})
 	}
 }
 
@@ -204,15 +206,6 @@ func (d directory) Invoke(_ context.Context, method string, request, reply any, 
 				m.JoinedVersion, m.JoinedAtMs = stays[len(stays)-1].JoinedVersion, stays[len(stays)-1].JoinedMs
 			}
 			answer.Members = append(answer.Members, m)
-		}
-		proto.Merge(reply.(proto.Message), answer)
-	case *groupv1.GetStaysRequest:
-		if time.Now().Before(d.w.noLists) {
-			return status.Error(codes.Unavailable, "the Group service is away")
-		}
-		answer := &groupv1.GetStaysResponse{Version: 1 + d.w.versions[r.GroupId]}
-		for _, s := range d.w.stays[r.GroupId][r.UserId] {
-			answer.Stays = append(answer.Stays, &groupv1.Stay{JoinedVersion: s.JoinedVersion, JoinedAtMs: s.JoinedMs, LeftVersion: s.LeftVersion, LeftAtMs: s.LeftMs})
 		}
 		proto.Merge(reply.(proto.Message), answer)
 	default:

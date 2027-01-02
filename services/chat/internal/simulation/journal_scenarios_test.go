@@ -173,11 +173,9 @@ var onlyJournal = slices.Concat([]scenario{
 		list, users := s.people(30, false)
 		group := s.group(append(users, s.asha.user)...)
 		time.Sleep(time.Second)
-		// With a log for the group, the server of that log is one that everybody needs, like
-		// that of the sender: see J16b.
-		slow, log := s.masterOf(s.asha).at, s.masterOf(&person{user: group}).at
+		slow := s.masterOf(s.asha).at
 		for _, p := range list {
-			if at := s.masterOf(p).at; at != slow && (at != log || !s.setting.groupLog) {
+			if at := s.masterOf(p).at; at != slow {
 				slow = at
 				break
 			}
@@ -205,33 +203,7 @@ var onlyJournal = slices.Concat([]scenario{
 			s.wantMessage(p, last, true)
 		}
 	}},
-	{name: "J16b the server with the log of a group answers after five seconds, for three minutes", only: func(at setting) bool { return at.groupLog }, play: func(s *scene) {
-		list, users := s.people(10, false)
-		group := s.group(append(users, s.asha.user)...)
-		for s.masterOf(&person{user: group}).at == s.masterOf(s.asha).at {
-			group = s.group(append(users, s.asha.user)...)
-		}
-		time.Sleep(time.Second)
-		slow := s.masterOf(&person{user: group}).at
-		s.set(func() { s.slowAt[slow.addr] = 5 * time.Second })
-		before := s.counted()
-		var all []*message
-		for range 20 {
-			all = append(all, s.say(s.asha, userlog.Group(group))) // she gets her single ticks
-			time.Sleep(8 * time.Second)
-		}
-		if tries := s.counted()["direct try"] - before["direct try"]; tries == 0 || tries > 60 {
-			s.t.Errorf("%d direct tries in three minutes", tries)
-		}
-		s.set(func() { delete(s.slowAt, slow.addr) })
-		time.Sleep(time.Minute)
-		for _, p := range list {
-			for _, m := range all {
-				s.wantMessage(p, m, true)
-			}
-		}
-	}},
-	{name: "J17 for two minutes nobody can read who is in a group", play: func(s *scene) {
+	{name: "J17 for two minutes nobody can read who is in a group", way: slowWay, play: func(s *scene) {
 		list, users := s.people(10, false)
 		group := s.group(append(users, s.asha.user)...)
 		time.Sleep(time.Second)
@@ -285,14 +257,14 @@ var onlyJournal = slices.Concat([]scenario{
 	each("J10 a copy that is written ", []string{"is lost", "works without an answer", "arrives late"}, func(s *scene, how string) {
 		s.connect(s.web(s.asha))
 		time.Sleep(time.Second)
-		s.at("before "+pointCopy, func(*master) { s.set(func() { s.faults.next["cassandra"] = how }) })
+		s.at("before "+pointCopy, func(*master) { s.set(func() { s.faults.next["store"] = how }) })
 		s.write(3)
 	}),
 	each("J11 the write of a copy arrives late, and its master is ", []string{string(killed), string(pausedLong), string(pausedMinute)}, func(s *scene, how string) {
 		s.connect(s.web(s.asha))
 		time.Sleep(time.Second)
 		s.at("before "+pointCopy, func(m *master) {
-			s.set(func() { s.faults.next["cassandra"] = "arrives late" })
+			s.set(func() { s.faults.next["store"] = "arrives late" })
 			s.calls.Go(func() { time.Sleep(100 * time.Millisecond); s.stop(change(how))(m) })
 		})
 		s.write(3)
@@ -318,9 +290,9 @@ var onlyJournal = slices.Concat([]scenario{
 		s.at("before "+pointReport, func(*master) { s.set(func() { s.faults.next["report"] = how }) })
 		s.write(3)
 	}),
-	each("J13 a server stops for a minute and goes on, ", around(pointCopy, "ack", "ticks", pointConfirm, pointReport), func(s *scene, point string) {
+	slowAt(each("J13 a server stops for a minute and goes on, ", around(pointCopy, "ack", "ticks", pointConfirm, pointReport), func(s *scene, point string) {
 		s.meanwhile(point, pausedMinute)
-	}),
+	}), pointConfirm),
 )
 
 func (s *scene) wantHas(d *device, m *message) {

@@ -354,9 +354,10 @@ type State struct {
 	Backlog *Value    `json:"backlog,omitempty"`
 	// The others are for a run that looks for limits. One that is not there is not
 	// known.
-	Oldest   *Value `json:"oldest_s,omitempty"`    // how long the oldest work has waited
-	Spread   *Value `json:"spread,omitempty"`      // most connections of one server against the average
-	DiskLeft *Value `json:"disk_left_s,omitempty"` // until a disk of Cassandra is 80% full; not there if none grows
+	Oldest    *Value `json:"oldest_s,omitempty"`    // how long the oldest work has waited
+	Spread    *Value `json:"spread,omitempty"`      // most connections of one server against the average
+	Connected *Value `json:"connected,omitempty"`   // connections that all Connection servers have
+	DiskLeft  *Value `json:"disk_left_s,omitempty"` // until a disk with messages is 80% full; not there if none grows
 
 	// Up says for each kind of program how many of its servers answer. It is not
 	// there if the last look did not work.
@@ -376,6 +377,7 @@ func (m *Monitor) State() State {
 		return s
 	}
 	s.Backlog, s.Oldest, s.Spread, s.DiskLeft = m.fact(backlogFact), m.fact(oldestFact), m.fact(spreadFact), m.fact(diskFact)
+	s.Connected = m.fact(connectedFact)
 	s.Up = m.up // it is replaced and never changed
 	if m.good.IsZero() {
 		s.Blind = "there are no numbers yet " + m.failed

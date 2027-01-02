@@ -26,9 +26,11 @@ type Site struct {
 	RunID   string       `json:"run_id"`
 	Profile string       `json:"profile"`
 	Options plan.Options `json:"options"`
-	// StorageMode is how Chat writes to Cassandra: today, split or journal. The
-	// report names it. Empty: not known.
-	StorageMode string `json:"storage_mode,omitempty"`
+	// KeepHistory: messages stay for 30 days, and not only until all devices of the
+	// people have them.
+	KeepHistory bool `json:"keep_history,omitempty"`
+	// Placement is where all machines are, if they must be in one zone.
+	Placement *Placement `json:"placement,omitempty"`
 
 	Gateways []string `json:"gateways"`
 	OTP      []string `json:"otp"` // admin pages of the User service
@@ -45,6 +47,17 @@ type Site struct {
 	CatchUpPerSecond  float64       `json:"catch_up_per_second"`
 	Caps              Caps          `json:"caps,omitzero"`
 	Repair            *Repair       `json:"repair,omitempty"` // nil: nothing is repaired
+}
+
+// SingleAZ is the only mode of a Placement.
+const SingleAZ = "single_az"
+
+// Placement is the one zone of all machines. The id names the same place in every
+// account of AWS; the name does not.
+type Placement struct {
+	Mode   string `json:"mode"`
+	Zone   string `json:"zone"`
+	ZoneID string `json:"zone_id"`
 }
 
 // Repair says how programs of the backend may be started again on AWS, with
@@ -91,7 +104,7 @@ type Admin struct {
 	Gateway      []string `json:"gateway"`
 	LiveKit      []string `json:"livekit"`
 	Coturn       []string `json:"coturn"`
-	Cassandra    []string `json:"cassandra"`
+	Bookie       []string `json:"bookie"`
 	Kafka        []string `json:"kafka"`
 	Redis        []Store  `json:"redis"`
 	Postgres     []Store  `json:"postgres"`
@@ -124,6 +137,7 @@ type Agent struct {
 	Role    string `json:"role"`
 	Cluster string `json:"cluster"`
 	URL     string `json:"url"`
+	ZoneID  string `json:"zone_id,omitempty"` // only with a Placement
 }
 
 var safeName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,60}$`)
@@ -150,9 +164,6 @@ func (s *Site) Check(ctx context.Context) error {
 	if !safeName.MatchString(s.RunID) {
 		problems = append(problems, errors.New("run_id must be a short name in small letters"))
 	}
-	if !slices.Contains([]string{"", "today", "split", "journal"}, s.StorageMode) {
-		problems = append(problems, fmt.Errorf("storage_mode %q is not today, split or journal", s.StorageMode))
-	}
 	if len(s.Gateways) == 0 || len(s.OTP) == 0 {
 		problems = append(problems, errors.New("gateways and otp must have at least one address"))
 	}
@@ -167,6 +178,7 @@ func (s *Site) Check(ctx context.Context) error {
 			problems = append(problems, fmt.Errorf("worker %s has the role %q", w.ID, w.Role))
 		}
 	}
+	problems = append(problems, s.inPlace())
 	for _, address := range s.addresses() {
 		if err := Private(ctx, address); err != nil {
 			problems = append(problems, err)
@@ -178,9 +190,38 @@ func (s *Site) Check(ctx context.Context) error {
 	return nil
 }
 
+// inPlace refuses machines that are not in the zone of the placement, and one that is
+// there twice.
+func (s *Site) inPlace() error {
+	p := s.Placement
+	if p == nil {
+		return nil
+	}
+	if p.Mode != SingleAZ || p.Zone == "" || p.ZoneID == "" {
+		return fmt.Errorf("placement must have the mode %s, a zone and its id", SingleAZ)
+	}
+	var problems []error
+	hosts, urls := map[string]bool{}, map[string]bool{}
+	for _, a := range s.Agents {
+		if a.ZoneID != p.ZoneID {
+			problems = append(problems, fmt.Errorf("the machine %s is in the zone %q and not in %s", a.Host, a.ZoneID, p.ZoneID))
+		}
+		if hosts[a.Host] || urls[a.URL] {
+			problems = append(problems, fmt.Errorf("the machine %s, %s is there twice", a.Host, a.URL))
+		}
+		hosts[a.Host], urls[a.URL] = true, true
+	}
+	for _, w := range s.Workers {
+		if !hosts[w.ID] {
+			problems = append(problems, fmt.Errorf("nobody says in which zone the worker %s is", w.ID))
+		}
+	}
+	return errors.Join(problems...)
+}
+
 func (s *Site) addresses() []string {
 	a := s.Admin
-	all := slices.Concat(s.Gateways, s.OTP, a.Chat, a.Connection, a.User, a.Group, a.Presence, a.Media, a.Notification, a.Call, a.Gateway, a.LiveKit, a.Coturn, a.Cassandra, a.Kafka)
+	all := slices.Concat(s.Gateways, s.OTP, a.Chat, a.Connection, a.User, a.Group, a.Presence, a.Media, a.Notification, a.Call, a.Gateway, a.LiveKit, a.Coturn, a.Bookie, a.Kafka)
 	for _, w := range s.Workers {
 		all = append(all, w.URL)
 	}

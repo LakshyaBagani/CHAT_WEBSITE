@@ -2,13 +2,14 @@ package cluster
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	chatv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/chat/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/lane"
 )
 
 // A consumer of Kafka runs on any Chat server, but only the master may change a
@@ -18,15 +19,12 @@ const (
 	peerServiceName = "chat.internal.PeerService"
 	userEventMethod = "ApplyUserEvent" // carries the event as it is
 	settleMethod    = "Settle"
-
-	groupAppendMethod = "AppendToGroup"
 )
 
 // Peer applies what another Chat server passes on.
 type Peer interface {
 	UserEvent(ctx context.Context, e *userv1.UserEvent) error
 	SettleHere(done []*chatv1.Settled)
-	AppendToGroup(ctx context.Context, item *chatv1.GroupAppendRequest) (*chatv1.LogPlace, chatv1.AppendResult)
 }
 
 var peerService = grpc.ServiceDesc{
@@ -38,21 +36,11 @@ var peerService = grpc.ServiceDesc{
 			p.SettleHere(r.Settled)
 			return nil
 		}),
-		answeringMethod(groupAppendMethod, func(ctx context.Context, p Peer, r *chatv1.GroupAppendRequest) (proto.Message, error) {
-			place, result := p.AppendToGroup(ctx, r)
-			return &chatv1.GroupAppendResponse{Result: result, Place: place}, nil
-		}),
 	},
 }
 
 // peerMethod describes a call with an empty answer.
 func peerMethod[Request any](name string, run func(context.Context, Peer, *Request) error) grpc.MethodDesc {
-	return answeringMethod(name, func(ctx context.Context, p Peer, r *Request) (proto.Message, error) {
-		return &emptypb.Empty{}, run(ctx, p, r)
-	})
-}
-
-func answeringMethod[Request any](name string, run func(context.Context, Peer, *Request) (proto.Message, error)) grpc.MethodDesc {
 	return grpc.MethodDesc{
 		MethodName: name,
 		Handler: func(srv any, ctx context.Context, decode func(any) error, intercept grpc.UnaryServerInterceptor) (any, error) {
@@ -61,13 +49,23 @@ func answeringMethod[Request any](name string, run func(context.Context, Peer, *
 				return nil, err
 			}
 			apply := func(ctx context.Context, request any) (any, error) {
-				return run(ctx, srv.(Peer), request.(*Request))
+				return &emptypb.Empty{}, run(ctx, srv.(Peer), request.(*Request))
 			}
 			if intercept == nil {
 				return apply(ctx, request)
 			}
 			return intercept(ctx, request, &grpc.UnaryServerInfo{Server: srv, FullMethod: fullMethod(name)}, apply)
 		},
+	}
+}
+
+// Manners say how the calls between Chat servers travel in a lane. Nobody waits for
+// them with a clock icon: they carry copies and ticks.
+func Manners(wait time.Duration) map[string]lane.Manners {
+	patient := lane.Manners{Wait: wait, Answer: wait}
+	return map[string]lane.Manners{
+		chatv1.ChatService_Append_FullMethodName: patient,
+		fullMethod(settleMethod):                 patient,
 	}
 }
 

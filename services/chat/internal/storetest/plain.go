@@ -16,8 +16,8 @@ import (
 	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/userlog"
 )
 
-// cells is one user's part of a table that is written without a condition. As in
-// Cassandra, the order in which writes arrive means nothing. Of two writes of a
+// cells is one user's part of a table that is written without a condition. The
+// order in which writes arrive means nothing. Of two writes of a
 // value the one with the higher timestamp stays, and a delete hides all values
 // whose timestamp is not higher than its own, even if they come later.
 type cells[K cmp.Ordered] struct {
@@ -58,7 +58,7 @@ func (t *cells[K]) put(key K, c cell) {
 	}
 }
 
-// wins follows Cells.reconcile of Cassandra 5.0 for two values.
+// wins says which of two values stays.
 func wins(a, b cell) bool {
 	switch {
 	case a.at != b.at:
@@ -102,7 +102,6 @@ type plain struct {
 	tasks    cells[string]
 	finished cells[string]
 	progress cells[string]
-	groups   cells[string]
 }
 
 func (m *Memory) plainOf(u userlog.UserID) *plain {
@@ -121,8 +120,8 @@ func (c cell) entry() (*chatv1.LogEntry, error) {
 	return e, proto.Unmarshal(c.value, e)
 }
 
-// LoadPlain implements actor.PlainStore. As in Cassandra, the entries are read
-// after the numbers.
+// LoadPlain implements actor.PlainStore. The entries are read after the
+// numbers, as in a store where that is two reads.
 func (m *Memory) LoadPlain(_ context.Context, u userlog.UserID) (rows userlog.PlainRows, err error) {
 	err = m.call("load_plain", func(now time.Time) (err error) {
 		rows, err = m.loadNumbers(u, now)
@@ -133,7 +132,7 @@ func (m *Memory) LoadPlain(_ context.Context, u userlog.UserID) (rows userlog.Pl
 
 // loadNumbers reads everything but the entries.
 func (m *Memory) loadNumbers(u userlog.UserID, now time.Time) (userlog.PlainRows, error) {
-	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}, Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}, Groups: map[string]int64{}}
+	rows := userlog.PlainRows{Tasks: map[string]*chatv1.TaskRow{}, Finished: map[userlog.Work]int64{}, Confirmed: map[string]int64{}}
 	p := m.plainOf(u)
 	for _, work := range p.finished.keys(now) {
 		c, _ := p.finished.get(work, now)
@@ -142,10 +141,6 @@ func (m *Memory) loadNumbers(u userlog.UserID, now time.Time) (userlog.PlainRows
 	for _, device := range p.progress.keys(now) {
 		c, _ := p.progress.get(device, now)
 		rows.Confirmed[device] = c.number()
-	}
-	for _, key := range p.groups.keys(now) {
-		c, _ := p.groups.get(key, now)
-		rows.Groups[key] = c.number()
 	}
 	for _, key := range p.tasks.keys(now) {
 		c, _ := p.tasks.get(key, now)
@@ -262,9 +257,6 @@ func (m *Memory) WritePlain(_ context.Context, u userlog.UserID, w userlog.Plain
 		for device, seq := range w.Confirmed {
 			p.progress.put(device, cell{number(seq), seq, called.Add(userlog.ProgressTTL)})
 		}
-		for key, n := range w.Groups {
-			p.groups.put(key, cell{number(n), n + 1, time.Time{}})
-		}
 		for _, g := range w.Burnt {
 			p.entries.delete(deletion[int64]{between(g), ahead})
 		}
@@ -291,7 +283,7 @@ func (m *Memory) DropPlain(_ context.Context, u userlog.UserID) error {
 	return m.call("drop_plain", func(time.Time) error {
 		p := m.plainOf(u)
 		p.entries.delete(deletion[int64]{everything, ahead})
-		for _, t := range []*cells[string]{&p.ids, &p.tasks, &p.finished, &p.progress, &p.groups} {
+		for _, t := range []*cells[string]{&p.ids, &p.tasks, &p.finished, &p.progress} {
 			t.delete(deletion[string]{everything, ahead})
 		}
 		return nil

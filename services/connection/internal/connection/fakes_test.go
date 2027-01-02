@@ -254,7 +254,7 @@ type chat struct {
 	recorder
 	send   func(ctx context.Context, r *chatv1.SendRequest) (*chatv1.SendResponse, error)
 	attach func() error
-	ack    func() error
+	ack    func(ctx context.Context) error
 }
 
 func (c *chat) Send(ctx context.Context, r *chatv1.SendRequest) (*chatv1.SendResponse, error) {
@@ -272,10 +272,10 @@ func (c *chat) DeleteChat(_ context.Context, r *chatv1.DeleteChatRequest) error 
 	c.note(r)
 	return nil
 }
-func (c *chat) AckLog(_ context.Context, r *chatv1.AckLogRequest) error {
+func (c *chat) AckLog(ctx context.Context, r *chatv1.AckLogRequest) error {
 	c.note(r)
 	if c.ack != nil {
-		return c.ack()
+		return c.ack(ctx)
 	}
 	return nil
 }

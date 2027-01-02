@@ -32,7 +32,7 @@ const (
 	TickTTL = messageTTL
 	// ProgressTTL is longer than TickTTL: the number must outlive the ticks.
 	ProgressTTL = 60 * 24 * time.Hour
-	// IDTTL is that of rows in entry_ids, the same as in user_log.
+	// IDTTL is that of the id rows of plain entries, the same as for messages.
 	IDTTL = idTTL
 	// DeleteAhead is how far the timestamp of a delete without a condition is ahead
 	// of the clock, so that it also covers what an old master writes later.
@@ -51,7 +51,7 @@ const (
 	// WorkDelivered: the senders of all entries up to this seq have their double
 	// ticks, or a saved task has them.
 	WorkDelivered Work = "delivered"
-	// WorkIDs: all plain entries up to this seq have a row in entry_ids, and none
+	// WorkIDs: all plain entries up to this seq have their id row, and none
 	// of a failed write is left.
 	WorkIDs Work = "ids"
 	// WorkReal: the entry with this seq is real, and all masters know it.
@@ -88,22 +88,24 @@ func taskSeq(key string) int64 {
 
 // PlainWrite is a change that is saved without a condition.
 type PlainWrite struct {
+	// Owner is the number of the master that writes. A store with actor.Deps.Proves
+	// refuses w if the user has a newer one. 0, or another store: nobody looks.
+	Owner int64
+
 	Entries   []*chatv1.LogEntry // new, with their seq
-	Links     []*chatv1.LogEntry // only of a group, see journal.links
 	Tasks     []PlainTask
 	IDs       []IDRow          // of entries that are settled
 	Finished  map[Work]int64   // everything of this kind up to this number is finished
 	Confirmed map[string]int64 // this device has everything up to this seq
-	Groups    map[string]int64 // how far the user is in the logs of his groups; the migration explains the keys
 
-	Burnt            []Gap  // their rows in user_entries go
-	DeleteEntriesTo  int64  // rows of user_entries that no device waits for; 0: none
-	DeleteTasksTo    string // rows of plain_tasks, with this key; empty: none
-	DeleteMessagesTo int64  // msg rows of user_log; 0: none
-	DeleteLogTasksTo string // task rows of user_log, with this key; empty: none
+	Burnt            []Gap  // their plain entries go
+	DeleteEntriesTo  int64  // plain entries that no device waits for; 0: none
+	DeleteTasksTo    string // plain tasks, with this key; empty: none
+	DeleteMessagesTo int64  // rows of messages; 0: none
+	DeleteLogTasksTo string // tasks of batches, with this key; empty: none
 }
 
-// PlainTask is a task that a plain write saves. Keys are those of user_log.
+// PlainTask is a task that a plain write saves. It has the same key as a task of a batch.
 type PlainTask struct {
 	Key string
 	Row *chatv1.TaskRow
@@ -117,7 +119,7 @@ type IDRow struct {
 
 // Empty reports whether there is nothing to save.
 func (w PlainWrite) Empty() bool {
-	return len(w.Entries)+len(w.Links)+len(w.Tasks)+len(w.IDs)+len(w.Finished)+len(w.Confirmed)+len(w.Groups)+len(w.Burnt) == 0 &&
+	return len(w.Entries)+len(w.Tasks)+len(w.IDs)+len(w.Finished)+len(w.Confirmed)+len(w.Burnt) == 0 &&
 		w.DeleteEntriesTo == 0 && w.DeleteTasksTo == "" && w.DeleteMessagesTo == 0 && w.DeleteLogTasksTo == ""
 }
 
@@ -130,7 +132,6 @@ type PlainRows struct {
 	Tasks       map[string]*chatv1.TaskRow // by key, finished ones too
 	Finished    map[Work]int64
 	Confirmed   map[string]int64
-	Groups      map[string]int64 // only with Limits.Shared
 }
 
 // LastSeq is the highest seq that was given out, or that must count as such.

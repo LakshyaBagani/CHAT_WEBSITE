@@ -34,8 +34,9 @@ services:
       KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: "3"
       KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: "2"
       # The topics keep records for days. This keeps the disk from filling up
-      # first: 24 partitions of at most 1.5 GB for each topic.
-      KAFKA_LOG_RETENTION_BYTES: "1610612736"
+      # first: 24 partitions of at most 1.5 GB for each topic,
+      # or more and smaller ones, see render.py.
+      KAFKA_LOG_RETENTION_BYTES: "${KAFKA_KEEP_BYTES:-1610612736}"
       KAFKA_LOG_SEGMENT_BYTES: "268435456"
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_HEAP_OPTS: ${KAFKA_HEAP:--Xms4g -Xmx4g}

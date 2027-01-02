@@ -23,7 +23,7 @@ type faults struct {
 
 	// guarded by w.mu
 	healed bool
-	down   string                      // "cassandra" or "kafka": all calls to it fail
+	down   string                      // "store" or "kafka": all calls to it fail
 	next   map[string]string           // what happens to the next call
 	slow   map[string]time.Duration    // each call to it takes so much longer
 	some   map[string]int              // one of so many calls to it is lost, also in a healed world
@@ -305,7 +305,7 @@ func (w *world) sweep(id shardroute.ShardID) {
 	}
 	w.mu.Unlock()
 	for _, u := range users {
-		if w.store.Hints(u) > 0 && !m.registry.Has(u) {
+		if w.look.Hints(u) > 0 && !m.registry.Has(u) {
 			m.registry.Tell(u, actor.Wake{})
 		}
 	}

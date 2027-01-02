@@ -151,9 +151,9 @@ type Way struct {
 }
 
 // excuse keeps what the search has excused.
-func (w Way) excuse(s *Search) {
+func (w Way) excuse(s Strategy) {
 	for i := range w.Ran {
-		w.Ran[i].Excused = s.log[i].excused || s.log[i].standing != counts
+		w.Ran[i].Excused = s.trials()[i].excused || s.trials()[i].standing != counts
 	}
 }
 
@@ -189,7 +189,7 @@ func (m Model) Try(t plan.Timeline) Way {
 // try plays a run. Like the controller, it forgets the stages behind one that was
 // ended early.
 func try(t plan.Timeline, extra time.Duration, room func(time.Duration) Room, judge func(int, plan.Stage, plan.Level, time.Duration) Outcome) (w Way) {
-	s := New(t, extra)
+	s := For(t, extra)
 	var now time.Duration
 	var news []Outcome
 	for {

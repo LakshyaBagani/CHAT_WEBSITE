@@ -21,7 +21,7 @@ func (p *Phone) Write(m fleet.Message, content app.Content, due time.Time) {
 func (p *Phone) send(o Out, now time.Time) {
 	p.seq++
 	id := fleet.ID{Run: p.w.Run, From: p.User, Seq: p.seq, At: now, Away: p.link == nil || !p.link.ready}.String()
-	p.waiting[id] = &written{Outgoing: p.out.Add(id, p.w.chat(o.To, o.Group), o.Content), seq: p.seq, due: o.Due, family: o.Family, then: o.Saved}
+	p.waiting[id] = &written{Outgoing: p.out.Add(id, p.w.chat(o.To, o.Group), o.Content), seq: p.seq, due: o.Due, stage: uint32(p.w.stage.Load()), family: o.Family, then: o.Saved}
 	r := evidence.Record{Kind: evidence.Planned, User: uint32(p.User), Seq: p.seq, Group: uint32(o.Group + 1), Due: microseconds(o.Due), At: microseconds(now)}
 	if p.w.Daily {
 		p.front(true, now)
@@ -120,6 +120,20 @@ func (p *Phone) saved(id string, savedAtMS int64, now time.Time) {
 		return
 	}
 	s.Count(now, Confirmed, 1)
+	if m.stage == uint32(p.w.stage.Load()) {
+		s.Count(now, OfStage, 1)
+		s.Count(now, Seconds[max(int(now.Sub(p.w.Start)/time.Second), 0)%len(Seconds)], 1)
+	}
+	if now.Sub(m.due) <= FirstTryLimit {
+		s.Time(SincePlan, m.due, now)
+	} else {
+		s.Count(now, TooLate, 1)
+		// The backend has the same two seconds as always, from the moment in which the
+		// phone may connect again. It must take the connection back in them.
+		if p.rest.held(m) && now.Sub(p.rest.to) <= FirstTryLimit {
+			s.Count(m.due, CutOff, 1)
+		}
+	}
 	if m.first.IsZero() { // saved by a connection whose answer was lost
 		return
 	}
@@ -238,6 +252,9 @@ func (p *Phone) receive(l *link, f app.Frame, now time.Time) {
 
 // batch handles entries of the log. It needs mu.
 func (p *Phone) batch(l *link, data json.RawMessage, now time.Time) {
+	if l.left {
+		return // it was not saved, so it comes again at the next visit
+	}
 	var batch struct {
 		Entries []app.Entry `json:"entries"`
 	}

@@ -51,7 +51,7 @@ diagnose() {
 restart() {
   local seconds=30 now
   # These write what they have in memory to the disk before they end.
-  case $program in cassandra | kafka) seconds=120 ;; esac
+  case $program in bookie | kafka) seconds=120 ;; esac
   now=$(state) || return 1
   echo "before: $now"
   timeout $((seconds + 60)) docker restart -t "$seconds" "$program" >/dev/null || return 1

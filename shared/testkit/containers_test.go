@@ -28,11 +28,15 @@ func TestContainersAnswer(t *testing.T) {
 			t.Errorf("answer %q", got)
 		}
 	})
-	t.Run("cassandra", func(t *testing.T) {
+	t.Run("bookkeeper", func(t *testing.T) {
 		t.Parallel()
-		// OPTIONS in protocol version 4; 0x84 0x00 0x00 0x00 0x06 is SUPPORTED.
-		if got := ask(t, Cassandra(t), "\x04\x00\x00\x00\x05\x00\x00\x00\x00", 5); got != "\x84\x00\x00\x00\x06" {
+		b := BookKeeperNodes(t, 1)
+		// HTTP/2 in clear text, as gRPC speaks it: the server answers with its settings.
+		if got := ask(t, b.Bridges[0].Addr, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00", 4); got[3] != 4 {
 			t.Errorf("answer %q", got)
+		}
+		if len(b.Bookies) != 4 {
+			t.Errorf("%d bookies", len(b.Bookies))
 		}
 	})
 	t.Run("object storage", func(t *testing.T) {

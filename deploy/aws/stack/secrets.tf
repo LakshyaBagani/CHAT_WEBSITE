@@ -52,8 +52,8 @@ locals {
         S3_SECRET_KEY  = aws_iam_access_key.media.secret
       })
     }
-    cassandra = { "load.env" = local.agent_env }
-    kafka     = { "load.env" = local.agent_env }
+    bookie = { "load.env" = local.agent_env }
+    kafka  = { "load.env" = local.agent_env }
     media = {
       "load.env" = local.agent_env
       "secrets.env" = merge(local.livekit, {

@@ -26,7 +26,9 @@ const (
 	loadBytes    = 1 << 20
 )
 
-// Memory behaves like the tables in Cassandra.
+// Memory is a store of tables in the memory of a test. It promises less than package
+// bkstore does: an old master can still save plain writes, they can come late and in any
+// order, and a load is two reads. Whoever is right with it is right with any store.
 type Memory struct {
 	now func() time.Time
 
@@ -36,8 +38,8 @@ type Memory struct {
 	// Applied, if set before use, hears of each batch that is saved, also of one
 	// that comes late. It must not use the store.
 	Applied func(u userlog.UserID, b *userlog.Batch)
-	// Between, if set before use, runs in the middle of a call that reads twice in
-	// Cassandra (load_plain): something can be written there.
+	// Between, if set before use, runs in the middle of a call that reads twice
+	// (load_plain): something can be written there.
 	Between func(operation string)
 
 	mu    sync.Mutex
@@ -48,7 +50,7 @@ type Memory struct {
 	calls int64          // to write or delete hints
 }
 
-// partition is one user's part of user_log.
+// partition is what conditional batches have saved of one user.
 type partition struct {
 	owned   bool
 	static  userlog.Static
@@ -305,18 +307,6 @@ func (m *Memory) DeleteHints(_ context.Context, u userlog.UserID, epoch int64) e
 	return m.call("delete_hints", func(time.Time) error { m.ends[h] = max(m.ends[h], n); return nil })
 }
 
-// HasHint implements actor.HintReader.
-func (m *Memory) HasHint(_ context.Context, u userlog.UserID) (found bool, err error) {
-	err = m.call("has_hint", func(time.Time) error {
-		found = false
-		for h := range m.hints {
-			found = found || h.user == u && m.hinted(h)
-		}
-		return nil
-	})
-	return found, err
-}
-
 // Hinted implements shard.Hints.
 func (m *Memory) Hinted(_ context.Context, slot shardroute.Slot, f func(userlog.UserID)) error {
 	users := map[userlog.UserID]bool{}
@@ -334,7 +324,7 @@ func (m *Memory) Hinted(_ context.Context, slot shardroute.Slot, f func(userlog.
 	return err
 }
 
-// InLog returns all messages in user_log, without calling Around.
+// InLog returns all messages that batches have saved, without calling Around.
 func (m *Memory) InLog(u userlog.UserID) []*chatv1.LogEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()

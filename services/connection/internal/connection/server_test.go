@@ -647,6 +647,46 @@ func TestAcksAreCollected(t *testing.T) {
 	})
 }
 
+func TestTheLastAckIsPassedOn(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		a := w.connect(w.server(serverA), newIdentity())
+		a.send(`{"type":"log.ack","data":{"seq":10}}`, `{"type":"log.ack","data":{"seq":11}}`)
+		synctest.Wait() // 10 has gone, 11 waits
+		a.hangUp()
+		synctest.Wait()
+		acks := requests[*chatv1.AckLogRequest](&w.chat.recorder)
+		if len(acks) != 2 || acks[1].GetSeq() != 11 {
+			t.Errorf("acks %v, want 10 and, when the app went away, 11", acks)
+		}
+	})
+}
+
+func TestAGoodbyeDoesNotTakeAnAckBack(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		var stopped error
+		detached := -1
+		w.chat.ack = func(ctx context.Context) error { // Chat needs a moment
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				stopped = ctx.Err()
+			}
+			detached = len(requests[*chatv1.DetachRequest](&w.chat.recorder))
+			return stopped
+		}
+		a := w.connect(w.server(serverA), newIdentity())
+		a.send(`{"type":"log.ack","data":{"seq":10}}`)
+		synctest.Wait() // the ack is on its way
+		a.hangUp()
+		if acks := requests[*chatv1.AckLogRequest](&w.chat.recorder); len(acks) != 1 || stopped != nil {
+			t.Errorf("acks %v, stopped by %v, want one that got its answer", acks, stopped)
+		}
+		if detached != 0 {
+			t.Errorf("%d detaches before the ack was done, want 0: Chat must still know what it sent there", detached)
+		}
+	})
+}
+
 func TestMessageLimit(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		a := w.connect(w.server(serverA), newIdentity())

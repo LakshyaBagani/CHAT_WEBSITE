@@ -3,6 +3,7 @@ package shard
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ type fakeTerm struct {
 }
 
 func (f *fakeTerm) Current() (shardroute.Grant, bool) { return f.grant, f.live }
+func (f *fakeTerm) Changes() <-chan struct{}          { return nil }
 
 func (f *fakeTerm) Confirm(_ context.Context, epoch int64) error {
 	if epoch != f.grant.Epoch {
@@ -25,6 +27,21 @@ func (f *fakeTerm) Confirm(_ context.Context, epoch int64) error {
 	}
 	return nil
 }
+
+// changingTerm is a term whose grant changes while others use it.
+type changingTerm struct {
+	grant   atomic.Pointer[shardroute.Grant]
+	changes chan struct{}
+}
+
+func (c *changingTerm) set(g shardroute.Grant) {
+	c.grant.Store(&g)
+	c.changes <- struct{}{}
+}
+
+func (c *changingTerm) Current() (shardroute.Grant, bool)    { return *c.grant.Load(), true }
+func (c *changingTerm) Changes() <-chan struct{}             { return c.changes }
+func (c *changingTerm) Confirm(context.Context, int64) error { return nil }
 
 func newRing(t *testing.T, version int32, shards ...shardroute.ShardID) *shardroute.Ring {
 	t.Helper()

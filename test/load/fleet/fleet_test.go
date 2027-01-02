@@ -3,6 +3,7 @@ package fleet
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -14,7 +15,11 @@ import (
 
 func shape(t *testing.T, profile string) (Shape, plan.Timeline) {
 	t.Helper()
-	line, err := plan.New(profile, plan.Options{})
+	o := plan.Options{}
+	if profile == plan.P0 {
+		o.Steps = filepath.Join("..", "plan", "testdata", "p0.json")
+	}
+	line, err := plan.New(profile, o)
 	if err != nil {
 		t.Fatal(err)
 	}

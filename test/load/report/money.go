@@ -96,7 +96,7 @@ func (r *Report) paid(line func(string, ...any)) {
 // messages in it.
 func (r *Report) headline(line func(string, ...any)) {
 	line("Only original messages are counted as messages here. Reactions, edits, deletes, copies and repeats are not; they have their own numbers below.\n")
-	for _, p := range parts {
+	for _, p := range r.parts() {
 		a := r.axis(p.phase)
 		if p.phase == plan.Rising || !ran(a) || a.Best == nil {
 			continue

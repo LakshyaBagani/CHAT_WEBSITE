@@ -323,7 +323,7 @@ func TestACriticalOutcomeEndsTheRun(t *testing.T) {
 	}{
 		"a message that nobody has written": {func(st *stand, _ *seer) { st.backend.Break(fake.Faults{Invent: 20}) }, search.Goal},
 		"a disk is full": {func(_ *stand, eye *seer) {
-			eye.say(monitor.Incident{Rule: "cassandra_disk", Text: "a disk of Cassandra is 80% full", Ceiling: search.Safety})
+			eye.say(monitor.Incident{Rule: "bookkeeper_disk", Text: "a disk of a bookie, or of the index of Chat, is 80% full", Ceiling: search.Safety})
 		}, search.Safety},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -53,8 +53,8 @@ func TestLevels(t *testing.T) {
 func TestKinds(t *testing.T) {
 	kind := func(text string) string { return Entry{Text: text}.Kind() }
 	same := [][2]string{
-		{`{"level":"ERROR","msg":"slow query","operation":"append","err":"timeout after 1001 ms on 10.0.1.4:9042","trace_id":"a"}`,
-			`{"level":"ERROR","msg":"slow query","operation":"append","err":"timeout after 2222 ms on 10.0.1.9:9042","trace_id":"b"}`},
+		{`{"level":"ERROR","msg":"slow query","operation":"append","err":"timeout after 1001 ms on 10.0.1.4:3181","trace_id":"a"}`,
+			`{"level":"ERROR","msg":"slow query","operation":"append","err":"timeout after 2222 ms on 10.0.1.9:3181","trace_id":"b"}`},
 		{`[2026-12-25 20:26:44,122] INFO in-flight request 10883 for 01a2aef0-9c59-7582-a5be-de7f28389479`,
 			`[2026-12-25 21:00:01,009] INFO in-flight request 7 for 01a2aef0-0000-7582-a5be-de7f28389470`},
 		{`1:M 25 Dec 2026 20:29:12.249 # took 34070us`, `1:M 26 Dec 2026 01:02:03.004 # took 1us`},
@@ -95,7 +95,7 @@ func TestStoreAndSearch(t *testing.T) {
 	}
 	if err := s.Add([]Entry{
 		entry(1, "app", "app-1", "chat", Info), entry(4, "app", "app-1", "chat", Error), entry(2, "app", "app-2", "chat", Warn),
-		entry(3, "cassandra", "cassandra-1", "cassandra", Warn), entry(5, "app", "app-1", "../../etc", Info),
+		entry(3, "bookie", "bookie-1", "bookie", Warn), entry(5, "app", "app-1", "../../etc", Info),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestStoreAndSearch(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
 	}
-	all := []string{"app-1 chat 1", "app-2 chat 2", "cassandra-1 cassandra 3", "app-1 chat 4", "app-1 ../../etc 5"}
+	all := []string{"app-1 chat 1", "app-2 chat 2", "bookie-1 bookie 3", "app-1 chat 4", "app-1 ../../etc 5"}
 	check("while it is written", Query{}, all...)
 	check("a machine", Query{Hosts: []string{"app-2"}}, all[1])
 	check("a cluster and a level", Query{Clusters: []string{"app"}, Level: Warn}, all[1], all[3])

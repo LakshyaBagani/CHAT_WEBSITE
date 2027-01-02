@@ -101,7 +101,7 @@ func (w *Watcher) Table() *Table       // atomic.Pointer, never blocks
 func (w *Watcher) Changes() <-chan struct{}  // buffer 1, "look again"
 ```
 
-**Consistent hashing with slots.** A user id is hashed to one of 4,096 slots, and the slot is placed on the ring. Each shard has 128 virtual nodes at `xxhash64("<shard>#<i>")`; a slot at `xxhash64("slot#<n>")` belongs to the next node clockwise. Slots add one thing to the plain ring: a fixed list of places to look for unfinished work after a crash (`task_hints`). The number of slots can never change without moving that table.
+**Consistent hashing with slots.** A user id is hashed to one of 4,096 slots, and the slot is placed on the ring. Each shard has 128 virtual nodes at `xxhash64("<shard>#<i>")`; a slot at `xxhash64("slot#<n>")` belongs to the next node clockwise. Slots add one thing to the plain ring: a fixed list of places to look for unfinished work after a crash (hints). The number of slots can never change, because it says to which shard a user belongs.
 
 **ZooKeeper paths**
 
@@ -128,7 +128,7 @@ When the ring changes, a master repeats steps 1 to 3 and updates its `master` no
 
 **Losing ZooKeeper.** The session timeout is 10 s. When the client reports "disconnected" (after about 6.7 s of silence, or at once if the socket closes), the server stops accepting work for all its shards. If the same session comes back and the `master` node is still its own, it goes on with the same number. If the session has expired, it drops everything and becomes a candidate again.
 
-**Evening out.** After crashes one server could stay the master of every shard. So a server asks for a shard if all of this is true: it is a candidate for it; the master has at least 2 shards more than it; no master has changed for `CHAT_BALANCE_AFTER` (30 s); Cassandra answers it.
+**Evening out.** After crashes one server could stay the master of every shard. So a server asks for a shard if all of this is true: it is a candidate for it; the master has at least 2 shards more than it; no master has changed for `CHAT_BALANCE_AFTER` (30 s); BookKeeper answers it.
 
 1. The asking server creates `/chat/handover`. There is only one, so only one shard moves at a time. Then it reads all masters again, and gives up if one has changed.
 2. It writes the number of the master that shall stop.
@@ -147,7 +147,7 @@ The users of the shard wait while the old master finishes, normally for less tha
 
 ### 4.1 One log for each user
 
-Everything about a user is in one Cassandra partition, table [`user_log`](contracts/storage.md#11-user_log): waiting messages, ids, the last id of each device in each chat, device cursors and tasks. A conditional batch must stay in one partition, so this is what makes "check the duplicate, save the message, save the task" one step.
+All users of a shard are in one log of BookKeeper, the [range](contracts/storage.md#1-bookkeeper-the-logs-of-chat) of the shard. Its master applies each change to the state of the user: waiting messages, ids, the last id of each device in each chat, device cursors and tasks. One change is saved completely or not at all, so "check the duplicate, save the message, save the task" is one step.
 
 Messages, edits, deletes, reactions, ticks, "read on another device", group changes, missed calls and mutes are all entries in this log. They share one way of delivery, confirmation and deletion.
 
@@ -172,12 +172,12 @@ On the master of **B's** shard:
 |---|---|---|
 | yes, same sender and device | | `DUPLICATE` with the original time |
 | yes, someone else's | | `ID_CONFLICT` |
-| not in cache | yes | Go on. `IF NOT EXISTS` catches a duplicate the cache does not know |
+| not in cache | yes | Go on. The range knows all ids of 60 days and refuses a duplicate that the cache does not know |
 | not in cache | no | Read the `id` row. Found: as above. Not found: `PREV_MISSING` with the last id |
 
 3. For an edit, delete or reaction, it reads the target's `id` row. Edit and delete: the target must exist, be in this chat and be from A (`NOT_ALLOWED` otherwise); 15 minutes and 3 hours are checked against `saved_at_ms`. A reaction only needs a well-formed target id, because the target can be older than the records. If the target's row is hidden, the change is hidden too.
 4. It writes a hint if the user has none, then the batch: static columns, `id`, `last`, `msg`, and tasks: copy to A's log, push to B's phone, and a media link if there is a file. When `hidden`, there is no `msg`, push or media link.
-5. The ack goes back only after the batch was applied by 2 of 3 copies.
+5. The ack goes back only after 2 of 3 bookies have the batch on their disks.
 6. B's connected devices get the entry.
 
 The duplicate check comes before every rule, so a retry of an accepted edit gets its ack even after 15 minutes.
@@ -190,48 +190,44 @@ The entry goes into the sender's own log, for their other devices. The copy task
 
 ### 4.5 Unknown results
 
-A conditional write that times out may or may not have happened, and may still happen later.
+An append without an answer may or may not have been saved.
 
-1. The actor answers the waiting requests with `UNAVAILABLE` and throws its state away.
-2. Before the next request, it loads the user again at `LOCAL_SERIAL`. That read finishes or cancels a half-done Paxos round.
+1. The range stops. All open requests are answered with `UNAVAILABLE`, and the actors throw their states away.
+2. The range is opened again, by this master or by the next one. This closes the ledger: BookKeeper looks for the last entry that a quorum can have, and everything up to there counts. Nothing can be added after it any more.
 3. The app sends the message again. If the first try was saved, the answer is `DUPLICATE`.
 
-A write that is still on its way cannot do damage: its condition names the old `rev`. Either it lands before the reload, or the next batch raises `rev` and it fails. This is why the condition has both `owner_epoch` **and** `rev`.
+So an entry that was still on its way cannot appear later. A batch also names the `rev` it was made for, and the range refuses it if the user has another one.
 
 ### 4.6 How an old master is stopped
 
-The number from ZooKeeper protects nothing by itself, because a paused server does not know that time has passed. The database has to refuse the write:
+The number from ZooKeeper protects nothing by itself, because a paused server does not know that time has passed. The storage has to refuse the write:
 
+- A new master opens the range. First it **fences** the last ledger: the bookies then refuse every entry of the old writer. Then it puts its own number into the manifest in ZooKeeper, only if nobody else has changed it.
 - Before its first write for a user, a master **claims** the user by putting its number into `owner_epoch`.
-- Every batch has `IF owner_epoch = <mine> AND rev = <known>`.
-- A claim only replaces a lower number. If a master finds a higher number, it stops serving that user and checks ZooKeeper.
+- Every batch has `owner_epoch` and `rev`. The range refuses a lower number, or another `rev`.
 
-Paxos puts the claim and the old master's write in one order:
-
-| Old master's write arrives | Result |
+| Entry of the old master | Result |
 |---|---|
-| before the claim | It is saved and valid. The new master loads it, because its claim names the `rev` it read |
-| after the claim | It is refused. No ack is sent, and the app sends the message to the new master |
+| A quorum had it before the fence | It is saved and valid. The new master reads it with the rest of the ledger |
+| It came later | It is refused. No ack is sent, and the app sends the message to the new master |
 
-For a user that the new master has not touched yet, a write by the old master succeeds. That is correct: the message is saved, its ack is true, and the new master finds it with the next claim or the hint sweep.
-
-The condition uses the number the user was claimed with, not the master's newest number. A ring change therefore does not force a claim for every user who stays.
+A plain change (a copy, a tick, a read) needs no number in `owner_epoch`. It is an entry of the same ledger, so the fence refuses it too: if BookKeeper has taken it, the writer was still the master. Only then somebody hears "saved". [How Chat saves](lld/journal.md) says more.
 
 ### 4.7 Deleting
 
-After an ack, the actor computes the lowest cursor of all devices that are not removed, and deletes all `msg` rows up to it with one range delete. Reads always start after a cursor, so they skip the delete markers.
+After an ack, the actor computes the lowest cursor of all devices that are not removed. When the user has been quiet for a short time, one change deletes all entries up to it. The bytes leave the disks later, with their ledger: [storage 1.5](contracts/storage.md#15-checkpoints-and-deletes).
 
-`id` rows live for 60 days from the save: at most 30 days waiting, plus 30 days after deletion. `last` rows, cursors and static columns have no time limit.
+Ids stay for 60 days from the save: at most 30 days waiting, plus 30 days after deletion. `last` rows, cursors and numbers have no time limit.
 
 ---
 
 ## 5. Cache and failover
 
 - **Cache:** the actor's state: static columns, device cursors, waiting messages, tasks, the last 1,000 ids and the `last` rows used recently. Total memory is limited (`CHAT_CACHE_BYTES`); the least recently used idle actors are stopped first.
-- **Order:** Cassandra first, then memory. If applying a change to memory fails, the state is dropped.
+- **Order:** BookKeeper first, then memory. If applying a change to memory fails, the state is dropped.
 - **Slaves** open `ReplicaService.Follow` to the master of each shard they belong to. Each saved batch is sent as a `CacheUpdate` with `from_rev` and `to_rev`. A slave applies it only if its copy is at `from_rev`, and drops its copy otherwise. A slave that cannot keep up (1,000 waiting updates) is disconnected and starts empty.
-- **Takeover:** for the first request of each user, the new master reads the static row and claims the user. If the cached `rev` equals the stored one, the cache is right and nothing else is read. Otherwise it loads from Cassandra.
-- **Finding unfinished work:** the new master reads `task_hints` for its slots (32 at a time) and starts the actors named there. It repeats this sweep every 60 seconds, which also finds work left by an old master that was paused.
+- **Takeover:** for the first request of each user, the new master claims the user and gets his numbers. If the cached `rev` equals the stored one, the cache is right and only what plain changes have saved is read. Otherwise it loads everything from the range, which has the rows in memory or on the local disk.
+- **Finding unfinished work:** the new master reads the hints of its slots (32 at a time) and starts the actors named there. It repeats this sweep every 60 seconds, which also finds work left by an old master that was paused.
 - **Devices:** Connection servers see the new master, or the new ring, and send `Attach` again for the affected devices, spread over 2 seconds.
 
 ---
@@ -240,7 +236,7 @@ After an ack, the actor computes the lowest cursor of all devices that are not r
 
 **User, Group, Media:** an `outbox` table, written in the transaction of the change. One relay goroutine per database holds an advisory lock, sends rows in order and deletes them when Kafka confirms.
 
-**Chat:** `task` rows in the user's log play the same part. The actor sends them in order:
+**Chat:** tasks in the user's log play the same part. The actor sends them in order:
 
 | Task | Sent to | When |
 |---|---|---|
@@ -249,9 +245,9 @@ After an ack, the actor computes the lowest cursor of all devices that are not r
 | Media link | `chat.media-links` | At once |
 | Push | `notify.push` | If no phone is connected: at once. If one is: after 5 seconds without its ack. If the ack comes first, the task is dropped |
 
-Finished tasks are deleted with the next flush (at most 200 ms later), in the same batch as acks. If Kafka is down, tasks stay in Cassandra and are tried again after 200 ms up to 30 s. A user with 1,000 waiting tasks answers `busy` to new messages: nothing is dropped, the phones wait.
+Finished tasks are noted with the next write for the user, at most 30 s later. If Kafka is down, tasks stay in the log and are tried again after 200 ms up to 30 s. A user with 1,000 waiting tasks answers `busy` to new messages: nothing is dropped, the phones wait.
 
-**Hints.** The actor writes `task_hints(slot, user, epoch)` before its first batch with a task, and deletes it when it stops because it is idle and no task is left. When mastership is lost, hints stay. It never deletes a hint with a higher epoch.
+**Hints.** The actor saves a hint (user, epoch) before its first batch with a task, and deletes it when it stops because it is idle and no task is left. When mastership is lost, hints stay. It never deletes a hint with a higher epoch.
 
 **Copy workers** run in every Chat server, master or slave, as consumers of `chat.copies`:
 
@@ -346,8 +342,8 @@ Never use ids as labels. Service documents list the extra metrics.
 | Connection to Chat, `Send` | 1 s, 3 s in total | 3 | Message id |
 | Other gRPC calls | 500 ms, 2 s in total | 3 | Each call in `proto/` can be repeated; exceptions are noted there |
 | Redis | 100 ms (250 ms for a member list) | 2 | Reads, or scripts that check first |
-| Cassandra read | 500 ms | 2 | Read |
-| Cassandra batch | 1 s | **1** | Handled as in [4.5](#45-unknown-results) |
+| Bridge: any other call | 15 s, and not longer than the request | 1; 4 for a text that is not in memory | Reads; changes of the manifest name its version |
+| Bridge: add to a log | 10 s, then the log is closed and opened again | **1** | Handled as in [4.5](#45-unknown-results) |
 | PostgreSQL | 2 s per transaction | 1; 3 for serialisation errors | Transaction |
 | Kafka send | 5 s | by the outbox or task | Event id |
 | File storage | 5 s | 3 | |
@@ -355,8 +351,8 @@ Never use ids as labels. Service documents list the extra metrics.
 
 - **Wait between tries:** 50 ms, doubling, at most 1 s, half of it random. Only `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `RESOURCE_EXHAUSTED` are tried again. Only the direct caller retries, never two layers.
 - **Connecting to Redis** may take 1 s, which is longer than a command waits. The pool goes on without the command and keeps the connection for the next one. So a Redis that is busy with many TLS handshakes does not have to start them again.
-- **Breaker** (`sony/gobreaker`): one per dependency, and one per shard in Connection. It opens after 5 failures in a row, for 5 seconds, then lets one call through.
-- **Separate limits:** each client has its own number of concurrent calls: 256 for gRPC, 64 for Redis, 128 for Cassandra (`CHAT_CASSANDRA_CALLS`), 20 connections for PostgreSQL.
+- **Breaker** (`sony/gobreaker`): one per dependency, and one per shard in Connection. It opens after 5 failures in a row, for 5 seconds, then lets one call through. For a shard in Connection, and for everything that Chat calls (Redis, User, Group, the other Chat servers, Connection), it opens for 0.5 seconds: a message needs the answer and nobody else can give it. A longer stop adds to each slow moment. When a server itself stands still for a moment, all its calls fail at once, which looks like a dependency that is down. `Send` has a breaker and 256 calls of its own there, so that slow calls of another kind do not stop messages.
+- **Separate limits:** each client has its own number of concurrent calls: 256 for gRPC, 64 for Redis, 32 open entries for each shard in BookKeeper (`BK_IN_FLIGHT`), 20 connections for PostgreSQL.
 - **Full queues:** see each service. In short: messages wait on the phone, a slow device is disconnected, typing and presence are dropped.
 - **Shutdown,** at most 25 s after SIGTERM: `/readyz` fails; wait 2 s; stop accepting; Connection closes its sockets with 1001 over 10 s; finish running requests; stop consumers and commit; Chat writes waiting acks, removes its `master` and candidate nodes, so that a slave takes over at once; close clients; flush traces.
 
@@ -380,7 +376,7 @@ Environment variables only, read once in `main` by `shared/config` into a struct
 | `REDIS_TLS`, `REDIS_CA_FILE` | all but Media | `false`, empty: see [Connecting](contracts/redis.md#connecting) |
 | `REDIS_WAIT_REPLICAS` | User, Group | `0` |
 | `POSTGRES_DSN` | User, Group, Media, Notification | its own database and login |
-| `CASSANDRA_HOSTS`, `CASSANDRA_KEYSPACE` | Chat | `cassandra:9042`, `chat` |
+| `BK_BRIDGE`, `BK_NAMESPACE` | Chat | `bridge-<n>:9500`, `chat` |
 | `ZOOKEEPER_SERVERS` | Connection, Chat | `zookeeper:2181` |
 | `USER_ADDR`, `GROUP_ADDR`, `CHAT_ADDR`, `CONNECTION_ADDR`, `PRESENCE_ADDR`, `CALL_ADDR`, `MEDIA_ADDR` | callers | `dns:///<service>:9090` |
 
@@ -396,7 +392,7 @@ Inside the network every service uses 8080 (HTTP), 9090 (gRPC) and 9100 (health,
 |---|---|
 | 18080 | Gateway: the only address the apps need |
 | 19901 | Envoy admin |
-| 15432, 16379, 19042, 19092, 12181 | PostgreSQL, Redis, Cassandra, Kafka, ZooKeeper |
+| 15432, 16379, 19092, 12181 | PostgreSQL, Redis, Kafka, ZooKeeper |
 | 19000, 19001 | File storage API and console |
 | 17880, 17881, 17882/udp | LiveKit |
 | 13478 tcp and udp, 13500-13519/udp | coturn |
@@ -410,7 +406,7 @@ Ports 5432, 6379, 5000, 7000, 8093 and 54321-54323 belong to other programs on t
 | Image | Memory limit |
 |---|---|
 | `envoyproxy/envoy:v1.39.6` | 128 MB |
-| `cassandra:5.0.9` (heap 768 MB) | 2 GB |
+| `chatapp/bookkeeper` (BookKeeper 4.17.3, built here): 4 bookies, 3 bridges | 4 × 768 MB, 3 × 448 MB |
 | `apache/kafka:4.4.0` (KRaft, heap 512 MB) | 1 GB |
 | `postgres:18.7` | 384 MB |
 | `redis:8.12.2` | 192 MB |
@@ -421,7 +417,7 @@ Ports 5432, 6379, 5000, 7000, 8093 and 54321-54323 belong to other programs on t
 | Chat × 3 | 3 × 256 MB |
 | Connection × 2 | 2 × 128 MB |
 | User, Group, Presence, Media, Call, Notification | 6 × 96 MB |
-| **Core total** | **about 6 GB** |
+| **Core total** | **about 8.5 GB** |
 | Profile `observability`: `prom/prometheus:v3.17.0`, `grafana/grafana:13.4.1`, `grafana/loki:3.7.11`, `grafana/tempo:3.1.2`, `otel/opentelemetry-collector-contrib:0.167.0` | about 1.5 GB |
 
 Docker has 12.5 GB, shared with other projects, so observability is a separate profile. Our images are built with `golang:1.27.3-alpine` and run on `gcr.io/distroless/static-debian12:nonroot`.
@@ -450,7 +446,7 @@ services/<name>/            module .../services/<name>
   internal/<name>/          rules and flows, and the small interfaces they need
   internal/grpcapi/         gRPC handlers
   internal/httpapi/         HTTP handlers
-  internal/<store>/         postgres, cassandra, redis: queries only
+  internal/<store>/         postgres, redis, bkstore: storage only
   internal/events/          outbox relay, consumers
   migrations/               0001_init.sql ...
 deploy/                     compose files, envoy.yaml, topic list, dashboards
@@ -477,7 +473,7 @@ protoc -I proto --go_out=proto --go_opt=paths=source_relative \
 | `protoc-gen-go`, `protoc-gen-go-grpc` | v1.36.12, v1.6.2 |
 | `github.com/coder/websocket` | v1.8.17 |
 | `github.com/twmb/franz-go`, `.../pkg/kadm` | v1.22.5, v1.20.1 |
-| `github.com/apache/cassandra-gocql-driver/v2` | v2.2.0 |
+| `github.com/cockroachdb/pebble/v2` | v2.1.7 |
 | `github.com/jackc/pgx/v5`, `github.com/pressly/goose/v3` | v5.14.0, v3.30.2 |
 | `github.com/redis/go-redis/v9` | v9.24.1 |
 | `github.com/go-zookeeper/zk` | v1.0.4 |
@@ -549,9 +545,9 @@ Each row asks: what if the server stops here, or the step runs twice?
 | After | Then |
 |---|---|
 | App saved it | The app sends it again |
-| Hint written, batch not | A hint without a task; the sweep removes it. The app sends again |
+| Hint saved, batch not | A hint without a task; the sweep removes it. The app sends again |
 | Batch applied, ack lost | The app sends again and gets `DUPLICATE` with the same time |
-| Ack sent, not delivered | Online devices: Connection attaches them to the new master. Phone offline: the push task is in Cassandra and the hint leads to it |
+| Ack sent, not delivered | Online devices: Connection attaches them to the new master. Phone offline: the push task is in the log and the hint leads to it |
 | Task sent to Kafka, row not deleted | It is sent twice; the second copy finds the `id` row |
 | Device saved it, ack lost | Entries are sent again after the next `Attach`; the app ignores and confirms them |
 | Ack in memory, not written | The same |
@@ -601,7 +597,7 @@ The high-level design left these open.
 3. **`seq` for delivery, `saved_at_ms` for position.** The high-level design speaks only of the save time.
 4. **All lasting events use one log for each user**, including ticks, group changes and missed calls.
 5. **One goroutine for each active user**, with several requests in one batch.
-6. **Id records live 60 days from the save**, instead of exactly 30 days after deletion. This avoids a second write; the table is at most twice as large as estimated.
+6. **Id records live 60 days from the save**, instead of exactly 30 days after deletion. This avoids a second write; at most twice as many ids are kept as estimated.
 7. **Copies and ticks go through Kafka**, fed by task rows. Kafka therefore holds message text for up to 3 days (7 days for failed copies), so its disks must be encrypted.
 8. **A push is sent 5 seconds after the message** if a connected phone does not confirm it.
 9. **Read updates name one position for each sender.**

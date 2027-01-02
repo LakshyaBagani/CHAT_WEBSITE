@@ -13,27 +13,29 @@ import (
 // does not know it yet. The older names (message, ticks, ack, tasks, progress and
 // "kafka <topic>") say the same with the content of a write.
 const (
-	pointClaim      = "claim"            // a server becomes the owner of a user
-	pointLoad       = "load"             // it reads what the user has
-	pointAppend     = "append"           // a message is accepted
-	pointAnswer     = "answer"           // the sender hears that it is saved
-	pointHint       = "hint"             // a user may have unfinished work
-	pointRefill     = "refill"           // numbers are set aside
-	pointPlain      = "plain write"      // any write without a condition
-	pointConfirm    = "confirm"          // the look at ZooKeeper
-	pointPublish    = "publish"          // a record of any topic goes to Kafka
-	pointPush       = "push"             // entries go to a device
-	pointCursor     = "cursor"           // what a device has confirmed is saved
-	pointFinished   = "finished numbers" // which work is done is saved
-	pointIDs        = "id rows"          // an id counts as known from now on
-	pointDelete     = "delete"           // messages, ticks or finished work are deleted
-	pointCopy       = "copy"             // the copy of a message gets into a log, with the journal
-	pointGroupCopy  = "message into the log of a group"
-	pointGroupLoad  = "load of the log of a group"
-	pointGroupRead  = "a page of the log of a group"
-	pointGroupStart = "where a member begins in a group"
-	pointReport     = "report"     // a worker says who has a copy or a tick, with the journal
-	pointDirect     = "direct try" // a master gives them itself, with the journal
+	pointClaim    = "claim"            // a server becomes the owner of a user
+	pointLoad     = "load"             // it reads what the user has
+	pointAppend   = "append"           // a message is accepted
+	pointAnswer   = "answer"           // the sender hears that it is saved
+	pointHint     = "hint"             // a user may have unfinished work
+	pointRefill   = "refill"           // numbers are set aside
+	pointPlain    = "plain write"      // any write without a condition
+	pointConfirm  = "confirm"          // the look at ZooKeeper
+	pointPublish  = "publish"          // a record of any topic goes to Kafka
+	pointPush     = "push"             // entries go to a device
+	pointCursor   = "cursor"           // what a device has confirmed is saved
+	pointFinished = "finished numbers" // which work is done is saved
+	pointIDs      = "id rows"          // an id counts as known from now on
+	pointDelete   = "delete"           // messages, ticks or finished work are deleted
+	pointCopy     = "copy"             // the copy of a message gets into a log, with the journal
+	pointReport   = "report"           // a worker says who has a copy or a tick, with the journal
+	pointDirect   = "direct try"       // a master gives them itself, with the journal
+
+	// Only with the relay, or with a store that proves who the master is.
+	pointRelayCopy = "relay copy"     // the relay gives a copy to the logs
+	pointRelayTick = "relay tick"     // the relay gives the ticks of a moment to the logs
+	pointGathered  = "gathered ticks" // ticks from several servers get into a log as one entry
+	pointProof     = "proof write"    // an empty write that only shows who the master is
 )
 
 // pointsOf returns the names of a batch.

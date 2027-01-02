@@ -7,7 +7,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 	groupv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/group/v1"
 	notificationv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/notification/v1"
 	userv1 "github.com/LakshyaBagani/CHAT_WEBSITE/proto/user/v1"
+	"github.com/LakshyaBagani/CHAT_WEBSITE/services/chat/internal/metrics"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/shardroute"
 	"github.com/LakshyaBagani/CHAT_WEBSITE/shared/testkit"
 )
@@ -41,32 +44,20 @@ const (
 	read      = chatv1.ReceiptKind_RECEIPT_KIND_READ
 )
 
-func TestChat(t *testing.T)                { testChat(t, installation{}) }
-func TestChatWithPlainWrites(t *testing.T) { testChat(t, installation{settings: plainWrites}) }
+// TestChat has one Kafka broker, and the rows of all users are in memory.
+func TestChat(t *testing.T) { testChat(t, installation{}) }
 
-// TestChatOnThreeNodes is what production has: three copies of everything, of
-// which one can be missing.
-func TestChatOnThreeNodes(t *testing.T) {
-	testChat(t, installation{settings: plainWrites, copies: 3})
-}
-
-// With the journal there is one conditional write for each message, and none for
-// its copies, ticks and reads.
-func TestChatWithJournal(t *testing.T) { testChat(t, installation{settings: withJournal}) }
-
-func TestJournalOnThreeNodes(t *testing.T) {
-	testChat(t, installation{settings: withJournal, copies: 3})
-}
-
-// Groups have logs of their own, and their members have no copies.
-func TestChatWithGroupLogs(t *testing.T) { testChat(t, installation{settings: withGroupLogs}) }
-
-func TestGroupLogsOnThreeNodes(t *testing.T) {
-	testChat(t, installation{settings: withGroupLogs, copies: 3})
-}
+// TestChatAsInProduction has three copies of everything, of which one can be missing,
+// and the rows are on the disks of the servers.
+func TestChatAsInProduction(t *testing.T) { testChat(t, installation{copies: 3, index: true}) }
 
 func testChat(t *testing.T, in installation) {
+	in.settings = slices.Concat(in.settings, strings.Fields(os.Getenv("CHAT_TEST_SETTINGS")))
 	c := startCluster(t, in)
+	// A new master does not know all connections yet, so Chat closes that of a removed device
+	// only without a move at the same time. Connection closes it in any case, and has tests
+	// for that; its stand-in here does not.
+	c.waitUntilEven(t)
 	// These disturb nobody.
 	t.Run("calm", func(t *testing.T) {
 		t.Run("direct messages", func(t *testing.T) { t.Parallel(); testDirect(t, c) })
@@ -85,31 +76,38 @@ func testChat(t *testing.T, in installation) {
 	})
 	// These do, so they run one after the other.
 	t.Run("ticks of each device", func(t *testing.T) { testTicksOfEachDevice(t, c) })
-	if c.journal() {
-		t.Run("one conditional write for a message", func(t *testing.T) { testConditionalWrites(t, c) })
-	}
 	t.Run("large groups", func(t *testing.T) { testLargeGroups(t, c) })
-	t.Run("cassandra down", func(t *testing.T) { testCassandraDown(t, c) })
+	t.Run("bookkeeper down", func(t *testing.T) { testBookKeeperDown(t, c) })
 	t.Run("kafka down", func(t *testing.T) { testKafkaDown(t, c) })
 	t.Run("redis emptied", func(t *testing.T) { testRedisEmptied(t, c) })
-	if c.copies > 1 {
-		t.Run("one node away", func(t *testing.T) { testNodeAway(t, c) })
-	}
+	t.Run("one bookie away", func(t *testing.T) { testBookieAway(t, c) })
+	t.Run("killed bookies and bridges", func(t *testing.T) { testKilledBookKeeper(t, c) })
 	t.Run("paused master", func(t *testing.T) { testPausedMaster(t, c) })
 	t.Run("killed masters", func(t *testing.T) { testKilledMasters(t, c) })
+	t.Run("lost connection servers", func(t *testing.T) { testLostConnectionServers(t, c) })
 	t.Run("clean stop", func(t *testing.T) { testCleanStop(t, c) })
-	t.Run("handover", func(t *testing.T) { testHandover(t, c) })
-	t.Run("new shard", func(t *testing.T) { testNewShard(t, c) })
-	if c.journal() {
-		t.Run("a minute without Kafka", func(t *testing.T) { testMinuteWithoutKafka(t, c) })
-		t.Run("ZooKeeper away", func(t *testing.T) { testZooKeeperAway(t, c) })
-		t.Run("one server killed again and again", func(t *testing.T) { testKilledServer(t, c) })
-		t.Run("nothing is left", func(t *testing.T) { testNothingIsLeft(t, c) })
-	}
+	t.Run("handover", func(t *testing.T) { testHandover(t, c, 0) })
+	// The race detector makes the servers many times slower, so the time counts without it.
+	t.Run("handover in time", func(t *testing.T) {
+		c.asDeployed(func() { testHandover(t, c, 2*time.Second) })
+	})
+	t.Run("killed receivers", func(t *testing.T) { testKilledReceivers(t, c) })
+	t.Run("a minute without Kafka", func(t *testing.T) { testMinuteWithoutKafka(t, c) })
+	t.Run("ZooKeeper away", func(t *testing.T) { testZooKeeperAway(t, c) })
+	t.Run("no copy without a write", func(t *testing.T) { testNoCopyWithoutWrite(t, c) })
+	t.Run("replaced while paused", func(t *testing.T) { testReplacedWhilePaused(t, c) })
+	t.Run("one server killed again and again", func(t *testing.T) { testKilledServer(t, c) })
+	t.Run("nothing is left", func(t *testing.T) { testNothingIsLeft(t, c) })
+	t.Run("the list of shards stays", func(t *testing.T) { testShardsStay(t, c) }) // the last one: it ends the servers
 
 	all := c.logs()
 	if strings.Contains(all, secret) {
 		t.Error("the logs have the text of messages")
+	}
+	for _, done := range []string{"bookkeeper: a checkpoint is saved", "bookkeeper: ledgers are deleted"} {
+		if !strings.Contains(all, done) {
+			t.Errorf("never logged: %q; the failures must also meet this work", done)
+		}
 	}
 	if i := strings.Index(all, "DATA RACE"); i >= 0 {
 		t.Errorf("a data race in a server:\n%s", all[i:min(len(all), i+4000)])
@@ -173,7 +171,7 @@ func testDirect(t *testing.T, c *cluster) {
 	eventually(t, "the messages", func() bool { return slices.Equal(bob.messagesFrom(alice, alice.user), want) })
 	eventually(t, "the copies on the website", func() bool { return slices.Equal(aliceWeb.messagesFrom(alice, bob.user), want) })
 	eventually(t, "the second tick", func() bool { return alice.ticked(bob.user, bob.user, delivered) == three })
-	testkit.Eventually(t, c.cleanUp(), "the messages to be deleted", func() bool {
+	testkit.Eventually(t, cleanUp, "the messages to be deleted", func() bool {
 		return c.rows(bob.user, "msg") == 0 && c.rows(alice.user, "msg") == 0 && c.left(bob.user).waiting() == 0
 	})
 	if n := c.rows(bob.user, "id"); n != 3 {
@@ -230,7 +228,7 @@ func testOffline(t *testing.T, c *cluster) {
 	}
 	bob.connect()
 	eventually(t, "the phone", func() bool { return slices.Equal(bob.messagesFrom(alice, alice.user), want) })
-	testkit.Eventually(t, c.cleanUp(), "the messages to be deleted", func() bool { return c.rows(bob.user, "msg") == 0 })
+	testkit.Eventually(t, cleanUp, "the messages to be deleted", func() bool { return c.rows(bob.user, "msg") == 0 })
 
 	// Away, and back again.
 	bob.disconnect()
@@ -458,7 +456,7 @@ func testLateAttach(t *testing.T, c *cluster) {
 	for range 5 {
 		old := uuid.NewString()
 		_, err := call(c, bob.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.AttachResponse, error) {
-			return chat.Attach(ctx, &chatv1.AttachRequest{UserId: bob.user, DeviceId: bob.id, Route: &chatv1.Route{Server: c.devices.addr, ConnId: old}})
+			return chat.Attach(ctx, &chatv1.AttachRequest{UserId: bob.user, DeviceId: bob.id, Route: &chatv1.Route{Server: c.devices.of(bob.user), ConnId: old}})
 		})
 		check(t, err)
 		_, err = call(c, bob.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.DetachResponse, error) {
@@ -491,7 +489,7 @@ func testRemovedDevice(t *testing.T, c *cluster) {
 	eventually(t, "the connection to be closed", bobWeb.closed.Load)
 	next := alice.mustSend(direct(bob), text())
 	eventually(t, "the next message", func() bool { return has(bob, next) })
-	testkit.Eventually(t, c.cleanUp(), "nothing to wait for the removed device", func() bool { return c.rows(bob.user, "msg") == 0 })
+	testkit.Eventually(t, cleanUp, "nothing to wait for the removed device", func() bool { return c.rows(bob.user, "msg") == 0 })
 	if has(bobWeb, next) {
 		t.Error("a removed device got a message")
 	}
@@ -551,10 +549,9 @@ func testKafkaDown(t *testing.T, c *cluster) {
 	alice, bob, carol := c.user(t), c.user(t), c.user(t)
 	carol.disconnect()
 	chat := c.team(t, alice, bob)
-	brokers := strings.Split(c.brokers, ",")
 	all := func(action string) {
-		for _, addr := range brokers {
-			container(t, action, addr)
+		for _, broker := range c.kafkas {
+			container(t, action, broker)
 		}
 	}
 	all("pause")
@@ -572,12 +569,8 @@ func testKafkaDown(t *testing.T, c *cluster) {
 		group = append(group, alice.mustSend(chat, text()))
 	}
 	time.Sleep(12 * time.Second) // longer than the producer waits
-	if c.journal() {
-		eventually(t, "the group's messages without Kafka", func() bool { return slices.Equal(bob.messagesFrom(alice, chat.Id), group) })
-		if c.left(carol.user).tasks == 0 { // only Kafka can take the push
-			t.Error("Kafka is not down")
-		}
-	} else if len(bob.messagesFrom(alice, chat.Id)) != 0 || c.rows(alice.user, "task") == 0 {
+	eventually(t, "the group's messages without Kafka", func() bool { return slices.Equal(bob.messagesFrom(alice, chat.Id), group) })
+	if c.left(carol.user).tasks == 0 { // only Kafka can take the push
 		t.Error("Kafka is not down")
 	}
 	all("unpause")
@@ -650,9 +643,7 @@ func startTraffic(t *testing.T, c *cluster, people, groups, oneOf int) *load {
 		l.members[chat.Id] = some
 	}
 	for i, d := range l.people {
-		if c.journal() {
-			l.wg.Go(func() { l.read(d) })
-		}
+		l.wg.Go(func() { l.read(d) })
 		for range 2 {
 			l.wg.Go(func() {
 				for {
@@ -685,8 +676,9 @@ func (l *load) finish(t *testing.T) {
 	t.Helper()
 	close(l.stop)
 	l.wg.Wait()
+	stopped := time.Now()
 	all := append(slices.Clone(l.people), l.webs...)
-	copies, wrong, again := 0, 0, 0
+	copies, wrong, early := 0, 0, 0
 	for _, from := range l.people {
 		for id, chain := range from.chains {
 			var to []*device
@@ -724,6 +716,11 @@ func (l *load) finish(t *testing.T) {
 							}
 						}
 						t.Errorf("a device has %d messages of a chat, want %d; %d are missing (%v)", len(got), len(chain.ids), missing, chain.chat.Kind)
+						places := make([]int, len(got))
+						for i, id := range got {
+							places[i] = slices.Index(chain.ids, id)
+						}
+						t.Logf("chat %s, sender %s, device of %s: got the messages in the order %v; ids %v", id, from.user, d.user, places, chain.ids)
 					}
 				}
 			}
@@ -734,19 +731,22 @@ func (l *load) finish(t *testing.T) {
 			t.Error(err)
 		}
 		d.mu.Lock()
-		again += d.again
+		early += d.early
 		d.mu.Unlock()
 	}
+	t.Logf("all copies were there %v after the last message", time.Since(stopped).Round(100*time.Millisecond))
 	l.checkTicks(t)
-	if l.c.journal() {
-		l.checkReads(t)
+	l.checkReads(t)
+	if early > 0 {
+		t.Errorf("%d ticks came for messages that had not arrived", early)
 	}
 	late := 0
 	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(time.Second) {
 		var waiting []string
 		late = 0
+		leftOf := l.c.leftNow()
 		for _, d := range l.people {
-			now := l.c.left(d.user)
+			now := leftOf(d.user)
 			late += now.late
 			if now.waiting() > 0 {
 				waiting = append(waiting, fmt.Sprintf("%s has %+v", d.user, now))
@@ -760,10 +760,7 @@ func (l *load) finish(t *testing.T) {
 			break
 		}
 	}
-	if late > 0 && !l.c.journal() && !strings.Contains(strings.Join(l.c.env, " "), "CHAT_SPLIT_RECEIPTS=true") {
-		t.Errorf("%d ticks are left that every device has", late)
-	}
-	t.Logf("%d messages were confirmed, %d copies arrived, %d of groups came once more, %d chats were wrong, %d confirmed ticks wait for a later delete", l.sends.Load(), copies, again, wrong, late)
+	t.Logf("%d messages were confirmed, %d copies arrived, %d chats were wrong, %d confirmed ticks wait for a later delete", l.sends.Load(), copies, wrong, late)
 }
 
 // checkTicks wants that each device of a sender knows that everybody has its last
@@ -812,50 +809,20 @@ func (l *load) checkTicks(t *testing.T) {
 	}
 }
 
-// testCassandraDown stops all of Cassandra while people write. Nobody gets a
-// single tick then, and nothing that was confirmed may be lost.
-func testCassandraDown(t *testing.T, c *cluster) {
-	l := startLoad(t, c, 12, 2)
-	time.Sleep(2 * time.Second)
-	nodes := []string{c.cassandraAddr}
-	if c.copies > 0 {
-		nodes = nil
-		for _, n := range c.cassandra {
-			nodes = append(nodes, n.Addr)
-		}
-	}
-	for _, addr := range nodes {
-		container(t, "pause", addr)
-	}
-	time.Sleep(3 * time.Second) // what was on its way is over
-	before := l.sends.Load()
-	time.Sleep(12 * time.Second)
-	during := l.sends.Load() - before
-	for _, addr := range nodes {
-		container(t, "unpause", addr)
-	}
-	c.connectCassandra()
-	if during > 0 {
-		t.Errorf("%d messages were confirmed without a database", during)
-	}
-	time.Sleep(3 * time.Second)
-	l.finish(t)
-}
-
 // testTicksOfEachDevice sends to somebody with two devices while different
 // devices of the sender are online. A device that comes back gets what it missed.
 func testTicksOfEachDevice(t *testing.T, c *cluster) {
 	for _, tt := range []struct {
-		name             string
-		phone, web       bool // online while the ticks come
-		receiverHasWeb   bool
-		kafkaRepeatsThem bool
+		name           string
+		phone, web     bool // online while the ticks come
+		receiverHasWeb bool
+		comeTwice      bool
 	}{
 		{name: "phone online, website offline", phone: true},
 		{name: "website online, phone offline", web: true},
 		{name: "both offline"},
 		{name: "both online", phone: true, web: true},
-		{name: "receiver has two devices, records come twice", phone: true, receiverHasWeb: true, kafkaRepeatsThem: true},
+		{name: "receiver has two devices, records come twice", phone: true, receiverHasWeb: true, comeTwice: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -898,9 +865,18 @@ func testTicksOfEachDevice(t *testing.T, c *cluster) {
 					eventually(t, "the ticks", func() bool { return d.ticked(bob.user, bob.user, kind) == last })
 				}
 			}
-			if tt.kafkaRepeatsThem {
-				c.repeat(t, alice.user, bob.user)
+			if tt.comeTwice {
+				if c.on("CHAT_RELAY") { // then nothing of this is in Kafka
+					c.giveAgain(t, site, bob)
+				} else {
+					c.repeat(t, alice.user, bob.user)
+				}
 				time.Sleep(3 * time.Second)
+				for d, want := range map[*device]string{site: direct(bob).Id, bob: direct(alice).Id} {
+					if got := len(d.messagesFrom(alice, want)); got != 5 {
+						t.Errorf("a device has %d messages, want 5", got)
+					}
+				}
 			}
 			for _, d := range []*device{alice, site, bob} {
 				if err := d.healthy(); err != nil {
@@ -913,6 +889,54 @@ func testTicksOfEachDevice(t *testing.T, c *cluster) {
 				}
 			}
 		})
+	}
+}
+
+// giveAgain gives the logs of these devices all their entries once more, in the same
+// call with which servers bring copies and ticks to each other. Each entry comes three
+// times at once, and the oldest come last.
+func (c *cluster) giveAgain(t *testing.T, all ...*device) {
+	var calls sync.WaitGroup
+	var copies, ticks atomic.Int64
+	for _, d := range all {
+		d.mu.Lock()
+		log := slices.Clone(d.log)
+		d.mu.Unlock()
+		before := "" // the message before this one
+		var items []*chatv1.AppendItem
+		for _, e := range log {
+			entry := proto.CloneOf(e)
+			entry.Seq = 0
+			item := &chatv1.AppendItem{UserId: d.user, Entry: entry}
+			switch {
+			case e.GetMessage() != nil:
+				item.AfterMessageId, before = before, e.EntryId
+				copies.Add(1)
+			case e.GetReceipts() != nil:
+				ticks.Add(1)
+			default:
+				continue
+			}
+			items = append(items, item)
+		}
+		for _, item := range slices.Backward(items) {
+			for range 3 {
+				calls.Go(func() {
+					resp, err := call(c, d.user, func(chat chatv1.ChatServiceClient, ctx context.Context) (*chatv1.AppendResponse, error) {
+						return chat.Append(ctx, &chatv1.AppendRequest{Items: []*chatv1.AppendItem{item}})
+					})
+					if err != nil || len(resp.Results) != 1 || resp.Results[0] != chatv1.AppendResult_APPEND_RESULT_DONE {
+						t.Errorf("an entry that the log has already: %v, %v", resp, err)
+					}
+				})
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	calls.Wait()
+	t.Logf("%d messages and %d entries with ticks were given three times more", copies.Load(), ticks.Load())
+	if copies.Load() == 0 || ticks.Load() == 0 {
+		t.Error("there was nothing to give again; the test has shown nothing")
 	}
 }
 
@@ -1012,27 +1036,6 @@ func testLargeGroups(t *testing.T, c *cluster) {
 	}
 }
 
-// testNodeAway stops one Cassandra node and one Kafka broker while people write.
-// Two copies are left, and nobody may notice.
-func testNodeAway(t *testing.T, c *cluster) {
-	l := startLoad(t, c, 12, 2)
-	for i := 1; i < c.copies; i++ { // not the first Cassandra node: the servers talk to that one
-		time.Sleep(2 * time.Second)
-		container(t, "pause", c.cassandra[i].Addr)
-		container(t, "pause", c.kafkas[i].Addr)
-		before := l.sends.Load()
-		time.Sleep(15 * time.Second)
-		during := l.sends.Load() - before
-		container(t, "unpause", c.kafkas[i].Addr)
-		container(t, "unpause", c.cassandra[i].Addr)
-		t.Logf("node %d away: %d messages were confirmed in 15 s", i+1, during)
-		if during == 0 {
-			t.Error("nobody could write")
-		}
-	}
-	l.finish(t)
-}
-
 func testRedisEmptied(t *testing.T, c *cluster) {
 	l := startLoad(t, c, 9, 3)
 	alice, bob, eve := c.user(t), c.user(t), c.user(t)
@@ -1052,19 +1055,19 @@ func testRedisEmptied(t *testing.T, c *cluster) {
 	l.finish(t)
 }
 
-// refused counts what a server wanted to do for users that have a newer master:
-// Cassandra refused it, or, for a plain write, ZooKeeper did not confirm it.
-func (c *cluster) refused(s *server) float64 {
-	return c.metric(s, "chat_batch_result_total", `result="conflict"`) + c.metric(s, "chat_fenced_total", "") +
-		c.metric(s, "chat_plain_write_total", `result="not_confirmed"`)
-}
+// refused counts what a server wanted to do for users that have a newer master: the
+// old master's log is closed for it, and that ends its work on the shard.
+func (c *cluster) refused(s *server) float64 { return c.metric(s, "chat_bk_failures_total", "") }
 
 // testPausedMaster stops a master with SIGSTOP in the middle of its work, waits
 // until another one has taken over, and lets it go on.
 func testPausedMaster(t *testing.T, c *cluster) {
 	l := startLoad(t, c, 24, 4)
 	refused := 0.0
-	const atLeast, atMost = 4, 12
+	atLeast, atMost := 4, 12
+	if n, err := strconv.Atoi(os.Getenv("CHAT_TEST_PAUSES")); err == nil {
+		atLeast, atMost = n, max(n, atMost) // a copy can go to the retry topic only after a minute
+	}
 	round := 0
 	for ; round < atLeast || refused == 0 && round < atMost; round++ {
 		time.Sleep(time.Second + rand.N(time.Second))
@@ -1096,6 +1099,7 @@ func testPausedMaster(t *testing.T, c *cluster) {
 func testKilledMasters(t *testing.T, c *cluster) {
 	const kills = 20
 	l := startLoad(t, c, 24, 4)
+	defer c.watchCalls(t, l)()
 	before := time.Now()
 	for i := range kills {
 		time.Sleep(rand.N(1500 * time.Millisecond))
@@ -1115,6 +1119,46 @@ func testKilledMasters(t *testing.T, c *cluster) {
 	time.Sleep(2 * time.Second)
 	t.Logf("%d kills in %v", kills, time.Since(before).Round(time.Second))
 	l.finish(t)
+}
+
+// testKilledReceivers kills servers at a moment when they have taken copies or ticks of
+// other servers and have not saved them yet. Each giver still has its task, so the next
+// master must get all of them, once.
+func testKilledReceivers(t *testing.T, c *cluster) {
+	const kills = 20
+	l := startTraffic(t, c, 24, 6, 1)
+	held := map[string]float64{}
+	for i := range kills {
+		time.Sleep(time.Second + rand.N(time.Second))
+		c.waitForMasters()
+		kind := []string{metrics.EntryTicks, metrics.EntryOther}[i%2]
+		victim, n := c.receiver(kind)
+		if victim == nil {
+			t.Errorf("for 20 s no server had taken %s that it had not saved", kind)
+			continue
+		}
+		victim.signal(syscall.SIGKILL)
+		_ = victim.wait() // "killed"
+		held[kind] += n
+		time.Sleep(rand.N(2 * time.Second))
+		c.start(victim)
+	}
+	c.waitForMasters()
+	l.finish(t)
+	t.Logf("%d kills; a moment before, the servers had taken and not saved: %v", kills, held)
+}
+
+// receiver looks for a server that has entries of this kind from other servers and has
+// not answered yet.
+func (c *cluster) receiver(kind string) (*server, float64) {
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); {
+		for _, s := range c.servers {
+			if n := c.metric(s, "chat_entries_taken", `kind="`+kind+`"`); n > 0 {
+				return s, n
+			}
+		}
+	}
+	return nil, 0
 }
 
 // testCleanStop stops each server as Docker does.
@@ -1138,15 +1182,17 @@ func testCleanStop(t *testing.T, c *cluster) {
 
 // testHandover lets one server become the master of both shards. When the others
 // are back, one of them must take a shard, and its users hardly notice.
-func testHandover(t *testing.T, c *cluster) {
+// testHandover moves shards on purpose while people write. Then a message may need the
+// time of limit; 0: the time is only logged.
+func testHandover(t *testing.T, c *cluster, limit time.Duration) {
 	l := startLoad(t, c, 24, 4)
-	senders := map[shardroute.ShardID]*device{} // one in each shard
-	for len(senders) < 2 {
+	// The shard of the receiver saves a direct message. So each shard has its own receiver.
+	receivers := map[shardroute.ShardID]*device{}
+	for len(receivers) < 2 {
 		d := c.user(t)
 		master, _ := c.watcher.Table().MasterOf(uuid.MustParse(d.user))
-		senders[master.Shard] = d
+		receivers[master.Shard] = d
 	}
-	receiver := c.user(t)
 	servers := func() int {
 		a, _ := c.watcher.Table().Master("s0")
 		b, _ := c.watcher.Table().Master("s1")
@@ -1184,7 +1230,8 @@ func testHandover(t *testing.T, c *cluster) {
 		stop := make(chan struct{})
 		var longest sync.Map // time that one message needed, by shard
 		var sending sync.WaitGroup
-		for shard, from := range senders {
+		for shard, to := range receivers {
+			from := c.user(t)
 			sending.Go(func() {
 				most := time.Duration(0)
 				for {
@@ -1195,7 +1242,7 @@ func testHandover(t *testing.T, c *cluster) {
 					case <-time.After(20 * time.Millisecond):
 					}
 					start := time.Now()
-					if _, result := from.send(direct(receiver), text()); result != saved {
+					if _, result := from.send(direct(to), text()); result != saved {
 						t.Errorf("result %v", result)
 					}
 					most = max(most, time.Since(start))
@@ -1210,31 +1257,27 @@ func testHandover(t *testing.T, c *cluster) {
 		close(stop)
 		sending.Wait()
 
-		for shard := range senders {
+		for shard := range receivers {
 			old, _ := before.Master(shard)
 			now, _ := c.watcher.Table().Master(shard)
 			value, _ := longest.Load(shard)
 			most := value.(time.Duration)
 			t.Logf("shard %s moved: %v; its slowest message needed %v", shard, now.Addr != old.Addr, most.Round(time.Millisecond))
-			if now.Addr != old.Addr && (now.Epoch <= old.Epoch || most > 2*time.Second) {
-				t.Errorf("epoch %d -> %d; a handover must be much quicker than the end of a session", old.Epoch, now.Epoch)
+			if now.Addr == old.Addr {
+				continue
+			}
+			if now.Epoch <= old.Epoch {
+				t.Errorf("shard %s: epoch %d -> %d, want a higher one", shard, old.Epoch, now.Epoch)
+			}
+			if limit > 0 && most > limit {
+				t.Errorf("shard %s: a message needed %v, want at most %v: a handover must be much quicker than the end of a session", shard, most, limit)
 			}
 		}
 	}
 	l.finish(t)
-	if err := receiver.healthy(); err != nil {
-		t.Error(err)
+	for _, d := range receivers {
+		if err := d.healthy(); err != nil {
+			t.Error(err)
+		}
 	}
-}
-
-// testNewShard adds a shard while people write. The candidates for it are not
-// there, so its users wait; then it is removed again.
-func testNewShard(t *testing.T, c *cluster) {
-	l := startLoad(t, c, 12, 2)
-	time.Sleep(time.Second)
-	c.run("ring", "add", "s2")
-	time.Sleep(3 * time.Second)
-	c.run("ring", "remove", "s2")
-	time.Sleep(time.Second)
-	l.finish(t)
 }

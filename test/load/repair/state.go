@@ -27,7 +27,7 @@ const (
 )
 
 // orderLimits are how long the end of an order may be unknown: a minute for the
-// way, and what the command needs. Cassandra and Kafka get two minutes to end.
+// way, and what the command needs. A bookie and Kafka get two minutes to end.
 var orderLimits = map[Document]time.Duration{Diagnose: 3 * time.Minute, Restart: 5 * time.Minute}
 
 // State is all that it knows. It is plain data, kept in the journal of the run.

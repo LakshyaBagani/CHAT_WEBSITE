@@ -1,0 +1,3 @@
+TestMasterProcess	a helper process: TestPausedMaster starts it and is the real test
+TestGroup/a_standby_must_have_the_list	needs containers that reach each other through the host, which Docker on Linux does not do here
+TestOtherProgramsPlayThem	needs ffprobe and ffmpeg

@@ -33,17 +33,21 @@ shift
 cd /var/lib/load
 as_load() { runuser --user load -- /usr/local/bin/load "$@"; }
 
+# Nobody has tried this fleet on AWS before: first-look.sh must have been content.
+if ! grep -qsx PASS first/verdict; then
+  echo "first-look.sh has not passed here, so the plan does not start." >&2
+  exit 1
+fi
+
 # The load ends an hour before the machines are deleted, whatever the plan says.
 expires=$(jq -r '.expires_at // empty' /opt/load-test/fleet.json 2>/dev/null) || expires=
-if [ -z "$expires" ] && [ "$(jq -r '.profile // empty' run.json 2>/dev/null)" = axes250 ]; then
+if [ -z "$expires" ]; then
   echo "/opt/load-test/fleet.json does not say when the machines are deleted, so nobody could say when the load must end." >&2
   exit 1
 fi
 # The load tool keeps an hour for all after the load. If more is reserved, it gets
 # an earlier time.
-if [ -n "$expires" ] && [ -f budget.json ]; then
-  expires=$(jq -r --arg at "$expires" '($at | fromdate) + 3600 - .approval.guaranteed_cleanup_reserve_seconds | todate' budget.json)
-fi
+expires=$(jq -er --arg at "$expires" '($at | fromdate) + 3600 - .approval.guaranteed_cleanup_reserve_seconds | todate' budget.json)
 
 # There may have been a test before this one, which export.sh has saved. An empty
 # export.json makes down.sh refuse again until this test is saved too, and the
@@ -52,7 +56,7 @@ fi
 : >export.start # its time: a run that is newer belongs to this test
 aws s3 cp --only-show-errors export.json "${UPLOAD_TO:?}/export.json"
 systemctl start load-upload.timer load-monitor
-run() { as_load run -config run.json ${expires:+-expires "$expires"} "$@"; }
+run() { as_load run -config run.json -expires "$expires" "$@"; }
 # crashed <exit code>: 1 is how it ends in order, also when the run was not good.
 # A panic is 2, and a signal 128 and more. A run with a result is over.
 crashed() {
