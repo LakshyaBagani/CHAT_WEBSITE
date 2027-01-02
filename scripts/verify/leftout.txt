@@ -1,3 +1,11 @@
 TestMasterProcess	a helper process: TestPausedMaster starts it and is the real test
 TestGroup/a_standby_must_have_the_list	needs containers that reach each other through the host, which Docker on Linux does not do here
 TestOtherProgramsPlayThem	needs ffprobe and ffmpeg
+TestTheOlderProfilesAreAsBefore/small/seed=3,break=true,skew=false	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/pilot/seed=4,break=true,skew=false	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/core/seed=5,break=true,skew=false	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/climb/seed=6,break=true,skew=true	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/break250/seed=0,break=false,skew=false	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/break250/seed=1,break=false,skew=false	can only be compared on arm64, where its fingerprint was made
+TestTheOlderProfilesAreAsBefore/break250/seed=7,break=false,skew=false	can only be compared on arm64, where its fingerprint was made
+TestOldProfilesStayAsTheyWere/break250	can only be compared on arm64, where its fingerprint was made

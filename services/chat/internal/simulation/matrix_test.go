@@ -48,6 +48,39 @@ var matrix = slices.Concat([]scenario{
 			s.t.Errorf("%d copies were passed on, and %d notifications went to Kafka", n[s.wayOf(copies)], n["kafka notify.push"])
 		}
 	}},
+	{name: "M08 a shard comes back to a server, with work of the one between, and nobody connects", way: slowWay, play: func(s *scene) {
+		s.disconnect(s.ravi.phone)
+		first := s.masterOf(s.ravi) // a direct message is saved for the one who gets it
+		id := s.shardIDOf(first)
+		s.set(func() { first.over = true })
+		first.end(id)
+		for _, other := range s.servers {
+			if other != first.at {
+				s.takeOverBy(id, other)
+				break
+			}
+		}
+		time.Sleep(3 * time.Second) // all servers have heard of it: the phone sends only once
+		before, back := s.counted(), make(chan struct{})
+		s.at("after "+pointAppend, func(m *master) {
+			if at := s.shardIDOf(m); at != id {
+				s.t.Errorf("the message is saved in %s, and not in %s", at, id)
+			}
+			s.set(func() { m.dead = true })
+			s.calls.Go(m.registry.Close)
+			s.calls.Go(func() { time.Sleep(5 * time.Second); s.takeOverBy(id, first.at); close(back) })
+		})
+		s.sendOnce(s.asha.phone, s.ravi)
+		s.close(s.asha.phone)
+		select {
+		case <-back:
+		case <-time.After(time.Minute): // at says that nobody got to the point
+		}
+		time.Sleep(10 * time.Second) // the first sweep finds it, and not one that comes a minute later
+		if n := s.counted(); n[s.wayOf(copies)] == before[s.wayOf(copies)] || n["kafka notify.push"] == before["kafka notify.push"] {
+			s.t.Error("nobody has taken up the work")
+		}
+	}},
 	{name: "R02 a phone is closed after it has saved, before it confirms", play: func(s *scene) {
 		s.at("after "+pointPush, func(*master) { s.close(s.ravi.phone) })
 		m := s.write(1)[0]

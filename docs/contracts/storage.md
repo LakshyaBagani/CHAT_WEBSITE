@@ -62,12 +62,15 @@ A message goes 30 days after it was accepted, even if its row was written again 
 |---|---|
 | Two masters | The epoch from ZooKeeper (`/chat/epoch`). A call with an older one than the range has seen is refused |
 | An old master that wakes up | Who opens a range **fences** its last ledger: BookKeeper then refuses every later entry of the old writer, also one that is on its way. Then it changes the manifest, only if nobody else has |
+| A master that comes back | Its server can still have the state from its last time, and nobody has told it that there was another one: BookKeeper tells only a writer. So a call names the epoch, and for a higher one the server looks at the manifest first. The same generation: nobody else was there, and it goes on. Another one: it reads everything again. No answer: an error |
 | An answer that never came | The writer stops, and the range is opened again. The next reader finds the last entry with a quorum: then it counts for everybody, or for nobody. The message id decides if it comes again |
 | A batch that was made from old facts | `write` is refused if epoch or `rev` are not what the state has |
 
 ### 1.5 Checkpoints and deletes
 
-A **checkpoint** is a ledger with the whole state at one change, and a last entry with the totals. The manifest names it only after it was closed and the last entry is saved. A new master reads the checkpoint and then the ledgers after it. This may take minutes: it ends, and begins again, only after a minute without a new entry.
+A **checkpoint** is a ledger with the whole state at one change, and a last entry with the totals. The manifest names it only after it was closed and the last entry is saved. A new master reads the checkpoint and then the ledgers after it. This may take minutes: it ends, and begins again, only after a minute without a new entry. Every 10 seconds the log of the server has a line, `bookkeeper: a range is being opened`, with what was read, what was found and the speed.
+
+A server that has lost a shard drops its state about 10 seconds later, when it looks at the manifest. Until then it can still answer reads from it.
 
 - A ledger ends after 256 MB or 1 hour. A checkpoint is made after 256 MB or 6 hours.
 - On AWS the next checkpoint is made when the log is as long as the last one (`BK_CHECKPOINT_RATIO` 1), and it is written 1.25 times as fast as the log grows (`BK_COPY_FOLLOW`), at most at 4 MB a second. So it is ready after about 80% of that time, and the disks have an even load instead of bursts when several shards write one together. The price: a new master reads a longer log.

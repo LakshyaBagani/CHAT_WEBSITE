@@ -25,11 +25,15 @@ type upkeep struct {
 	checkpoint int64              // bytes of the last checkpoint
 	cleaned    bool               // ledgers that nobody knows any more are deleted
 	pauseTo    time.Time          // after a failure
+	looked     time.Time          // when the manifest was found unchanged
 	asked      chan chan error    // somebody wants a checkpoint now
 }
 
+// lookForOwner is how often a term looks whether somebody else has taken over.
+const lookForOwner = 10 * time.Second
+
 func (k *upkeep) start(m *bkpb.Manifest, version int32, now time.Time) {
-	*k = upkeep{manifest: m, version: version, size: map[LedgerID]int64{}, empty: map[LedgerID]bool{}, last: now, asked: make(chan chan error)}
+	*k = upkeep{manifest: m, version: version, size: map[LedgerID]int64{}, empty: map[LedgerID]bool{}, last: now, looked: now, asked: make(chan chan error)}
 }
 
 // install saves a new manifest. Whoever has taken over meanwhile has changed it,
@@ -115,6 +119,14 @@ func (r *Range) upkeepOnce(t *term, now bool) error {
 			return err
 		}
 		k.cleaned = true
+	}
+	// After a handover nothing is written here any more, so nothing else would end this
+	// term, and its rows would stay in memory and on the disk.
+	if time.Since(k.looked) >= lookForOwner {
+		if err := r.stillOwner(ctx, t); err != nil {
+			return err
+		}
+		k.looked = time.Now()
 	}
 	// A checkpoint has all of the state, so without the ratio its cost for each message
 	// grows with the history.

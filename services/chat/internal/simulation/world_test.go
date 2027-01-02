@@ -325,7 +325,7 @@ var errDead = errors.New("the process is gone")
 func (w *world) newMaster(id shardroute.ShardID, epoch int64, at *server) *master {
 	m := &master{w: w, epoch: epoch, at: at, db: w.store}
 	if w.setting.bk {
-		m.db = m.newRange(id)
+		m.db = m.rangeFor(id)
 	}
 	// ZooKeeper knows who took the last number, whatever this server thinks.
 	look := func() error {

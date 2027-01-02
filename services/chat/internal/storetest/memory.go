@@ -308,7 +308,7 @@ func (m *Memory) DeleteHints(_ context.Context, u userlog.UserID, epoch int64) e
 }
 
 // Hinted implements shard.Hints.
-func (m *Memory) Hinted(_ context.Context, slot shardroute.Slot, f func(userlog.UserID)) error {
+func (m *Memory) Hinted(_ context.Context, slot shardroute.Slot, _ int64, f func(userlog.UserID)) error {
 	users := map[userlog.UserID]bool{}
 	err := m.call("hints", func(time.Time) error {
 		for h := range m.hints {

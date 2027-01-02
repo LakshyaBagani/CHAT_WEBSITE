@@ -392,8 +392,12 @@ func testKilledServer(t *testing.T, c *cluster) {
 func testNothingIsLeft(t *testing.T, c *cluster) {
 	var problems []string
 	finishedTicks, tasks, hints := 0, 0, 0
-	// Hints go when an actor stops, which is after 5 minutes without work.
-	for deadline := time.Now().Add(8 * time.Minute); ; time.Sleep(5 * time.Second) {
+	// Hints go when an actor stops, which is after 5 minutes without work. An actor that a
+	// request has started does not know of a hint that an earlier master has left, so that one
+	// stays. The next sweep, 5 seconds later at most, starts another actor, which deletes it
+	// after 5 more minutes: see TestAHintWithoutWorkGoesAfterTheNextSweep.
+	const idle, sweep, reserve = 5 * time.Minute, 5 * time.Second, 2 * time.Minute
+	for deadline := time.Now().Add(2*idle + sweep + reserve); ; time.Sleep(5 * time.Second) {
 		problems = nil
 		finishedTicks, tasks, hints = c.plainTasks(func(problem string) { problems = append(problems, problem) })
 		if len(problems) == 0 && hints == 0 || time.Now().After(deadline) {

@@ -249,10 +249,13 @@ build() {
 # ---- tests
 
 unit_tests() {
-  local m files=() ok=0
+  local m files=() ok=0 few=()
   for m in $(modules); do
     find "$m" -name '*_test.go' | grep -q . || continue # proto: only generated code
-    (cd "$m" && go test -json -race -count=1 -timeout 100m ./...) >"$evidence/unit.$(basename "$m").json" 2>&1
+    # The load tool is tested in real time, with phones that are online for half a second. With
+    # many of these tests side by side, 8 cores are too slow for them.
+    few=(); [ "$m" = test/load ] && few=(-p=1 -parallel=3)
+    (cd "$m" && go test -json -race -count=1 -timeout 100m ${few[@]+"${few[@]}"} ./...) >"$evidence/unit.$(basename "$m").json" 2>&1
     files+=("$evidence/unit.$(basename "$m").json")
   done
   # The index on the disk is the other way to keep the rows; the same tests must hold.

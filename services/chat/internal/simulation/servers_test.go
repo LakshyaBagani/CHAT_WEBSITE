@@ -42,7 +42,8 @@ type server struct {
 	// guarded by w.mu
 	masters map[shardroute.ShardID]shardroute.Master
 	dead    bool
-	paused  chan struct{} // closed when it goes on; nil: it runs
+	paused  chan struct{}                     // closed when it goes on; nil: it runs
+	ranges  map[shardroute.ShardID]bookkeeper // of shards that it had and has lost
 }
 
 // step waits while the process is paused, and fails when it is gone.
@@ -75,7 +76,8 @@ func (w *world) running() *server {
 }
 
 func (w *world) newServer(i int, ids []shardroute.ShardID, checker *access.Checker) *server {
-	s := &server{w: w, addr: fmt.Sprintf("chat-%d", i), calls: map[string]grpc.MethodDesc{}, impl: map[string]any{}, masters: map[shardroute.ShardID]shardroute.Master{}}
+	s := &server{w: w, addr: fmt.Sprintf("chat-%d", i), calls: map[string]grpc.MethodDesc{}, impl: map[string]any{}, masters: map[shardroute.ShardID]shardroute.Master{},
+		ranges: map[shardroute.ShardID]bookkeeper{}}
 	var parts []cluster.Shard
 	for _, id := range ids {
 		parts = append(parts, shard{w, id, s})

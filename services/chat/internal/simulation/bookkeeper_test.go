@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,19 +39,42 @@ type tables interface {
 
 var _ tables = (*storetest.Memory)(nil)
 
-// bookkeeper is the store of one master: the real one, on ledgers in memory that
-// all masters share. A replaced master keeps its own until it is fenced.
+// bookkeeper is the store of a shard on one server: the real one, on ledgers in memory
+// that all servers share. As in a Chat process, it stays when another server becomes
+// master, and is there again when this one does. A replaced master keeps it until then.
 type bookkeeper struct {
 	*bkstore.Range
-	w *world
+	w     *world
+	epoch *atomic.Int64 // of the last master that had it
 }
 
-func (m *master) newRange(id shardroute.ShardID) bookkeeper {
-	// Small ledgers and many checkpoints, so that these happen in the trouble too.
-	return bookkeeper{bkstore.New(m.w.ledgers, bkstore.Options{Index: m.w.newIndex(),
-		Namespace: "simulation", Name: string(id), Owner: m.at.addr, Epoch: func() int64 { return m.epoch }, Retention: 30 * 24 * time.Hour,
-		RotateBytes: 20_000, CheckpointBytes: 60_000, CheckpointRatio: 1, CopyRate: 5_000_000, CopyFollow: 1.25, MoveBelow: .5,
-	}), m.w}
+// rangeFor returns what the server has of a shard. Two masters never have the same one
+// at a time: a server tries to become master again only when its last term has ended.
+func (m *master) rangeFor(id shardroute.ShardID) bookkeeper {
+	m.w.mu.Lock()
+	b, ok := m.at.ranges[id]
+	delete(m.at.ranges, id)
+	m.w.mu.Unlock()
+	if !ok {
+		epoch := &atomic.Int64{}
+		// Small ledgers and many checkpoints, so that these happen in the trouble too.
+		b = bookkeeper{bkstore.New(m.w.ledgers, bkstore.Options{Index: m.w.newIndex(),
+			Namespace: "simulation", Name: string(id), Owner: m.at.addr, Epoch: epoch.Load, Retention: 30 * 24 * time.Hour,
+			RotateBytes: 20_000, CheckpointBytes: 60_000, CheckpointRatio: 1, CopyRate: 5_000_000, CopyFollow: 1.25, MoveBelow: .5,
+		}), m.w, epoch}
+	}
+	b.epoch.Store(m.epoch)
+	return b
+}
+
+// end ends the term of a master that has lost its shard. Its server lives on.
+func (m *master) end(id shardroute.ShardID) {
+	m.registry.Close()
+	m.w.mu.Lock()
+	defer m.w.mu.Unlock()
+	if b, ok := m.db.(bookkeeper); ok && !m.dead && !m.at.dead {
+		m.at.ranges[id] = b
+	}
 }
 
 // newIndex is an empty index for one master, if BK_TEST_INDEX asks for one: a new
@@ -180,7 +204,7 @@ func (r ranges) Rows(u userlog.UserID, kind userlog.Kind) int {
 
 func (r ranges) Hints(u userlog.UserID) int {
 	return sure(r, u, func(ctx context.Context, b *bkstore.Range) (n int, err error) {
-		err = b.Hinted(ctx, shardroute.SlotOf(uuid.UUID(u)), func(other userlog.UserID) {
+		err = b.Hinted(ctx, shardroute.SlotOf(uuid.UUID(u)), 0, func(other userlog.UserID) {
 			if other == u {
 				n++
 			}

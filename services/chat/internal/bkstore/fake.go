@@ -213,14 +213,16 @@ func (a *fakeAppender) Recv() (int64, error) {
 	}
 }
 
-// seal ends a ledger. Of the entries without an answer some stay.
+// seal ends a ledger. Of the entries without an answer some stay. As with BookKeeper,
+// only an answer tells the writer: one that sends nothing never hears of it.
 func (f *fake) seal(l *fakeLedger) {
 	if l.sealed {
 		return
 	}
+	waits := len(l.flying) > 0
 	l.entries = append(l.entries, l.flying[:f.rnd.IntN(len(l.flying)+1)]...)
 	l.flying, l.sealed = nil, true
-	if l.writer != nil {
+	if l.writer != nil && waits {
 		l.writer.stop(ErrFenced)
 	}
 }
@@ -290,10 +292,7 @@ func (f *fake) Fetch(ctx context.Context, l LedgerID, entries []int64) (data [][
 func (f *fake) Delete(ctx context.Context, l LedgerID) error {
 	return f.do(ctx, "delete", func() error {
 		if ledger := f.ledgers[l]; ledger != nil {
-			ledger.sealed = true
-			if ledger.writer != nil {
-				ledger.writer.stop(ErrFenced)
-			}
+			f.seal(ledger)
 			delete(f.ledgers, l)
 			f.deleted = append(f.deleted, l)
 		}

@@ -164,3 +164,28 @@ func TestCleanUpComesOnce(t *testing.T) {
 		}
 	})
 }
+
+// A request loads a user for whom an earlier master has left a hint, and nothing to do. The
+// actor does not know of the hint, so it stays when the actor stops. The next sweep starts
+// another one, which deletes it.
+func TestAHintWithoutWorkGoesAfterTheNextSweep(t *testing.T) {
+	withJournal(t, func(t *testing.T, w *world, _ *calls) {
+		w.actors.Close()
+		if err := w.store.PutHint(t.Context(), w.owner, 1); err != nil {
+			t.Fatal(err)
+		}
+		w.actors = w.master(2)
+		w.link() // a request
+		began, sweep := time.Now(), 5*time.Second
+		for w.store.Hints(w.owner) > 0 && time.Since(began) < time.Hour {
+			time.Sleep(sweep)
+			if !w.actors.Has(w.owner) {
+				t.Logf("after %s the actor is gone, and %d hints are there", time.Since(began), w.store.Hints(w.owner))
+				w.actors.Tell(w.owner, actor.Wake{})
+			}
+		}
+		if took, idle := time.Since(began), w.config.Idle; took < 2*idle || took > 2*idle+4*sweep {
+			t.Errorf("the hint went after %s, not after twice %s", took, idle)
+		}
+	})
+}

@@ -355,11 +355,12 @@ func (r *Range) writeCheckpoint(ctx context.Context, t *term, snap *snapshot, pl
 
 // readCheckpoint fills an empty state. It returns the size of the checkpoint. It calls
 // progress after each entry.
-func (r *Range) readCheckpoint(ctx context.Context, s *state, l LedgerID, progress func()) (bytes int64, err error) {
+func (r *Range) readCheckpoint(ctx context.Context, s *state, l LedgerID, progress progress) (bytes int64, err error) {
 	last, bytes, err := r.ledgers.Recover(ctx, l)
 	if err != nil {
 		return 0, fmt.Errorf("bookkeeper: open the checkpoint %d: %w", l, err)
 	}
+	progress(bytes, 0)
 	var totals *bkpb.Checkpoint_Totals
 	contents := int64(0)
 	err = r.ledgers.Read(ctx, l, last, func(entry int64, data []byte) error {
@@ -401,7 +402,7 @@ func (r *Range) readCheckpoint(ctx context.Context, s *state, l LedgerID, progre
 			}
 		}
 		totals = frame.Totals
-		progress()
+		progress(0, int64(len(data)))
 		return nil
 	})
 	if err != nil {

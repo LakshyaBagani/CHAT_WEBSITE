@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -22,6 +23,8 @@ import (
 const (
 	format     = 1 // the rows are in memory
 	formatDisk = 2 // they are on the disk, and each one names the place of its content
+
+	tellEvery = 10 * time.Second // that often an open says how far it is
 )
 
 // ErrClosed means that the range was closed.
@@ -40,7 +43,8 @@ type Options struct {
 	Metrics   *Metrics
 
 	// Epoch returns the number of this server as the master of the shard, or 0 if
-	// it is not. Without it, calls that name no number use the last one.
+	// it is not. Without it, calls that name no number use the last one. Each of
+	// these calls asks it, so it must be quick.
 	Epoch func() int64
 
 	// Index keeps the rows on the disk of this machine. nil: they stay in memory. A
@@ -124,9 +128,10 @@ type Range struct {
 
 // opening is a try to open the range that several calls wait for.
 type opening struct {
-	done chan struct{}
-	term *term
-	err  error
+	epoch int64 // the number that it is for
+	done  chan struct{}
+	term  *term
+	err   error
 }
 
 // change is one change that was accepted and is on its way.
@@ -155,6 +160,9 @@ type term struct {
 	cancel context.CancelFunc
 	st     *state
 	err    error // why it has ended; set before ctx ends
+
+	generation int64 // of the manifest since this term began; the next owner takes another one
+	epoch      int64 // the highest number of a master that it is known to be good for
 
 	log      logWriter
 	next     int64 // number of the next entry
@@ -208,39 +216,46 @@ func (r *Range) now() int64 { return r.o.Now().UnixMilli() }
 // ---- opening
 
 // open returns the running term, or opens the range. epoch is the number of the
-// master that the caller works for; 0: the present one.
+// master that the caller works for; 0: the present one, if this server knows it. While
+// it knows of none it is losing the shard, and what it still has can be read.
 func (r *Range) open(ctx context.Context, epoch int64) (*term, error) {
+	asks := epoch == 0 && r.o.Epoch != nil
+	if asks {
+		epoch = r.o.Epoch()
+	}
 	r.mu.Lock()
-	if epoch == 0 && r.o.Epoch != nil && r.term == nil {
+	if asks && epoch == 0 && r.term == nil {
 		r.mu.Unlock()
-		if epoch = r.o.Epoch(); epoch == 0 {
-			return nil, errNotMaster
-		}
-		r.mu.Lock()
+		return nil, errNotMaster
 	}
 	r.want = max(r.want, epoch)
-	if t := r.term; t != nil {
+	for {
+		if t := r.term; t != nil && t.epoch >= epoch {
+			r.mu.Unlock()
+			return t, nil
+		}
+		if r.life.Err() != nil {
+			r.mu.Unlock()
+			return nil, ErrClosed
+		}
+		o := r.opening
+		if o == nil {
+			o = &opening{epoch: r.want, done: make(chan struct{})}
+			r.opening = o
+			wait := time.Until(r.failed.Add(100*time.Millisecond + rand.N(100*time.Millisecond)))
+			r.work.Go(func() { r.runOpen(o, o.epoch, wait) })
+		}
 		r.mu.Unlock()
-		return t, nil
-	}
-	if r.life.Err() != nil {
-		r.mu.Unlock()
-		return nil, ErrClosed
-	}
-	o := r.opening
-	if o == nil {
-		o = &opening{done: make(chan struct{})}
-		r.opening = o
-		wait := time.Until(r.failed.Add(100*time.Millisecond + rand.N(100*time.Millisecond)))
-		highest := r.want
-		r.work.Go(func() { r.runOpen(o, highest, wait) })
-	}
-	r.mu.Unlock()
-	select {
-	case <-o.done:
-		return o.term, o.err
-	case <-ctx.Done():
-		return nil, fmt.Errorf("bookkeeper: the range is being opened: %w", ctx.Err())
+		select {
+		case <-o.done:
+			if o.epoch >= epoch {
+				return o.term, o.err
+			}
+			// It had begun before this call, for a lower number.
+		case <-ctx.Done():
+			return nil, fmt.Errorf("bookkeeper: the range is being opened: %w", ctx.Err())
+		}
+		r.mu.Lock()
 	}
 }
 
@@ -253,13 +268,22 @@ func (r *Range) runOpen(o *opening, epoch int64, wait time.Duration) {
 		cancel(fmt.Errorf("bookkeeper: no progress for %s: %w", r.o.OpenTimeout, context.DeadlineExceeded))
 	})
 	defer limit.Stop()
-	progress := func() { limit.Reset(r.o.OpenTimeout) }
+	started, far := time.Now(), &headway{}
+	progress := func(toRead, read int64) {
+		limit.Reset(r.o.OpenTimeout)
+		far.toRead.Add(toRead)
+		far.read.Add(read)
+	}
+	r.work.Go(func() { r.tell(ctx, epoch, started, far) })
 	select {
 	case <-time.After(wait):
 	case <-ctx.Done():
 	}
-	started := time.Now()
-	t, err := r.takeOver(ctx, epoch, progress)
+	t, err := r.goOn(ctx, epoch)
+	goesOn := t != nil
+	if err == nil && !goesOn {
+		t, err = r.takeOver(ctx, epoch, progress)
+	}
 	for range 5 {
 		if !errors.Is(err, ErrFenced) {
 			break
@@ -271,9 +295,17 @@ func (r *Range) runOpen(o *opening, epoch int64, wait time.Duration) {
 	if late := context.Cause(ctx); err != nil && errors.Is(late, context.DeadlineExceeded) {
 		err = fmt.Errorf("%w: %s", late, err.Error()) // not wrapped: nobody has canceled it
 	}
-	r.o.Metrics.opened(time.Since(started), err)
+	if !goesOn {
+		r.o.Metrics.opened(time.Since(started), err)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.opening = nil
+	defer close(o.done)
+	if goesOn {
+		o.term = t
+		return
+	}
 	if err == nil && r.life.Err() != nil {
 		t.cancel()
 		if t.st.disk != nil {
@@ -304,15 +336,64 @@ func (r *Range) runOpen(o *opening, epoch int64, wait time.Duration) {
 		r.o.Log.InfoContext(ctx, "bookkeeper: a range is open", "range", r.o.Name, "epoch", epoch,
 			"generation", t.upkeep.manifest.Generation, "changes", t.st.last, "rows", t.st.rows, "ledger", int64(t.log.id), "took", time.Since(started))
 	}
-	r.opening = nil
-	close(o.done)
+}
+
+// headway is how far an open has come, in bytes. toRead grows when a ledger is found.
+type headway struct{ toRead, read atomic.Int64 }
+
+// tell writes a line from time to time until ctx ends: a large state takes long, and then
+// somebody wants to know whether it goes on.
+func (r *Range) tell(ctx context.Context, epoch int64, started time.Time, far *headway) {
+	every := time.NewTicker(tellEvery)
+	defer every.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-every.C:
+			took, read := time.Since(started), far.read.Load()
+			r.o.Log.InfoContext(ctx, "bookkeeper: a range is being opened", "range", r.o.Name, "epoch", epoch,
+				"read", read, "found", far.toRead.Load(), "mb_per_second", float64(read)/1e6/took.Seconds(), "took", took)
+		}
+	}
+}
+
+// goOn returns the open term if it is good for a higher number too: if the manifest still
+// has its generation, nobody else has opened the range since, and the change was one of
+// the ring. Otherwise it ends the term and returns nil. BookKeeper tells a writer that it
+// was replaced only when it writes, so one that was idle cannot know it, and its state has
+// nothing of what the others have saved.
+//
+// Somebody can still take over after the look at the manifest. As at any other time, the
+// next write finds that out.
+func (r *Range) goOn(ctx context.Context, epoch int64) (*term, error) {
+	r.mu.Lock()
+	t := r.term
+	r.mu.Unlock()
+	if t == nil {
+		return nil, nil
+	}
+	m, _, err := r.manifest(ctx)
+	if err != nil {
+		return nil, err // the term stays as it is, and is not for this number
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m.Generation != t.generation {
+		r.fail(t, ErrFenced)
+	}
+	if t.err != nil {
+		return nil, nil
+	}
+	t.epoch = max(t.epoch, epoch)
+	return t, nil
 }
 
 // takeOver makes this program the owner. The order matters: first the manifest
 // names the new owner, so that the last one cannot add a ledger any more. Then
 // the ledgers are fenced, so that it cannot add an entry. Only then they are read.
 // It calls progress after each entry.
-func (r *Range) takeOver(ctx context.Context, epoch int64, progress func()) (*term, error) {
+func (r *Range) takeOver(ctx context.Context, epoch int64, progress progress) (*term, error) {
 	m, version, err := r.manifest(ctx)
 	if err != nil {
 		return nil, err
@@ -326,7 +407,7 @@ func (r *Range) takeOver(ctx context.Context, epoch int64, progress func()) (*te
 		return nil, err
 	}
 
-	t := &term{st: newState(r.o.CacheBytes, r.o.Index), moved: make(chan struct{}), wake: make(chan struct{}, 1)}
+	t := &term{st: newState(r.o.CacheBytes, r.o.Index), generation: m.Generation, epoch: epoch, moved: make(chan struct{}), wake: make(chan struct{}, 1)}
 	t.upkeep.start(m, version, time.Now())
 	open := false
 	if disk := t.st.disk; disk != nil {
@@ -434,8 +515,11 @@ func (r *Range) putManifest(ctx context.Context, m *bkpb.Manifest, version int32
 	return 0, errors.Join(err, readErr)
 }
 
+// progress hears how many bytes an open has found to read, and how many it has read.
+type progress func(toRead, read int64)
+
 // replay applies the checkpoint and all ledgers after it.
-func (r *Range) replay(ctx context.Context, t *term, progress func()) error {
+func (r *Range) replay(ctx context.Context, t *term, progress progress) error {
 	m, started := t.upkeep.manifest, time.Now()
 	for _, k := range m.Kept {
 		t.upkeep.size[LedgerID(k.Ledger)] = k.Bytes
@@ -458,7 +542,9 @@ func (r *Range) replay(ctx context.Context, t *term, progress func()) error {
 		all.Go(func() { ends[i].last, ends[i].bytes, ends[i].err = r.ledgers.Recover(ctx, LedgerID(l)) })
 	}
 	all.Wait()
-	progress()
+	for _, e := range ends {
+		progress(e.bytes, 0)
+	}
 	fenced, applied := time.Now(), time.Duration(0)
 	for i, l := range m.Logs {
 		if ends[i].err != nil {
@@ -481,7 +567,7 @@ func (r *Range) replay(ctx context.Context, t *term, progress func()) error {
 			if err := t.st.replay(rec, id, entry); err != nil {
 				return fmt.Errorf("entry %d of ledger %d: %w", entry, l, err)
 			}
-			progress()
+			progress(0, int64(len(data)))
 			return nil
 		})
 		if err != nil {

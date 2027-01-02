@@ -559,15 +559,20 @@ func (r *Range) DeleteHints(ctx context.Context, id userlog.UserID, epoch int64)
 	})
 }
 
-// Hinted calls f for each user of a slot that may have unfinished tasks.
-func (r *Range) Hinted(ctx context.Context, slot shardroute.Slot, f func(userlog.UserID)) error {
-	t, err := r.open(ctx, 0)
+// Hinted calls f for each user of a slot that may have unfinished tasks. epoch is the
+// number of the master that asks. Nothing else tells an old state from the present one:
+// unlike an actor, a sweep does not write before it reads.
+func (r *Range) Hinted(ctx context.Context, slot shardroute.Slot, epoch int64, f func(userlog.UserID)) error {
+	t, err := r.open(ctx, epoch)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
-	users := slices.Collect(maps.Keys(t.st.hinted[slot]))
+	users, err := slices.Collect(maps.Keys(t.st.hinted[slot])), t.err
 	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	for _, u := range users {
 		f(u)
 	}

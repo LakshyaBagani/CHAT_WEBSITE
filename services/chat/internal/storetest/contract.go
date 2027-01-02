@@ -24,7 +24,7 @@ type Store interface {
 	actor.LogStore
 	actor.PlainStore
 	actor.HintStore
-	Hinted(ctx context.Context, slot shardroute.Slot, f func(userlog.UserID)) error
+	Hinted(ctx context.Context, slot shardroute.Slot, epoch int64, f func(userlog.UserID)) error
 }
 
 type user struct {
@@ -337,7 +337,7 @@ func Run(t *testing.T, store Store) {
 			t.Fatal(err)
 		}
 		hinted := func() (n int) {
-			err := store.Hinted(ctx, shardroute.SlotOf(uuid.UUID(u.id)), func(id userlog.UserID) {
+			err := store.Hinted(ctx, shardroute.SlotOf(uuid.UUID(u.id)), u.epoch, func(id userlog.UserID) {
 				if id == u.id {
 					n++
 				}

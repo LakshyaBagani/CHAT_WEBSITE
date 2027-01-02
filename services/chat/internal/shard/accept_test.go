@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -147,4 +148,33 @@ func TestAListThatChangesEndsTheShard(t *testing.T) {
 		}
 		l.stop()
 	})
+}
+
+// numbers are hints that note with which number somebody asks for them.
+type numbers struct{ seen sync.Map }
+
+func (n *numbers) Hinted(_ context.Context, _ shardroute.Slot, epoch int64, _ func(userlog.UserID)) error {
+	n.seen.Store(epoch, true)
+	return nil
+}
+
+// The store can have an old state of the shard. Only the number of this master tells.
+func TestASweepNamesItsNumber(t *testing.T) {
+	t.Parallel()
+	ring, asked := newRing(t, 1, "s0"), &numbers{}
+	s := &Shard{id: "s0", deps: Deps{Hints: asked}}
+	l := &leadership{term: &checkedTerm{term: &fakeTerm{shardroute.Grant{Epoch: 6, Ring: ring}, true}}}
+	l.term.ring.Store(ring)
+	if err := s.sweep(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	asked.seen.Range(func(epoch, _ any) bool {
+		if epoch != int64(6) {
+			t.Errorf("a sweep of master 6 asks with %d", epoch)
+		}
+		return true
+	})
+	if _, ok := asked.seen.Load(int64(6)); !ok {
+		t.Error("the sweep asked for nothing")
+	}
 }

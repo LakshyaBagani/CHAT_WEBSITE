@@ -50,7 +50,7 @@ func (r *Range) look(ctx context.Context, bridges []*Bridge) (*View, error) {
 		}
 	}
 	if m.HasCheckpoint {
-		if _, err := r.readCheckpoint(ctx, v.st, LedgerID(m.Checkpoint), func() {}); err != nil { // it is sealed
+		if _, err := r.readCheckpoint(ctx, v.st, LedgerID(m.Checkpoint), func(int64, int64) {}); err != nil { // it is sealed
 			return nil, err
 		}
 	}

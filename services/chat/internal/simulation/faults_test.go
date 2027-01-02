@@ -119,7 +119,7 @@ func (f *faults) changeMaster(id shardroute.ShardID, how change) {
 		w.sleep(0, 3*time.Second)
 		w.set(func() { m.over = true; delete(w.old, id) })
 		w.attachAgain(id) // now every Connection server knows the new one
-		m.registry.Close()
+		m.end(id)
 	}
 	goOn := make(chan struct{})
 	resume := func() { w.set(func() { m.paused = nil }); close(goOn) }
@@ -131,7 +131,7 @@ func (f *faults) changeMaster(id shardroute.ShardID, how change) {
 		w.takeOver(id)
 	case handedOver:
 		w.set(func() { m.over = true })
-		m.registry.Close()
+		m.end(id)
 		w.sleep(0, time.Second)
 		w.takeOver(id)
 	case paused:
@@ -221,6 +221,7 @@ func (f *faults) beginStop(s *server, how change, force bool) map[shardroute.Sha
 	w.noted(event{server: s.addr, what: "the whole server", fault: string(how)})
 	if how == killed {
 		s.dead = true
+		clear(s.ranges)
 		for _, m := range terms {
 			m.dead = true
 		}
@@ -275,7 +276,7 @@ func (f *faults) finishStop(s *server, how change, terms map[shardroute.ShardID]
 			}
 		})
 		w.attachAgain(id)
-		terms[id].registry.Close()
+		terms[id].end(id)
 	}
 }
 

@@ -31,7 +31,9 @@ const (
 
 // Hints finds users that may have unfinished tasks.
 type Hints interface {
-	Hinted(ctx context.Context, slot shardroute.Slot, f func(userlog.UserID)) error
+	// Hinted calls f for each of them in a slot. epoch is the number of this master: an
+	// answer must have everything that the masters before it have saved.
+	Hinted(ctx context.Context, slot shardroute.Slot, epoch int64, f func(userlog.UserID)) error
 }
 
 // Peers connects to other Chat servers.
@@ -277,7 +279,7 @@ func (s *Shard) sweep(ctx context.Context, l *leadership) error {
 			continue
 		}
 		g.Go(func() error {
-			return s.deps.Hints.Hinted(ctx, slot, func(u userlog.UserID) {
+			return s.deps.Hints.Hinted(ctx, slot, grant.Epoch, func(u userlog.UserID) {
 				if !l.actors.Has(u) {
 					l.actors.Tell(u, actor.Wake{})
 				}

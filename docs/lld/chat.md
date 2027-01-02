@@ -209,6 +209,7 @@ The storage has `chat_bk_*`: entries, changes and bytes written, time until an e
 - **Planning, with tables:** first message, next, repeated, wrong previous, hidden, unblocked after hidden, edit at 15:00 and 15:00.001, delete at 3 hours, admin delete, retry of an old accepted edit, cursor at, below and above `log_seq`, inherited cursor, three devices with different cursors.
 - **Property:** after random requests, `Apply(batch)` gives the same state as loading from the store.
 - **Actor with a fake store that fails before or after a write:** every answer `SAVED` is in the store, once.
+- **A shard that comes back to a server:** the first sweep finds what the master in between has left, also if nobody connects. It names its epoch, so an old state never answers it.
 - **Two masters on one store:** the lower epoch gets `ErrConflict` after a claim; before a claim its write is found by the new one.
 - **Plain writes and a new master:** taking the number, the load, the write and the question to ZooKeeper in every order. The old master accepts the ticks only if the new one finds them.
 - **Whole logs and whole clusters in memory:** `internal/onelog` (one user, a failure at every call) and `internal/simulation` (three servers, with lost, late and half-done writes) compare what people got with what was confirmed. Cases about Kafka always go through Kafka, and `TestRelay` always uses the relay, whatever `-relay` and `-proves` say.
